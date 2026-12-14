@@ -10,6 +10,20 @@ namespace SoulLink.Views;
 
 internal sealed partial class CoopPresenceAccess
 {
+    internal bool HasCompletedHostedRide(CoopSelection selection, Guid onlineCommand)
+    {
+        if (onlineCommand == Guid.Empty || selection.Role != LocalRole.Main || ReadSlot(selection) is not
+            {
+                Online: { Status: CoopWriteOutcome.Rejected, RecheckRequired: false, Revision: > 0 } online,
+                PresenceRide: { } ride
+            } slot || online.CommandId != onlineCommand) return false;
+        if (!slot.Canceled && ride.CompletedOnlineCommand == onlineCommand) return true;
+        return !_rideRulesSuspended && _rideRules != null && ride.OnlineCommand == onlineCommand &&
+            (!slot.Canceled || online.TerminalReason == "frozen") &&
+            _rideRules.LocalGroupCompleted(selection, ride) &&
+            ReadHostedRideRecoverySlot(selection, ride)?.CommandId == onlineCommand && !HasHostedAssignment(selection);
+    }
+
     internal bool HasHostedAssignment(CoopSelection selection) => ReadLease(selection) is { } lease &&
         _pushedAssignments.TryGetValue(selection.Seat, out var assignment) && assignment.LeaseId == lease.LeaseId;
 

@@ -115,6 +115,13 @@ internal sealed partial class CoopRideRules
             {
                 try
                 {
+                    bool Preparing() => !ct.IsCancellationRequested && Authorized() && launchSettings.IndependentGuest(ride.AccountId);
+                    if (!await CoopGuestBgiPreparation.PrepareAsync(ride.AccountId, ride.Seat, Preparing, run.Stop.Token)
+                        .ConfigureAwait(false) || !Preparing())
+                    {
+                        run.State = "failed";
+                        return;
+                    }
                     using var activity = CoopExecutorActivity.Observe(engine, ride.AccountId, ride.Seat, CoopExecutorActivity.Guest);
                     observing = activity.Active;
                     await engine.ExecuteAsync(ride.AccountId, GuestDispatch.V2, request, Signal, Authorized, run.Stop.Token)
@@ -182,7 +189,7 @@ internal sealed partial class CoopRideRules
         engine is IServiceProvider services && services.GetService(typeof(Func<string, bool>)) is Func<string, bool> supports &&
         supports(operation);
 
-    private async Task<bool> LeaveInterruptedGuestAsync(ICoopReleasedSeat seat, CancellationToken ct)
+    private async Task<bool> LeaveForcedGuestAsync(ICoopReleasedSeat seat, CancellationToken ct)
     {
         if (Presence is not { } access || !seat.IsCurrent || seat.IsMain) return true;
         var local = access.AuthorizedSeats().FirstOrDefault(s => s.Selection.Seat == seat.SeatId);
@@ -190,7 +197,9 @@ internal sealed partial class CoopRideRules
         var selection = local.Selection;
         var ledger = access.Host.GameSeats;
         var receipt = ledger.ReadDueGuestRelease(selection, seat.RideId);
-        if (receipt is not { Forced: true, HostInterrupted: true }) return true;
+        // A single seat can time out while its host and the other guests continue.
+        // LeaveHost checks the original host UID before it interacts with the game.
+        if (receipt is not { Forced: true }) return true;
         var ride = ledger.ReadPresenceRide(selection);
         if (ride?.Ride != seat.RideId || ride.DispatchedAt == null || ride.HostUid == null ||
             !launchSettings.IndependentGuest(ride.LocalAccountId)) return true;

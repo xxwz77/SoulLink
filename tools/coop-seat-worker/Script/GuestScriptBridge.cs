@@ -7,7 +7,7 @@ namespace SoulLink.CoopSeat;
 
 internal sealed class GuestScriptBridge(
     GuestScriptAssets assets, IGameWindow game, SeatNavigation navigation, PotParty party,
-    Action<string> report, CancellationToken ct, bool watch) : IDisposable
+    Action<string> report, Action<string> diagnostic, CancellationToken ct, bool watch) : IDisposable
 {
     private readonly Dictionary<int, Frame> _frames = [];
     private readonly Dictionary<string, Mat> _templates = new(StringComparer.Ordinal);
@@ -182,12 +182,16 @@ internal sealed class GuestScriptBridge(
         int count = assets.RouteCount(_currentSeat);
         // The original script can repeat the whole route once after arriving back near the statue.
         if (_routesCompleted >= 2 * count) throw new InvalidOperationException("团购占位路线重试超过上限。");
-        using var stream = assets.OpenRoute(path, _currentSeat, _routesCompleted % count, out double x, out double y);
+        int leg = _routesCompleted % count;
+        using var stream = assets.OpenRoute(path, _currentSeat, leg, out double x, out double y);
+        string diagnosticId = FormattableString.Invariant($"{_currentSeat}-{leg + 1}");
         _routeActive = true;
         try
         {
+            diagnostic("guest-leg-start-" + diagnosticId);
             await navigation.RunAsync(stream.Name).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
+            diagnostic("guest-leg-end-" + diagnosticId);
             _routesCompleted++;
             _lastPoint = (x, y);
         }
@@ -212,9 +216,17 @@ internal sealed class GuestScriptBridge(
 
     private async Task<bool> ConfirmSignAsync(int expected)
     {
-        if (!HasSign(expected)) return false;
-        await Task.Delay(350, ct).ConfigureAwait(false);
-        return HasSign(expected);
+        long started = Environment.TickCount64;
+        int stable = 0;
+        while (Environment.TickCount64 - started < 12_000)
+        {
+            ct.ThrowIfCancellationRequested();
+            try { stable = HasSign(expected) ? stable + 1 : 0; }
+            catch (TimeoutException) { stable = 0; }
+            if (stable == 2) return true;
+            await Task.Delay(350, ct).ConfigureAwait(false);
+        }
+        return false;
     }
 
     private bool HasSign(int expected)

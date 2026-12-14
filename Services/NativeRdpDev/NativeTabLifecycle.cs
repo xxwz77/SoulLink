@@ -92,7 +92,8 @@ internal readonly record struct NativePeerProof(NativeTabApproval Approval, Guid
     public override string ToString() => nameof(NativePeerProof);
 }
 internal readonly record struct NativePeerOpen(NativePeerOutcome Outcome, IVerifiedNativeRdpStream? Stream = null);
-internal readonly record struct NativeSavedLogin(NativeLoginOutcome Outcome, INativeRdpConnection? Session = null, DevRdpRasterSize? Negotiated = null);
+internal readonly record struct NativeSavedLogin(NativeLoginOutcome Outcome, INativeRdpConnection? Session = null,
+    DevRdpRasterSize? Negotiated = null, bool VerifiedGraphicsFailure = false);
 
 // A product implementation must keep the same physically authenticated stream.
 // This is never a separate TLS probe followed by a fresh socket for CredSSP.
@@ -164,6 +165,7 @@ internal sealed class NativeTabLifecycle
     private readonly NativeTabFence _fence;
     private readonly SoulLinkNativeTarget _target;
     private readonly Func<bool> _current;
+    private readonly Func<Func<bool>, CancellationToken, Task<bool>> _checkCurrentAsync;
     private readonly Func<bool> _allowAuto;
     private readonly Func<bool> _singleSession;
     private readonly Func<TimeSpan, CancellationToken, Task> _delay;
@@ -180,9 +182,11 @@ internal sealed class NativeTabLifecycle
     internal NativeTabLifecycle(IVerifiedNativeTabProvider provider, NativeTabFence fence, SoulLinkNativeTarget exact,
         Func<bool> current, Func<bool> allowAuto, Func<TimeSpan, CancellationToken, Task>? delay = null,
         Func<SoulLinkNativeTarget, RdpSessionOperation.Session?, RdpReconnectSession.Stage, RdpReconnectSession.Review>? inspectWindowsReconnect = null,
-        Func<bool>? singleSession = null)
+        Func<bool>? singleSession = null,
+        Func<Func<bool>, CancellationToken, Task<bool>>? checkCurrentAsync = null)
     {
         (_provider, _fence, _target, _current, _allowAuto) = (provider, fence, exact, current, allowAuto);
+        _checkCurrentAsync = checkCurrentAsync ?? ((check, token) => Task.FromResult(!token.IsCancellationRequested && check()));
         _delay = delay ?? ((time, ct) => Task.Delay(time, ct));
         _inspectWindowsReconnect = inspectWindowsReconnect ?? InspectWindowsReconnect;
         _singleSession = singleSession ?? RdpReconnectSession.SingleSessionPerUser;
@@ -322,28 +326,40 @@ internal sealed class NativeTabLifecycle
             bool LocalCurrent() => !ct.IsCancellationRequested && Safe(_current) &&
                 (!background || Safe(_allowAuto));
             NativeTabApproval? ReadCurrent()=>background?_provider.ReadBackgroundApproval(_target):_provider.ReadApproval(_target);
-            bool CanResume(RdpSessionOperation.Session login) =>
-                login.State == "Disc" && login.LogonTime > 0 && Safe(_singleSession) && Safe(_allowAuto) &&
-                Safe(() => ReadCurrent() is { PermitUnattended: true } grant && grant.ValidFor(_target) &&
-                    ReadRecoveryApproval(grant) != null);
-            if (!LocalCurrent()) { Report(generation, NativeTabState.TargetChanged); return; }
+            async Task<string?> ResumeRefusal(RdpSessionOperation.Session login, CancellationToken token)
+            {
+                if (login.State != "Disc")
+                    return "这个 Windows 桌面仍在连接中，请先检查原客户端。原会话已保留。";
+                if (login.LogonTime <= 0)
+                    return "暂时无法核对原桌面的登录时间，请刷新会话列表后重试。";
+                if (!Safe(_singleSession))
+                    return "无法确认 Windows 限制同一用户只登录一个会话，已保留原桌面。请从原客户端恢复，或核对会话后尝试普通登录。";
+                // A new manual permit can mask the separately saved startup grant.
+                // Require both to have the same owner, peer, credential revision and geometry.
+                if (!await _checkCurrentAsync(() => Safe(_allowAuto) && Safe(() => ReadCurrent() is { } grant &&
+                    grant.ValidFor(_target) && ReadRecoveryApproval(grant) != null), token).ConfigureAwait(false))
+                    return "原桌面已断开，当前连接设置没有匹配的自动连接授权。请核对会话后尝试普通登录。";
+                return null;
+            }
+            if (!await _checkCurrentAsync(LocalCurrent, ct).ConfigureAwait(false)) { Report(generation, NativeTabState.TargetChanged); return; }
             if (_target.LocalDelivery && intent == NativeTabIntent.Reconnect)
             {
                 // A read-only review needs neither a dial grant nor a credential ticket.
                 var review = await WaitForWindowsLoginAsync(selectedLogin, LocalCurrent, ct).ConfigureAwait(false);
-                if (!LocalCurrent()) { Report(generation, NativeTabState.TargetChanged); return; }
-                if (review.Session is not { } detached || !CanResume(detached))
+                if (!await _checkCurrentAsync(LocalCurrent, ct).ConfigureAwait(false)) { Report(generation, NativeTabState.TargetChanged); return; }
+                var refusal = review.Session is { } detached ? await ResumeRefusal(detached, ct).ConfigureAwait(false) :
+                    review.NoLogin ? RdpReconnectSession.NoExistingLogin : review.Refusal ?? UncertainWindowsLogin;
+                if (refusal != null)
                 {
-                    var refusal = review.Session != null ? RdpReconnectSession.ExistingLoginRequiresRecovery :
-                        review.NoLogin ? RdpReconnectSession.NoExistingLogin : review.Refusal ?? UncertainWindowsLogin;
                     ApplicationLog.Write("RDP", $"画面重连保护 · {refusal} generation={generation}", _target.Profile);
                     Report(generation, NativeTabState.ReconnectBlocked, 1, reconnectRefusal: refusal, existingLogin: review.Session);
                     return;
                 }
-                selectedLogin = detached;
+                selectedLogin = review.Session;
             }
-            var approval = ReadCurrent();
-            if (approval == null || !approval.ValidFor(_target) ||
+            NativeTabApproval? approval = null;
+            if (!await _checkCurrentAsync(() => (approval = ReadCurrent()) != null, ct).ConfigureAwait(false) ||
+                approval == null || !approval.ValidFor(_target) ||
                 intent == NativeTabIntent.Auto && !approval.PermitUnattended)
             {
                 Report(generation, NativeTabState.NeedsTargetApproval); return;
@@ -367,24 +383,50 @@ internal sealed class NativeTabLifecycle
                 return true;
             }
             var verifiedStreams = new System.Collections.Generic.HashSet<Guid>();
-            bool PinDetached(RdpSessionOperation.Session login)
+            async Task<string?> PinDetached(RdpSessionOperation.Session login, CancellationToken token)
             {
-                if (!CanResume(login) || selectedLogin != null && !RdpReconnectSession.SameLogin(login, selectedLogin))
-                    return false;
+                if (selectedLogin != null && !RdpReconnectSession.SameLogin(login, selectedLogin))
+                    return "原 Windows 登录身份已变化，已停止重连。";
+                if (await ResumeRefusal(login, token).ConfigureAwait(false) is { } blocked) return blocked;
                 selectedLogin ??= login;
-                return true;
+                return null;
             }
             for (int retry = 0; ; ++retry)
             {
-                if (!Current()) { Report(generation, NativeTabState.TargetChanged); return; }
+                if (!await _checkCurrentAsync(Current, ct).ConfigureAwait(false)) { Report(generation, NativeTabState.TargetChanged); return; }
                 int number = retry + 1;
                 var final = await OpenAndOwn(approval, number, Current, generation, verifiedStreams, ct,
                     intent, selectedLogin, ConfigureGraphics, PinDetached).ConfigureAwait(false);
                 if(ExitRequested(generation)) { Report(generation,NativeTabState.Stopped,number); return; }
                 if (_target.LocalDelivery && !final.BeforeCredential && (final.GraphicsFailure || final.LiveGraphicsFailure) &&
-                    final.WindowsLogin is { } original && Current())
+                    final.WindowsLogin is { } original && await _checkCurrentAsync(Current, ct).ConfigureAwait(false))
                     _graphicsContinuation = (approval, original);
-                if (_target.LocalDelivery && final.Retry && (!final.BeforeCredential ||
+                // Windows may still report Active while the failed graphics worker exits.
+                // Never redial an active, replaced or ambiguous desktop, or reuse a manual permit.
+                bool resumeGraphics = false;
+                NativeTabApproval? saved = null;
+                if (final.VerifiedGraphicsFailure && intent != NativeTabIntent.PasswordLogin && !ExitRequested(generation) &&
+                    final.WindowsLogin is { LogonTime: > 0 } pinned && retry < Backoff.Length &&
+                    Safe(_singleSession) && await _checkCurrentAsync(() => Current() && Safe(_allowAuto) &&
+                        (saved = ReadRecoveryApproval(approval)) != null, ct).ConfigureAwait(false) && saved != null)
+                {
+                    bool RecoveryCurrent() => Current() && !ExitRequested(generation) &&
+                        Safe(_allowAuto) && Safe(() => ReadRecoveryApproval(approval) == saved);
+                    var detached = await RdpReconnectSession.WaitAsync(
+                        () => Safe(_singleSession) ? _inspectWindowsReconnect(_target, pinned, RdpReconnectSession.Stage.Disconnected) : new(null, UncertainWindowsLogin),
+                        RecoveryCurrent, UncertainWindowsLogin, ct, checkCurrentAsync: _checkCurrentAsync).ConfigureAwait(false);
+                    if (ExitRequested(generation)) { Report(generation, NativeTabState.Stopped, number); return; }
+                    if (detached.Session is { State: "Disc" } match && RdpReconnectSession.SameLogin(match, pinned) &&
+                        Safe(_singleSession) && await _checkCurrentAsync(RecoveryCurrent, ct).ConfigureAwait(false))
+                    {
+                        approval = saved;
+                        background = true;
+                        selectedLogin = match;
+                        resumeGraphics = true;
+                        ApplicationLog.Write("RDP", $"图形解码失败 · 已核实原桌面断开，尝试兼容模式 session={match.Id} attempt={number}", _target.Profile);
+                    }
+                }
+                if (_target.LocalDelivery && final.Retry && !resumeGraphics && (!final.BeforeCredential ||
                     intent == NativeTabIntent.PasswordLogin && !final.GraphicsFailure))
                     final = final with
                     {
@@ -392,14 +434,17 @@ internal sealed class NativeTabLifecycle
                         State = final.BeforeCredential ? final.State : final.Recovery == NativePictureRecoveryReason.None
                             ? NativeTabState.ReconnectBlocked : NativeTabState.PictureRecoveryStopped,
                         ReconnectRefusal = final.BeforeCredential ? final.ReconnectRefusal : final.WindowsLogin == null
-                            ? RdpReconnectSession.UnverifiedLoginRequiresRecovery : RdpReconnectSession.ExistingLoginRequiresRecovery
+                            ? RdpReconnectSession.UnverifiedLoginRequiresRecovery
+                            : final.GraphicsFailure || final.LiveGraphicsFailure
+                                ? "Windows 已登录，但画面解码或显示失败。已保留桌面。请在 RDP 设置的图形解码设备中选择 CPU，或使用 Windows 远程桌面连接。"
+                                : RdpReconnectSession.ExistingLoginRequiresRecovery
                     };
                 if (final.ReconnectRefusal is { } refusal)
                     ApplicationLog.Write("RDP", $"画面重连保护 · {refusal} reason={final.Recovery} generation={generation} attempt={number}", _target.Profile);
                 // A renderer change before the first picture belongs to this one open
                 // operation. A dropped live connection still needs background consent.
                 bool continuation = final.GraphicsFailure && (final.BeforeCredential || final.WindowsLogin != null) && !background;
-                if (!final.Retry || retry == Backoff.Length || (!continuation && !Safe(_allowAuto)))
+                if (!final.Retry || retry == Backoff.Length || (!continuation && !await _checkCurrentAsync(() => Safe(_allowAuto), ct).ConfigureAwait(false)))
                 {
                     if (final.Recovery != NativePictureRecoveryReason.None)
                         ApplicationLog.Write("RDP", $"画面自动恢复已停止 · {RecoveryText(final.Recovery)}。请检查目标会话和首帧记录。reason={final.Recovery} generation={generation} attempt={number}", _target.Profile);
@@ -410,26 +455,28 @@ internal sealed class NativeTabLifecycle
                 }
                 if (!continuation)
                 {
-                    var permitted = ReadRecoveryApproval(approval);
-                    if (permitted == null)
+                    NativeTabApproval? permitted = null;
+                    if (!await _checkCurrentAsync(() => (permitted = ReadRecoveryApproval(approval)) != null, ct).ConfigureAwait(false) || permitted == null)
                     { Report(generation, final.State, number, recovery: final.Recovery); return; }
                     approval=permitted;
                     background=true;
                 }
                 if (final.GraphicsFailure || final.LiveGraphicsFailure)
                 {
-                    if (!Current() || !_provider.TryNextGraphics())
+                    if (!await _checkCurrentAsync(Current, ct).ConfigureAwait(false) || !_provider.TryNextGraphics())
                     {
                         Report(generation, NativeTabState.PictureRecoveryStopped, number, recovery: final.Recovery,
                             reconnectRefusal: "没有可用的备用画面模式，已停止尝试。");
                         return;
                     }
+                    if (resumeGraphics) _graphicsContinuation = null;
                 }
                 if (final.Recovery != NativePictureRecoveryReason.None)
                     ApplicationLog.Write("RDP", $"画面自动恢复排队 · {RecoveryText(final.Recovery)}，{Backoff[retry].TotalSeconds:0} 秒后重试。reason={final.Recovery} generation={generation} attempt={number} delay={Backoff[retry].TotalSeconds:0}s", _target.Profile);
                 Report(generation, NativeTabState.RetryWaiting, number, Backoff[retry], recovery: final.Recovery);
                 await _delay(Backoff[retry], ct).ConfigureAwait(false);
-                if (!Current() || (!continuation && !Safe(_allowAuto))) { Report(generation, NativeTabState.TargetChanged); return; }
+                if (ExitRequested(generation)) { Report(generation, NativeTabState.Stopped, number); return; }
+                if (!await _checkCurrentAsync(() => Current() && (continuation || Safe(_allowAuto)), ct).ConfigureAwait(false)) { Report(generation, NativeTabState.TargetChanged); return; }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
@@ -474,12 +521,12 @@ internal sealed class NativeTabLifecycle
             sawUnverifiedCandidate |= result.UnverifiedCandidate;
             return result;
         }
-        return RdpReconnectSession.WaitAsync(Check, fresh, UncertainWindowsLogin, cancellationToken);
+        return RdpReconnectSession.WaitAsync(Check, fresh, UncertainWindowsLogin, cancellationToken, checkCurrentAsync: _checkCurrentAsync);
     }
 
     private readonly record struct AttemptEnd(NativeTabState State, bool Retry, NativePictureRecoveryReason Recovery = default,
         RdpSessionOperation.Session? WindowsLogin = null, string? ReconnectRefusal = null, bool BeforeCredential = false,
-        bool GraphicsFailure = false, bool LiveGraphicsFailure = false);
+        bool GraphicsFailure = false, bool LiveGraphicsFailure = false, bool VerifiedGraphicsFailure = false);
 
     private static AttemptEnd PictureIssue(NativePictureRecoveryReason reason, RdpSessionOperation.Session? login = null) =>
         new(NativeTabState.PictureRecoveryStopped, true, reason, login);
@@ -493,12 +540,16 @@ internal sealed class NativeTabLifecycle
     private async Task<AttemptEnd> OpenAndOwn(NativeTabApproval approval, int number,
         Func<bool> current, long generation, System.Collections.Generic.HashSet<Guid> verifiedStreams, CancellationToken lifetime,
         NativeTabIntent intent, RdpSessionOperation.Session? reconnectLogin, Func<bool> configureGraphics,
-        Func<RdpSessionOperation.Session, bool> pinDetached)
+        Func<RdpSessionOperation.Session, CancellationToken, Task<string?>> pinDetached)
     {
         using var bootstrap = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         bootstrap.CancelAfter(AttemptBudget);
         var token = bootstrap.Token;
         bool Fresh() => !token.IsCancellationRequested && current();
+        // The tab, auto-connect setting and enrollment are UI-owned. Queue one
+        // live check under the attempt deadline, including after the first frame.
+        // The synchronous predicate remains mandatory at credential handoff.
+        Task<bool> CheckFreshAsync() => _checkCurrentAsync(Fresh, token);
         bool checkReconnect = _target.LocalDelivery;
         RdpReconnectSession.Review InspectReconnect(RdpReconnectSession.Stage stage) => _inspectWindowsReconnect(_target, reconnectLogin, stage);
         const string replacedLogin = "未确认新画面仍属于原 Windows 登录，已停止自动重连。";
@@ -511,14 +562,15 @@ internal sealed class NativeTabLifecycle
         if (checkReconnect)
         {
             var review = await WaitForWindowsLoginAsync(reconnectLogin, Fresh, token).ConfigureAwait(false);
-            if (!Fresh()) return new(NativeTabState.TargetChanged, false);
+            if (!await CheckFreshAsync().ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
             if (review.Session == null && !review.NoLogin) return Blocked(review.Refusal ?? UncertainWindowsLogin);
             if (review.Session is { } existing)
             {
                 if (intent != NativeTabIntent.PasswordLogin)
                 {
-                    if ((number > 1 && reconnectLogin == null) || !pinDetached(existing))
+                    if (number > 1 && reconnectLogin == null)
                         return Blocked(RdpReconnectSession.ExistingLoginRequiresRecovery, existing);
+                    if (await pinDetached(existing, token).ConfigureAwait(false) is { } refusal) return Blocked(refusal, existing);
                     reconnectLogin = existing;
                     ApplicationLog.Write("RDP", $"恢复已断开的桌面 · session={existing.Id} attempt={number}", _target.Profile);
                 }
@@ -528,13 +580,13 @@ internal sealed class NativeTabLifecycle
             else if (reconnectLogin != null || intent == NativeTabIntent.PasswordLogin)
                 return Blocked(RdpReconnectSession.NoExistingLogin);
         }
-        if (!Fresh()) return new(NativeTabState.TargetChanged, false);
+        if (!await CheckFreshAsync().ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
         if (!configureGraphics())
             return Blocked("图形配置已变化或备用画面模式已用尽。请检查账号的图形设置，再从账号的「打开画面」重新应用设置。");
         Report(generation, NativeTabState.CheckingPeer, number, requested: approval.Requested);
         var opened = await _provider.VerifyPeerAsync(approval, reconnectLogin, token).ConfigureAwait(false);
         await using var peer = opened.Stream;
-        if (!Fresh()) return new(NativeTabState.TargetChanged, false);
+        if (!await CheckFreshAsync().ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
         if (opened.Outcome == NativePeerOutcome.TransientBeforeCredential && peer == null)
             return new(NativeTabState.Failed, true, BeforeCredential: true);
         if (opened.Outcome == NativePeerOutcome.FirstPictureTimedOut)
@@ -555,33 +607,34 @@ internal sealed class NativeTabLifecycle
         if (checkReconnect)
         {
             var review = await WaitForWindowsLoginAsync(reconnectLogin, Fresh, token).ConfigureAwait(false);
-            if (!Fresh()) return new(NativeTabState.TargetChanged, false);
+            if (!await CheckFreshAsync().ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
             if (review.Session == null && !review.NoLogin)
                 return Blocked(review.Refusal ?? UncertainWindowsLogin);
             if (reconnectLogin == null && review.Session is { } existing)
                 return Blocked(RdpReconnectSession.ExistingLoginRequiresRecovery, existing);
             if (reconnectLogin != null &&
                 (review.Session == null || !RdpReconnectSession.SameLogin(review.Session, reconnectLogin) ||
-                 intent != NativeTabIntent.PasswordLogin && !pinDetached(review.Session)))
+                 intent != NativeTabIntent.PasswordLogin && await pinDetached(review.Session, token).ConfigureAwait(false) != null))
                 return Blocked("连接期间 Windows 登录已变化，已停止连接，请刷新会话列表。");
         }
 
         Report(generation, NativeTabState.Authenticating, number);
         var login = await UseSaved(approval, peer, proof, Fresh, token).ConfigureAwait(false);
         await using var connected = login.Session;
-        if (!Fresh()) return new(NativeTabState.TargetChanged, false);
+        if (!await CheckFreshAsync().ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
         if (login.Outcome == NativeLoginOutcome.WindowsLoginRejected) return Blocked(replacedLogin);
         if (login.Outcome == NativeLoginOutcome.GraphicsDecodeFailure && connected == null && checkReconnect)
         {
             // The native owner has retired the failed transport. Capture a unique
             // local login, then require the very same detached login before redial.
             var captured = await RdpReconnectSession.WaitAsync(() => InspectReconnect(RdpReconnectSession.Stage.Capture),
-                Fresh, UncertainWindowsLogin, token).ConfigureAwait(false);
-            if (!Fresh()) return new(NativeTabState.TargetChanged, false);
+                Fresh, UncertainWindowsLogin, token, checkCurrentAsync: _checkCurrentAsync).ConfigureAwait(false);
+            if (!await CheckFreshAsync().ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
             if (captured.Session is not { } original ||
                 reconnectLogin != null && !RdpReconnectSession.SameLogin(original, reconnectLogin))
                 return Blocked(captured.Refusal ?? replacedLogin);
-            return PictureIssue(NativePictureRecoveryReason.PresentationFailed, original) with { GraphicsFailure = true };
+            return PictureIssue(NativePictureRecoveryReason.PresentationFailed, original) with
+                { GraphicsFailure = true, VerifiedGraphicsFailure = login.VerifiedGraphicsFailure };
         }
         if (login.Outcome is NativeLoginOutcome.CpuFirstPictureTimedOut or NativeLoginOutcome.FirstPictureTimedOut)
             return FirstPictureIssue(approval.Target, NativePictureRecoveryReason.FirstFrameTimeout);
@@ -609,8 +662,8 @@ internal sealed class NativeTabLifecycle
                 if (connected.CurrentWindowsLogin is not { } actual) return default;
                 return RdpReconnectSession.SameLogin(actual, reconnectLogin) ? review : new(null, replacedLogin);
             }
-            var review = await RdpReconnectSession.WaitAsync(VerifyOriginal, Fresh, replacedLogin, token).ConfigureAwait(false);
-            if (!Fresh()) return new(NativeTabState.TargetChanged, false);
+            var review = await RdpReconnectSession.WaitAsync(VerifyOriginal, Fresh, replacedLogin, token, checkCurrentAsync: _checkCurrentAsync).ConfigureAwait(false);
+            if (!await CheckFreshAsync().ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
             if (review.Session == null) return Blocked(review.Refusal ?? replacedLogin);
             connected.ConfirmSameStreamInput();
         }
@@ -626,9 +679,18 @@ internal sealed class NativeTabLifecycle
             pictureRequest: wakeRequest, recovery: NativePictureRecoveryReason.None);
         string connectionLabel = previousRecovery == NativePictureRecoveryReason.None ? "RDP 已连接" : "画面自动恢复已确认新连接首帧";
         ApplicationLog.Write("RDP", $"{connectionLabel} · generation={generation} attempt={number}", _target.Profile);
+        using var pending = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         while (!disconnected.IsCompleted)
         {
-            if (!current()) return new(NativeTabState.TargetChanged, false);
+            // One outstanding check per tab. A closing tab or a lost stream
+            // must not wait behind a busy UI, or post stale work on reconnect.
+            var validity = _checkCurrentAsync(current, pending.Token);
+            if (!validity.IsCompleted && await Task.WhenAny(validity, disconnected).ConfigureAwait(false) == disconnected)
+            {
+                pending.Cancel();
+                break;
+            }
+            if (!await validity.ConfigureAwait(false)) return new(NativeTabState.TargetChanged, false);
             var check = Task.Delay(TimeSpan.FromSeconds(1), lifetime);
             var ready = pendingWake == null
                 ? await Task.WhenAny(disconnected, check).ConfigureAwait(false)
@@ -642,8 +704,8 @@ internal sealed class NativeTabLifecycle
                 // Missing picture evidence alone must not tear down a live transport
                 // if the local Windows login cannot be pinned for a safe reconnect.
                 if (!_target.LocalDelivery &&
-                    !ExitRequested(generation) && current() && Safe(_allowAuto) &&
-                    Safe(() => ReadRecoveryApproval(approval) != null) && (stillExpected == null || Safe(stillExpected)) &&
+                    await _checkCurrentAsync(() => !ExitRequested(generation) && current() && Safe(_allowAuto) &&
+                        Safe(() => ReadRecoveryApproval(approval) != null) && (stillExpected == null || Safe(stillExpected)), lifetime).ConfigureAwait(false) &&
                     CanReserveConfirmedLogoff(generation, number))
                     return PictureIssue(NativePictureRecoveryReason.WakeFrameTimeout, original);
                 ApplicationLog.Write("RDP", $"本次画面恢复未通过重连检查，保留现有连接。请核对会话和显示模式。reason=WakeFrameTimeout generation={generation} attempt={number}", _target.Profile);
@@ -674,11 +736,19 @@ internal sealed class NativeTabLifecycle
         ApplicationLog.Write("RDP", $"{detail} · generation={generation} attempt={number}", _target.Profile);
         if (ended is NativeTabDisconnect.GraphicsUnavailable or NativeTabDisconnect.PicturePresentationFailed &&
             _provider.HasGraphicsPolicy && OriginalLogin() is { } graphicsLogin)
-            return PictureIssue(NativePictureRecoveryReason.PresentationFailed, graphicsLogin) with { LiveGraphicsFailure = true };
+        {
+            // Only a verified native graphics terminal can carry the original login
+            // into automatic recovery. A local presenter failure still needs confirmation.
+            bool verifiedFailure = checkReconnect && ended == NativeTabDisconnect.GraphicsUnavailable &&
+                connected.WindowsReconnectLogin is { LogonTime: > 0 } verified &&
+                (reconnectLogin == null || RdpReconnectSession.SameLogin(verified, reconnectLogin));
+            return PictureIssue(NativePictureRecoveryReason.PresentationFailed, graphicsLogin) with
+                { LiveGraphicsFailure = true, VerifiedGraphicsFailure = verifiedFailure };
+        }
         if (ended == NativeTabDisconnect.GraphicsUnavailable) return new(NativeTabState.GraphicsCandidateUnavailable, false);
         if (ended == NativeTabDisconnect.PicturePresentationFailed)
             return PictureIssue(NativePictureRecoveryReason.PresentationFailed, OriginalLogin());
-        if (ended == NativeTabDisconnect.TransportLost && current())
+        if (ended == NativeTabDisconnect.TransportLost && await _checkCurrentAsync(current, lifetime).ConfigureAwait(false))
         {
             var original = OriginalLogin();
             return new(NativeTabState.Failed, true, WindowsLogin: original);
@@ -686,20 +756,20 @@ internal sealed class NativeTabLifecycle
         return new(NativeTabState.Stopped, false);
     }
 
-    private async Task<(NativeLoginOutcome Outcome, NativeTabState State, INativeRdpConnection? Session, DevRdpRasterSize? Negotiated)> UseSaved(
+    private async Task<(NativeLoginOutcome Outcome, NativeTabState State, INativeRdpConnection? Session, DevRdpRasterSize? Negotiated, bool VerifiedGraphicsFailure)> UseSaved(
         NativeTabApproval approval, IVerifiedNativeRdpStream peer, NativePeerProof proof, Func<bool> fresh,
         CancellationToken token)
     {
         bool CurrentStream() => fresh() && peer.Proof == proof && proof.Approval == approval;
-        if (!CurrentStream()) return (NativeLoginOutcome.Unknown, NativeTabState.PeerRejected, null, null);
+        if (!await _checkCurrentAsync(CurrentStream, token).ConfigureAwait(false)) return (NativeLoginOutcome.Unknown, NativeTabState.PeerRejected, null, null, false);
         var ticket = await _provider.LeaseSavedAfterVerificationAsync(peer, proof, CurrentStream, token)
             .ConfigureAwait(false);
-        if (ticket == null) return (NativeLoginOutcome.Unknown, NativeTabState.SavedCredentialUnavailable, null, null);
+        if (ticket == null) return (NativeLoginOutcome.Unknown, NativeTabState.SavedCredentialUnavailable, null, null, false);
         NativeSavedLogin result = default;
         try
         {
-            if (!CurrentStream() || ticket.Binding != proof)
-                return (NativeLoginOutcome.Unknown, NativeTabState.PeerRejected, null, null);
+            if (!await _checkCurrentAsync(CurrentStream, token).ConfigureAwait(false) || ticket.Binding != proof)
+                return (NativeLoginOutcome.Unknown, NativeTabState.PeerRejected, null, null, false);
             result = await peer.AuthenticateSavedAsync(ticket, CurrentStream, token).ConfigureAwait(false);
             var state=result.Outcome switch
             {
@@ -710,7 +780,7 @@ internal sealed class NativeTabLifecycle
                 NativeLoginOutcome.GraphicsCandidateUnavailable => NativeTabState.GraphicsCandidateUnavailable,
                 _ => NativeTabState.Failed
             };
-            return (result.Outcome, state, result.Session, result.Negotiated);
+            return (result.Outcome, state, result.Session, result.Negotiated, result.VerifiedGraphicsFailure);
         }
         finally
         {

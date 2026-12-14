@@ -10,6 +10,7 @@ internal sealed class SoloCheck : IGameWindow
     private List<Point>? entryClicks;
     private string? prompt;
     private string? repeatedState;
+    private string? partyFrame;
     private List<string>? movementKeys;
     private TaskCompletionSource? movementTimeout;
 
@@ -18,6 +19,8 @@ internal sealed class SoloCheck : IGameWindow
         var game = new SoloCheck();
         using var party = new PotParty(game);
         VerifyLoot(party);
+        await VerifyMissingKeyAsync(game, party);
+        await VerifyPartyPreparationAsync(game, party);
         foreach (var state in new[] { "0P", "timeout", "blank", "blank", "blank", "blank", "blank", "blank", "0P", "0P" })
             game.states.Enqueue(state);
         if (await party.VerifySoloAsync(default) || game.states.Count != 0) throw new InvalidDataException();
@@ -104,6 +107,7 @@ internal sealed class SoloCheck : IGameWindow
                 Pair("0P");
             }
             game.expectedInput.Enqueue("F2");
+            if (player == 0) EnqueueBlackout(resumeSolo: false);
             if (mode != "确认后可加入")
             {
                 Pair(mode);
@@ -227,6 +231,32 @@ internal sealed class SoloCheck : IGameWindow
         }
         for (int i = 0; i < 36; i++)
             Check(i >= 24 || i % 2 == 0 ? 0 : i < 8 ? -120 : 120, Show(541, true));
+        using (var promptIcon = new Mat(32, 32, MatType.CV_8UC3))
+        using (var rewards = new Mat(160, 58, MatType.CV_8UC3, Scalar.Black))
+        {
+            Cv2.Randu(promptIcon, Scalar.Black, Scalar.White);
+            using var top = new Mat(rewards, new Rect(12, 20, 28, 28));
+            Cv2.Resize(promptIcon, top, top.Size());
+            HashSet<int> used = [];
+            int y = PotParty.LiftPickup.FindReceiptRow(rewards, promptIcon, used);
+            if (y != 20) throw new InvalidDataException("未命中 28 像素到账图标");
+            used.Add(y);
+            if (PotParty.LiftPickup.FindReceiptRow(rewards, promptIcon, used) != -1)
+                throw new InvalidDataException("到账行被重复使用");
+            using var lower = new Mat(rewards, new Rect(13, 69, 26, 26));
+            Cv2.Resize(promptIcon, lower, lower.Size());
+            if (PotParty.LiftPickup.FindReceiptRow(rewards, promptIcon, used) != 69)
+                throw new InvalidDataException("漏记第二件同名圣遗物");
+        }
+        using (var swatch = new Mat(70, 1420, MatType.CV_8UC3, Scalar.White))
+        {
+            if (PotParty.PromptStars(swatch, 35) != 1) throw new InvalidDataException("白色拾取行误判");
+            using var text = new Mat(swatch, new Rect(1220,20,80,30));
+            text.SetTo(new Scalar(55,245,183));
+            if (PotParty.PromptStars(swatch, 35) != 2) throw new InvalidDataException("绿色拾取行误判");
+            text.SetTo(Scalar.Black);
+            if (PotParty.PromptStars(swatch, 35) != 0) throw new InvalidDataException("邻行被误判为拾取颜色");
+        }
         Console.WriteLine("Mixed rows, hidden rows, wheel-only, duplicate F, changed labels, animation and six artifact templates passed.");
     }
 
@@ -245,12 +275,28 @@ internal sealed class SoloCheck : IGameWindow
         }
         if (!game.movementKeys.SequenceEqual(["+W", "+D", "-W", "-D", "+S", "-S"]))
             throw new InvalidDataException("持续移动时重复按键、换向或退出释放异常。");
+        game.movementKeys.Clear();
+        using (var running = new SeatMovement(game))
+        {
+            foreach (long ms in new long[] { 0, 16, 33, 85, 550, 999, 1000, 1085 })
+                running.HoldForward("dash", 25, ms);
+            running.HoldForward("dash", 15, 2100);
+            running.HoldForward("walk", 40, 2400);
+            running.HoldForward("run", 20, 2600);
+            running.HoldForward("run", 9, 2800);
+        }
+        if (!game.movementKeys.SequenceEqual(["+W", "+right", "-right", "+right", "-right", "+right", "-right", "-W"]))
+            throw new InvalidDataException("连续跑图的冲刺间隔或松键顺序错误。");
         using var frozen = new SeatMovement(game);
         frozen.Hold("W", null, false);
         await game.movementTimeout.Task.WaitAsync(TimeSpan.FromSeconds(3));
         try { frozen.CheckDeadline(); }
         catch (NavigationFailure)
         {
+            if (!frozen.RecoverFromStall() || frozen.RecoverFromStall() || frozen.Advancing)
+                throw new InvalidDataException("丢帧保护解除后未清空移动状态。");
+            frozen.Hold("W", null, false);
+            frozen.Stop();
             Console.WriteLine("Continuous movement, diagonal key transitions, release and stalled capture guard passed.");
             return;
         }
@@ -396,11 +442,16 @@ internal sealed class SoloCheck : IGameWindow
         if (vision.CanTeleport(game, frame)) throw new InvalidDataException("缺少传送图标。");
         using (var tile = new Mat(frame, new Rect(new Point(1452, 988), pin.Size()))) pin.CopyTo(tile);
         game.prompt = null;
-        if (!vision.CanTeleport(game, frame)) throw new InvalidDataException("传送按钮未通过模板核验。");
+        if (vision.FindTeleportAction(game, frame) is not { X: >= 1654 and <= 1730, Y: >= 990 and <= 1028 })
+            throw new InvalidDataException("未定位传送按钮文字中心。");
         frame.SetTo(Scalar.Black);
         using (var tile = new Mat(frame, new Rect(new Point(1452, 988), pin.Size()))) pin.CopyTo(tile);
         game.prompt = "追踪";
         if (vision.CanTeleport(game, frame)) throw new InvalidDataException("追踪按钮被误认为传送。");
+        game.prompt = "传送";
+        if (vision.FindTeleportAction(game, frame) != new Point(1690, 1007))
+            throw new InvalidDataException("传送文字识别未返回可点击的中心。");
+        game.prompt = "追踪";
         using var header = new Mat(frame, new Rect(1430, 0, 435, 151));
         using var first = header.Clone();
         if (!SeatTeleport.SameHeader(first, header)) throw new InvalidDataException("稳定详情核验失败。");
@@ -475,7 +526,8 @@ internal sealed class SoloCheck : IGameWindow
         if (Open(2)) throw new InvalidDataException("单帧识别不应点击。");
         door.ResetObservation();
         if (Open(3) || !Open(4) || Open(5) || Open(6) || Open(11) || !Open(12) || Open(20) || Open(21) ||
-            game.entryClicks.Count != 2 || game.entryClicks.Any(p => p != new Point(959, 1018)))
+            Open(24) || !Open(25) || Open(49) || !Open(50) || Open(80) || !Open(81) || Open(120) || Open(121) ||
+            game.entryClicks.Count != 5 || game.entryClicks.Any(p => p != new Point(959, 1018)))
             throw new InvalidDataException("开门点击位置、冷却或次数不正确。");
         screen.SetTo(Scalar.Black);
         using var fallback = new WorldEntry();
@@ -490,11 +542,105 @@ internal sealed class SoloCheck : IGameWindow
         Console.WriteLine("door prompt, server picker rejection, stable frames, retry limit and cancellation passed");
     }
 
+    private static async Task VerifyPartyPreparationAsync(SoloCheck game, PotParty party)
+    {
+        var progress = new List<string>();
+        await party.PreparePartyAsync("", "", progress.Add, default);
+        if (progress.Count != 0) throw new InvalidDataException("空的队伍和角色配置不应操作游戏。");
+
+        game.Queue(["slot-other", "slot-other", "preset-other", "preset-other", "preset-list", "preset-list",
+                "preset-page", "preset-page", "timeout", "preset-page", "preset-page",
+                "preset-page-top", "preset-page-top",
+                "preset-list", "preset-list", "preset-list", "preset-list", "preset-preview", "preset-preview",
+                "blank", "0P", "0P", "avatar-idle", "avatar-idle", "avatar-active", "avatar-active"],
+            ["L", "preset-menu", "preset-top", "preset-down", "preset-up", "preset-next",
+                "preset-row", "preset-select", "preset-deploy", "2"]);
+        await party.PreparePartyAsync("目标队", "行秋", progress.Add, default);
+        if (!progress.SequenceEqual(new[] { "pots-avatar", "pots-team", "pots-team-list", "pots-team-select", "pots-team-deploy",
+                "pots-team-return", "pots-avatar", "pots-avatar-activate" }))
+            throw new InvalidDataException("选择指定队伍和出战角色的进度不完整。");
+        game.CheckInputs();
+
+        progress.Clear();
+        game.Queue(["slot-other", "slot-other", "preset-deployed", "preset-deployed", "0P", "0P", "avatar-idle", "avatar-idle",
+            "avatar-active", "avatar-active"], ["L", "Escape", "2"]);
+        await party.PreparePartyAsync("目标队", "行秋", progress.Add, default);
+        if (progress.Contains("pots-team-select") || progress.Contains("pots-team-deploy") || !progress.Contains("pots-avatar-activate"))
+            throw new InvalidDataException("已出战队伍不应重新选择或部署，仍应切换到指定角色。");
+        game.CheckInputs();
+
+        progress.Clear();
+        game.Queue(["0P", "0P", "preset-preview", "preset-preview", "preset-deployed", "preset-deployed", "0P", "0P"],
+            ["L", "preset-deploy", "Escape"]);
+        await party.PreparePartyAsync("目标队", "", progress.Add, default);
+        if (progress.Count(stage => stage == "pots-team-deploy") != 1 || progress.Contains("pots-team-select"))
+            throw new InvalidDataException("已选中但未出战的队伍必须部署一次。");
+        game.CheckInputs();
+
+        progress.Clear();
+        game.Queue(["avatar-dim", "avatar-dim"], []);
+        await party.PreparePartyAsync("", "行秋", progress.Add, default);
+        if (!progress.SequenceEqual(new[] { "pots-avatar" })) throw new InvalidDataException("已出战角色不应再次切换。");
+        game.CheckInputs();
+        game.Queue(["0P", "0P", "preset-other", "preset-other", "preset-list", "preset-list"],
+            ["L", "preset-menu", "preset-top", "preset-down", "preset-up", "preset-next", "preset-hover", "preset-scroll"]);
+        game.repeatedState = "preset-page-stalled";
+        try
+        {
+            await party.PreparePartyAsync("目标队", "", progress.Add, default);
+            throw new InvalidDataException("列表未翻页时不应确认队伍。");
+        }
+        catch (NavigationFailure e) when (e.Message == "管理队伍列表未翻页") { }
+        finally { game.repeatedState = null; }
+        game.CheckInputs();
+        Console.WriteLine("Optional team and avatar, stable preset deployment, return to world, correct avatar slot and no repeated input passed.");
+    }
+
+    private void Queue(IEnumerable<string> frames, IEnumerable<string> inputs)
+    {
+        foreach (string frame in frames) states.Enqueue(frame);
+        foreach (string input in inputs) expectedInput.Enqueue(input);
+    }
+
+    private void CheckInputs()
+    {
+        if (states.Count != 0 || expectedInput.Count != 0)
+            throw new InvalidDataException("队伍测试未按指定顺序消费画面和输入。");
+    }
+
+    private static async Task VerifyMissingKeyAsync(SoloCheck game, PotParty party)
+    {
+        // A3: the active first key disappears while the other keys are 91 px apart.
+        foreach (string state in new[] { "slot-idle", "slot-idle", "timeout", "slot-other", "slot-other", "slot-missing", "slot-missing" })
+            game.states.Enqueue(state);
+        game.expectedInput.Enqueue("1");
+        await party.PreparePartyAsync("备用队", "万叶", _ => { }, default);
+        if (game.states.Count != 0 || game.expectedInput.Count != 0)
+            throw new InvalidDataException("切换万叶应只按一次 1，并在缺帧后重新确认两帧。");
+
+        foreach (string state in new[] { "slot-no-arrow", "slot-double", "slot-gap", "slot-bright", "slot-wrong-name" })
+        {
+            game.states.Enqueue(state);
+            game.states.Enqueue(state);
+            game.states.Enqueue("slot-missing");
+            game.states.Enqueue("slot-missing");
+            await party.PreparePartyAsync("备用队", "枫原万叶", _ => { }, default);
+            if (game.states.Count != 0) throw new InvalidDataException($"误认出战状态：{state}");
+        }
+        if (!PotParty.CanRetrySwitch(3,2,2,1,660) ||
+            PotParty.CanRetrySwitch(3,2,2,1,450) || PotParty.CanRetrySwitch(3,2,3,1,760) ||
+            PotParty.CanRetrySwitch(3,2,0,1,900) || PotParty.CanRetrySwitch(3,2,4,1,900) ||
+            PotParty.CanRetrySwitch(3,2,2,4,900))
+            throw new InvalidDataException("动作锁切人重试边界错误");
+        Console.WriteLine("Missing active key, wrong identity, ambiguous arrows, gaps, blocked switch retry and one-shot switching passed.");
+    }
+
     public Mat Capture()
     {
         if (!states.TryDequeue(out var state)) state = repeatedState ?? throw new InvalidDataException();
         if (state == "timeout") throw new TimeoutException("模拟取帧超时");
         if (state == "lost-focus") throw new NavigationFailure("绑定的原神窗口已关闭或不在前台");
+        partyFrame = state.StartsWith("preset-", StringComparison.Ordinal) || state.StartsWith("avatar-", StringComparison.Ordinal) ? state : null;
         var frame = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
         void Paste(string name, int x, int y = 20)
         {
@@ -503,6 +649,58 @@ internal sealed class SoloCheck : IGameWindow
             image.CopyTo(target);
         }
         if (state == "blank") return frame;
+        if (state.StartsWith("slot-", StringComparison.Ordinal))
+        {
+            partyFrame = state;
+            Paste("0P", 230);
+            Paste("MainUI", 20);
+            if (state == "slot-idle") Paste("index_1", 1864, 268);
+            if (state == "slot-bright") Cv2.Rectangle(frame, new Rect(1859, 266, 26, 20), Scalar.White, -1);
+            Paste("index_2", 1864, 359);
+            if (state != "slot-gap") Paste("index_3", 1864, 450);
+            Paste("index_4", 1864, 541);
+            if (state is "slot-idle" or "slot-double") Paste("current_avatar_threshold", 1738, 543);
+            if (state is not ("slot-idle" or "slot-no-arrow")) Paste("current_avatar_threshold", 1738, 270);
+            return frame;
+        }
+
+        if (state is "preset-other" or "preset-preview" or "preset-deployed")
+        {
+            Paste("party_btn_choose_view", 50, state == "preset-preview" ? 1004 : 984);
+            Paste("btn_white_confirm", 1680, 989);
+            if (state == "preset-preview") Paste("TeamEdit", 227, 1008);
+            if (state != "preset-preview")
+            {
+                using var disabled = new Mat(frame, new Rect(1680, 989, 42, 42));
+                disabled.ConvertTo(disabled, -1, 0.18, 125);
+            }
+            return frame;
+        }
+        if (state is "preset-list" or "preset-page" or "preset-page-top" or "preset-page-stalled")
+        {
+            Paste("party_btn_delete", 520, 981);
+            Paste("btn_white_confirm", 150, 989);
+            return frame;
+        }
+        if (state is "avatar-idle" or "avatar-active" or "avatar-dim")
+        {
+            Paste("MainUI", 20);
+            if (state == "avatar-dim")
+                foreach (int top in new[] { 285, 477, 573 })
+                    Cv2.Rectangle(frame, new Rect(1852, top, 26, 21), Scalar.White, -1);
+            Paste("index_1", 1857, 287);
+            Paste("index_2", 1857, 383);
+            if (state == "avatar-dim")
+            {
+                using var dim = new Mat(frame, new Rect(1857, 383, 16, 17));
+                dim.ConvertTo(dim, -1, 0.55);
+            }
+            Paste("index_3", 1857, 479);
+            Paste("index_4", 1857, 575);
+            if (state != "avatar-dim")
+                Paste("current_avatar_threshold", 1748, state == "avatar-active" ? 385 : 289);
+            return frame;
+        }
         if (state is "inventory" or "inventory-no-back")
         {
             if (state == "inventory-no-back" && backs != 0)
@@ -548,6 +746,9 @@ internal sealed class SoloCheck : IGameWindow
         {
             if (expected != ((x, y) switch
                 {
+                    (67, 1000) => "preset-menu", (600, 265) => "preset-row", (171, 1010) => "preset-select",
+                    (1701, 1010) => "preset-deploy",
+                    (350, 842) when partyFrame is "preset-page-top" or "preset-page-stalled" => "preset-next",
                     (350, 222) => "avatar", (480, 310) => "profile",
                     (> 1500, > 980) => "exit", (> 1000, > 700 and < 800) => "confirm",
                     (< 500, > 990) => "field", (< 500, > 945 and < 989) => "option", _ => ""
@@ -557,21 +758,54 @@ internal sealed class SoloCheck : IGameWindow
         (entryClicks ?? throw new NotSupportedException()).Add(new(x, y));
         if (prompt == "复苏") prompt = "";
     }
-    public void MouseDown(string button) => throw new NotSupportedException();
-    public void MouseUp(string button) => throw new NotSupportedException();
-    public void Wheel(int delta) => throw new NotSupportedException();
+    public void MouseDown(string button)
+    {
+        if (button == "right" && movementKeys != null) { movementKeys.Add("+right"); return; }
+        if (button != "left" || expectedInput.Dequeue() != "preset-down") throw new NotSupportedException();
+    }
+    public void MouseUp(string button)
+    {
+        if (button == "right" && movementKeys != null) { movementKeys.Add("-right"); return; }
+        if (button != "left" || expectedInput.Dequeue() != "preset-up") throw new NotSupportedException();
+    }
+    public void Wheel(int delta)
+    {
+        if (delta != -240 || !expectedInput.TryDequeue(out var input) || input != "preset-scroll")
+            throw new NotSupportedException();
+    }
     public void ReleaseAll()
     {
         if (movementTimeout != null) movementTimeout.TrySetResult();
         else if (prompt != "复苏") throw new NotSupportedException();
     }
-    public void MoveTo(int x, int y) => throw new NotSupportedException();
+    public void MoveTo(int x, int y)
+    {
+        if ((x,y) == (700,125) && expectedInput.Dequeue() == "preset-top") return;
+        if ((x, y) != (220, 485) || !expectedInput.TryDequeue(out var input) || input != "preset-hover")
+            throw new NotSupportedException();
+    }
     public void InputText(string value) => throw new NotSupportedException();
     public Task ReturnMainAsync(CancellationToken ct, TimeSpan? limit = null) => throw new NotSupportedException();
     public IReadOnlyList<OcrWord> ReadText(Mat bgr, Rect area) =>
+        partyFrame == "slot-other" && area == new Rect(1490, 140, 315, 630)
+            ? [new("芭芭拉", 1650, 266, 84, 20), new("温迪", 1701, 357, 44, 20),
+               new("魈", 1701, 448, 22, 20), new("恰斯卡", 1680, 539, 64, 20)] :
+        partyFrame?.StartsWith("slot-", StringComparison.Ordinal) == true && area == new Rect(1490, 140, 315, 630)
+            ? [new(partyFrame == "slot-wrong-name" ? "温迪" : "枫原万叶", 1650, 266, 84, 20)] :
+        partyFrame == "preset-preview" && area.Width == 350
+            ? [new("目标队", 120, 1008, 65, 20), new("囝", 227, 1009, 24, 24)] :
+        partyFrame is "preset-other" or "preset-deployed" && area.Width == 350
+            ? [new(partyFrame == "preset-other" ? "其他队" : "目标队", 100, 991, 63, 18)] :
+        partyFrame is "preset-list" && area == new Rect(25, 120, 440, 810) ? [new("目标队", 55, 255, 65, 20)] :
+        partyFrame is "preset-page" or "preset-page-top" or "preset-page-stalled" && area == new Rect(25, 120, 440, 810)
+            ? [new(partyFrame == "preset-page-top" ? "首页队" : "其他队", 55, 820, 65, 20)] :
+        partyFrame is "avatar-idle" or "avatar-active" or "avatar-dim" && area == new Rect(1490, 140, 315, 630)
+            ? [new("行秋", 1701, 380, 44, 20)] :
         prompt == null && area.Width == 670 ? [new("查看资料", 430, 300, 100, 20)] :
         prompt == null && area.Width == 840 && area.Height == 685 ? [new("冒险等阶世界等级", 80, 92, 192, 20)] :
         prompt == null && area.Width == 840 && area.Height == 335 ? [new("UID:100000001", 80, 62, 192, 20)] :
+        area == new Rect(1600, 971, 174, 80) && prompt == "传送"
+            ? [new("传", 1664, 994, 24, 26), new("送", 1692, 994, 24, 26)] :
         area == new Rect(465, 270, 990, 310) ? [new("回到单人模式", 815, 410, 180, 22)] :
         [new(prompt ?? throw new NotSupportedException(), 908, prompt == "确定" ? 737 : 1004, 104, 29)];
 }

@@ -3,6 +3,7 @@ namespace SoulLink.CoopSeat;
 internal interface IGameWindow : IGameFrame
 {
     void SuspendCapture() { }
+    OpenCvSharp.Mat CaptureFresh() => Capture();
     void KeyDown(string key);
     void KeyUp(string key);
     void Press(string key);

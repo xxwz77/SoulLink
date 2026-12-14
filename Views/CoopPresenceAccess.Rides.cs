@@ -44,7 +44,8 @@ internal sealed partial class CoopPresenceAccess
     {
         lock (_gate)
         {
-            if (_heartbeatStopped || !_heartbeatPending.IsCompleted || _pushWork.Values.Any(work => !work.IsCompleted) ||
+            if (_heartbeatStopped || !_leaseHeartbeatPending.IsCompleted || !_heartbeatPending.IsCompleted ||
+                _pushWork.Values.Any(work => !work.IsCompleted) ||
                 _prohibitionWork.Values.Any(work => !work.IsCompleted) ||
                 _hostedRideChecks.Values.Any(check => !check.Result.IsCompleted)) return false;
             _rideRulesSuspended = true;
@@ -95,9 +96,9 @@ internal sealed partial class CoopPresenceAccess
     {
         if (!ClientAccessAllowed || _rideRules is not { } rules || Find(selection) is not { } profile ||
             !HasLaunchProfile(profile, selection.Role)) return false;
-        var clientSession = App.IsCoopClient ? RemoteLink.CoopOwnerSession : null;
-        bool SameProfile() => ClientAccessAllowed && (!App.IsCoopClient || ReferenceEquals(clientSession, RemoteLink.CoopOwnerSession)) &&
-            !ct.IsCancellationRequested && Find(selection) == profile &&
+        var clientSession = RemoteLink.CoopOwnerSession;
+        bool SameProfile() => ClientAccessAllowed && ReferenceEquals(clientSession, RemoteLink.CoopOwnerSession) &&
+            !ct.IsCancellationRequested && !_heartbeatLife.IsCancellationRequested && Find(selection) == profile &&
             ReadSlot(selection) is { Canceled: false } slot && slot.Selection.Role == selection.Role && HasLaunchProfile(profile, selection.Role);
 
         try
@@ -135,6 +136,15 @@ internal sealed partial class CoopPresenceAccess
             if (selection.Role == LocalRole.Alternate && ride is not null && await MaintainGuestReleaseAsync(
                     selection, profile, ride, rules, SameProfile, ct).ConfigureAwait(false)) return false;
 
+            // A new notification can arrive while this seat has a renewal in progress.
+            // Wait for the write gate, then require the ordinary verified receipt.
+            if (_pushedAssignments.ContainsKey(selection.Seat) &&
+                ReadSlot(selection)?.Online is { Status: CoopWriteOutcome.Confirmed, RecheckRequired: true })
+            {
+                var renewalGate = WriteGate(selection);
+                await renewalGate.WaitAsync(ct).ConfigureAwait(false);
+                renewalGate.Release();
+            }
             if (ReadLease(selection) is not { } lease || !SameProfile())
             {
                 if (selection.Role == LocalRole.Main && ride != null && ReadSlot(selection)?.Online?.Lease != ride.Lease)
@@ -176,26 +186,41 @@ internal sealed partial class CoopPresenceAccess
             if (!SameLease()) return false;
             if (ride?.Ride != assignment.RideId)
             {
-                ride = Host.GameSeats.ReservePresenceRide(selection, assignment.RideId, lease.LeaseId,
-                    profile.LocalAccountId!, LaunchGroup(profile, selection.Role), SameLease,
-                    members.Single(member => member.Position == 1).Uid, ToGameMembers(members));
-                if (ride is null) return false;
-                var receivedAt = _clock.GetUtcNow();
-                long? delayMs = assignment.DepartedAt is { } departed && departed <= receivedAt && departed >= receivedAt.AddHours(-3)
-                    ? (long)(receivedAt - departed).TotalMilliseconds : null;
-                var reserved = ride;
-                void MarkDispatched()
+                // A new launch still needs a confirmed lease. Hold the write gate only
+                // while reserving and handing off the task, never during game startup.
+                var dispatchGate = WriteGate(selection);
+                await dispatchGate.WaitAsync(ct).ConfigureAwait(false);
+                Task<bool>? launch = null;
+                CoopPresenceRide reserved;
+                try
                 {
-                    if (!Host.GameSeats.MarkPresenceDispatch(selection, reserved, SameLease))
-                        throw new InvalidOperationException("无法记录当前配置组的发车时间。");
+                    bool AssignmentCurrent() => SameProfile() && HasUniqueSessionBinding(selection) &&
+                        _pushedAssignments.TryGetValue(selection.Seat, out var current) &&
+                        current.RideId == assignment.RideId && current.LeaseId == lease.LeaseId && !current.HostInterrupted &&
+                        (!_pushedTerminations.TryGetValue(selection.Seat, out var terminal) || terminal.LeaseId != lease.LeaseId) &&
+                        !HasPushedRideFailure(assignment.RideId);
+                    if (!AssignmentCurrent() || !SameLease()) return false;
+                    ride = Host.GameSeats.ReservePresenceRide(selection, assignment.RideId, lease.LeaseId,
+                        profile.LocalAccountId!, LaunchGroup(profile, selection.Role), () => AssignmentCurrent() && SameLease(),
+                        members.Single(member => member.Position == 1).Uid, ToGameMembers(members));
+                    if (ride is null) return false;
+                    reserved = ride;
+                    var receivedAt = _clock.GetUtcNow();
+                    long? delayMs = assignment.DepartedAt is { } departed && departed <= receivedAt && departed >= receivedAt.AddHours(-3)
+                        ? (long)(receivedAt - departed).TotalMilliseconds : null;
+                    bool CanContinue() => AssignmentCurrent() && Host.MayContinuePresenceRide(selection, reserved);
+                    void MarkDispatched()
+                    {
+                        if (!Host.GameSeats.MarkPresenceDispatch(selection, reserved, CanContinue))
+                            throw new InvalidOperationException("无法记录当前配置组的发车时间。");
+                    }
+                    if (AssignmentCurrent() && SameLease())
+                        launch = rules.LaunchAsync(new(reserved.LocalAccountId, reserved.GroupName, reserved.Ride, selection.Seat,
+                            members, delayMs, MarkDispatched), CanContinue, ct);
                 }
-                bool LaunchAllowed() => SameLease() &&
-                    _pushedAssignments.TryGetValue(selection.Seat, out var current) &&
-                    current.RideId == reserved.Ride && current.LeaseId == lease.LeaseId && !current.HostInterrupted &&
-                    !HasPushedRideFailure(reserved.Ride);
-                bool accepted = LaunchAllowed() && await rules.LaunchAsync(new(ride.LocalAccountId, ride.GroupName, ride.Ride, selection.Seat,
-                    members, delayMs, MarkDispatched), LaunchAllowed, ct).ConfigureAwait(false);
-                Host.GameSeats.RecordPresenceLaunch(selection, ride, accepted, SameProfile);
+                finally { dispatchGate.Release(); }
+                bool accepted = launch != null && await launch.ConfigureAwait(false);
+                Host.GameSeats.RecordPresenceLaunch(selection, reserved, accepted, SameProfile);
                 ride = Host.GameSeats.ReadPresenceRide(selection);
                 observation = null;
                 ApplicationLog.Write("app", $"feature=coop_presence ride={reserved.Ride:N} launch={(accepted ? "accepted" : "unconfirmed")}");

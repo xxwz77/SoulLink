@@ -114,7 +114,9 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         _bgiIdleSeconds=bgiIdleSeconds;
         _autoMaskStyle=autoMaskStyle;
         _initialPictureSetting=initialPictureSetting;
-        _lifecycle = new(provider.Bind(exact, _view), fence, exact, current, automatic, inspectWindowsReconnect: inspectWindowsReconnect);
+        _lifecycle = new(provider.Bind(exact, _view), fence, exact, current, automatic,
+            inspectWindowsReconnect: inspectWindowsReconnect,
+            checkCurrentAsync: (check, token) => NativeRdpReadyCheck.IsCurrentAsync(Dispatcher, check, token));
         _status.SetResourceReference(StyleProperty, "Caption");
         System.Windows.Automation.AutomationProperties.SetLiveSetting(_status,System.Windows.Automation.AutomationLiveSetting.Polite);
         SetDock(_status, Dock.Top);

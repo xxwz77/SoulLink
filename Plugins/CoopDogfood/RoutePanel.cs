@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -20,6 +21,10 @@ internal sealed class RouteConflictException() : InvalidOperationException("所�
 internal sealed partial class RoutePanel : StackPanel
 {
     internal enum Page { Match, Rooms, Configuration, Solo }
+    internal const string ScreenshotsUnavailable = "当前轻量化BGI执行器不支持保存截图，请更新执行器。";
+    private const string ScreenshotHelp = @"截图只保存在目标游戏会话的本地 %TEMP%\SoulLink\DebugShots，画面可能包含 UID。";
+    private bool screenshotPathsSupported;
+    private string? screenshotFolder;
     private readonly bool guest;
     private Page page;
     private RouteRole? role;
@@ -29,6 +34,9 @@ internal sealed partial class RoutePanel : StackPanel
     private readonly TextBox avatar = Field("", "出战角色", 144), team = Field("", "队伍名", 168);
     private readonly Button start = ButtonFor("开始调试"), stop = ButtonFor("停止调试");
     private readonly Button exitProbe = ButtonFor("验证退出联机");
+    private readonly CheckBox saveScreenshots = new() { Content = "保存截图", Margin = new(0, 5, 10, 0), IsEnabled = false };
+    private readonly TextBlock screenshotHint = Label(ScreenshotHelp);
+    private readonly StackPanel screenshotOptions = new();
     private readonly CheckBox[] routes;
     private string[] singlePlan, teamPlan;
     private bool Single => page == Page.Solo;
@@ -63,8 +71,67 @@ internal sealed partial class RoutePanel : StackPanel
         return title;
     }
 
-    internal RoutePanel(bool guest)
+    private readonly string? preferenceDirectory;
+    private bool screenshotRequested;
+
+    private string? PreferencePath()
     {
+        if (preferenceDirectory == null || role == null) return null;
+        string key = System.Text.Json.JsonSerializer.Serialize(new[] { role.Id, role.Session, role.Uid });
+        string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
+        return Path.Combine(preferenceDirectory, hash + (guest ? ".seat.json" : ".pots.json"));
+    }
+
+    private sealed record DebugSelection(string[] Routes, bool Screenshots);
+
+    private void RestoreDebugSelection()
+    {
+        singlePlan = [(string)routes[0].Tag];
+        screenshotRequested = false;
+        if (PreferencePath() is { } path && File.Exists(path))
+        {
+            try
+            {
+                if (new FileInfo(path).Length <= 1024 &&
+                    System.Text.Json.JsonSerializer.Deserialize<DebugSelection>(File.ReadAllBytes(path)) is { Routes: { } ids } saved &&
+                    ids.All(id => routes.Any(r => (string)r.Tag == id)))
+                {
+                    singlePlan = ids;
+                    screenshotRequested = saved.Screenshots;
+                }
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
+            {
+                ApplicationLog.Write("app", $"feature=coop_dogfood task=debug_selection read={error.GetType().Name}");
+            }
+        }
+        if (Single) SelectRoutes(singlePlan);
+        saveScreenshots.IsChecked = screenshotRequested && saveScreenshots.IsEnabled;
+    }
+
+    private void SaveDebugSelection()
+    {
+        if (!Single || Busy || PreferencePath() is not { } path) return;
+        singlePlan = Plan();
+        if (saveScreenshots.IsEnabled) screenshotRequested = saveScreenshots.IsChecked == true;
+        try
+        {
+            Directory.CreateDirectory(preferenceDirectory!);
+            string temp = path + ".tmp";
+            File.WriteAllBytes(temp, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new DebugSelection(singlePlan, screenshotRequested)));
+            File.Move(temp, path, true);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            status.Text = "本次勾选已生效，无法保存到本地。";
+            ApplicationLog.Write("app", $"feature=coop_dogfood task=debug_selection write={error.GetType().Name}");
+        }
+    }
+
+    private readonly Button repeat = ButtonFor("连测 10 轮");
+    internal RoutePanel(bool guest, string? preferenceDirectory = null)
+    {
+        this.preferenceDirectory = preferenceDirectory;
         this.guest = guest;
         page = guest ? Page.Solo : Page.Match;
         Children.Add(form);
@@ -74,8 +141,9 @@ internal sealed partial class RoutePanel : StackPanel
         setup.Children.Add(identity);
         if (!guest)
         {
-            foreach (var (title, field) in new[] { ("队伍名", team), ("出战角色", avatar) })
+            foreach (var (title, field) in new[] { ("队伍名（可选）", team), ("出战角色（可选）", avatar) })
             {
+                AutomationProperties.SetName(field, title);
                 var caption = Label(title);
                 caption.VerticalAlignment = VerticalAlignment.Center;
                 fields.Children.Add(new WrapPanel { Margin = new(0, 0, 16, 0), Children = { caption, field } });
@@ -83,8 +151,8 @@ internal sealed partial class RoutePanel : StackPanel
             setup.Children.Add(fields);
         }
         setup.Children.Add(hint);
-        string[] names = guest ? ["2P 度假村 · 3 段", "3P 智障厅 · 1 段", "4P 踏鞴砂 · 1 段"]
-            : ["07 城西", "08 城东", "09 城东北", "10 城西南", "99 明蕴镇神像"];
+        string[] names = guest ? ["2P 度假村", "3P 智障厅", "4P 踏鞴砂"]
+            : ["07 城西", "08 城东", "09 城东北", "10 城西南"];
         string[] ids = guest ? PotRoutes.GuestGroups : PotRoutes.Hashes.Keys.ToArray();
         singlePlan = [ids[0]];
         teamPlan = ids;
@@ -96,15 +164,21 @@ internal sealed partial class RoutePanel : StackPanel
         var all = ButtonFor("全选路线");
         var clear = ButtonFor("清空");
         AutomationProperties.SetName(clear, "清空路线选择");
-        all.Click += (_, _) => SelectRoutes(ids);
-        clear.Click += (_, _) => SelectRoutes([]);
+        all.Click += (_, _) => { SelectRoutes(ids); SaveDebugSelection(); };
+        clear.Click += (_, _) => { SelectRoutes([]); SaveDebugSelection(); };
+        foreach (var route in routes) route.Click += (_, _) => SaveDebugSelection();
+        saveScreenshots.Click += (_, _) => SaveDebugSelection();
         choices.Children.Add(all);
         choices.Children.Add(clear);
         routeChoices = choices;
         form.Children.Add(routeSection);
         if (!guest) routeSection.Children.Add(Heading("执行路线"));
         routeSection.Children.Add(choices);
-        if (guest) routeSection.Children.Add(Label("按 2P → 3P → 4P 顺序跑所选路线，每组结束核对终点，不申请联机、不等车。"));
+        if (guest) routeSection.Children.Add(Label("按 2P → 3P → 4P 顺序核对占位终点，不申请联机、不等车。执行器 1.0.27 起各组从最后一个传送点出发。"));
+        AutomationProperties.SetHelpText(saveScreenshots, ScreenshotHelp);
+        screenshotOptions.Children.Add(saveScreenshots);
+        screenshotOptions.Children.Add(screenshotHint);
+        routeSection.Children.Add(screenshotOptions);
         stop.IsEnabled = false;
         controls.Margin = new(0, 12, 0, 0);
         start.SetResourceReference(StyleProperty, "PrimaryButton");
@@ -113,6 +187,10 @@ internal sealed partial class RoutePanel : StackPanel
         controls.Children.Add(stop);
         if (guest)
         {
+            repeat.ToolTip = "连续执行所选占位路线 10 轮，失败或手动停止时结束。";
+            AutomationProperties.SetHelpText(repeat, (string)repeat.ToolTip);
+            repeat.Click += (_, _) => { if (!Busy) Pending = RunAsync(rounds: 10); };
+            controls.Children.Add(repeat);
             controls.Children.Add(exitProbe);
             exitProbe.ToolTip = "仅在当前会话验证控制和退出，不跑路线。房主回到单人模式会让队员离开。";
             AutomationProperties.SetHelpText(exitProbe, (string)exitProbe.ToolTip);
@@ -127,6 +205,25 @@ internal sealed partial class RoutePanel : StackPanel
     }
 
     private string[] Plan() => routes.Where(r => r.IsChecked == true).Select(r => (string)r.Tag).ToArray();
+
+    internal void SetScreenshotSupport(bool supported, bool pathsSupported = false)
+    {
+        saveScreenshots.IsEnabled = supported;
+        saveScreenshots.IsChecked = supported && screenshotRequested;
+        screenshotPathsSupported = pathsSupported;
+        RefreshScreenshotHint();
+    }
+
+    private void RefreshScreenshotHint()
+    {
+        string text = screenshotFolder is { } actual ? $"本轮截图保存在 {actual}，画面可能包含 UID。"
+            : screenshotPathsSupported && DebugScreenshotPath.PreferredFor(role?.Session) is { } preferred
+                ? $"截图保存在 {preferred} 下的本轮子目录，画面可能包含 UID。"
+                : ScreenshotHelp;
+        screenshotHint.Text = saveScreenshots.IsEnabled ? text : $"{ScreenshotsUnavailable} {ScreenshotHelp}";
+        AutomationProperties.SetHelpText(saveScreenshots, screenshotHint.Text);
+    }
+
     private void SelectRoutes(string[] selected)
     {
         foreach (var route in routes) route.IsChecked = selected.Contains((string)route.Tag);
@@ -148,14 +245,16 @@ internal sealed partial class RoutePanel : StackPanel
     internal void SetRole(RouteRole? current)
     {
         if (Busy) return;
-        bool changed = role?.Id != current?.Id || role?.Uid != current?.Uid;
+        bool changed = role?.Id != current?.Id || role?.Uid != current?.Uid || role?.Session != current?.Session;
         role = current;
         if (changed)
         {
             status.Text = "";
+            screenshotFolder = null;
             team.Text = current?.TeamName ?? "";
             avatar.Text = current?.Avatar ?? "";
             if (!guest) ResetRooms(current);
+            RestoreDebugSelection();
         }
         identity.Children.Clear();
         if (current != null)
@@ -170,6 +269,7 @@ internal sealed partial class RoutePanel : StackPanel
             }
             identity.Children.Add(Label("UID " + current.Uid));
         }
+        RefreshScreenshotHint();
         Render();
     }
 
@@ -187,6 +287,7 @@ internal sealed partial class RoutePanel : StackPanel
         team.IsEnabled = avatar.IsEnabled = available;
         routeSection.Visibility = available && (configure || Single) ? Visibility.Visible : Visibility.Collapsed;
         routeChoices.IsEnabled = Single || SelectedRoom == null;
+        screenshotOptions.Visibility = Single ? Visibility.Visible : Visibility.Collapsed;
         start.Visibility = available && (matching || Single) && !Busy ? Visibility.Visible : Visibility.Collapsed;
         save.Visibility = available && configure && !Busy ? Visibility.Visible : Visibility.Collapsed;
         stop.Visibility = Busy ? Visibility.Visible : Visibility.Collapsed;
@@ -194,19 +295,19 @@ internal sealed partial class RoutePanel : StackPanel
         if (!Busy) stop.Content = Single ? "停止调试" : "手动下线";
         start.IsEnabled = exitProbe.IsEnabled = available && !Busy && (matching || Single);
         save.IsEnabled = available && !Busy && configure;
-        exitProbe.Visibility = available && !Busy ? Visibility.Visible : Visibility.Collapsed;
+        repeat.Visibility = exitProbe.Visibility = available && !Busy ? Visibility.Visible : Visibility.Collapsed;
         hint.Text = !available ? "请先在「联机狗粮 → 角色与配置组」为当前会话绑定唯一角色。"
             : guest ? "先退出已有联机，房主退回单人会让队员离开。世界权限统一设为「确认后可加入」。"
-            : Single ? "仅调试当前会话。07 需要万叶，可单选 99 测试传送。"
-            : SelectedRoom != null ? "出战角色请放在队伍首位。路线由所选房间指定。"
-            : "出战角色请放在队伍首位。四人队或选择 07 时，队内需要一名万叶。";
+            : Single ? "仅调试当前会话。07 需要万叶。"
+            : configure ? "队伍名与出战角色可分别留空，留空时跳过对应步骤。所有联机队伍至少需要一名万叶。"
+            : "所有联机队伍至少需要一名万叶。";
     }
 
     private static string? UserMessage(Exception error) =>
         error.Data["SoulLink.GameAutomation.UserMessage"] is string message &&
             message.Length is > 0 and <= 80 && !message.Any(char.IsControl) ? message : null;
 
-    private async Task RunAsync(bool exitOnly = false)
+    private async Task RunAsync(bool exitOnly = false, int rounds = 1)
     {
         bool single = Single;
         if (role is not { } selected || page is Page.Rooms or Page.Configuration || (single ? Run : Match) is not { } execute) return;
@@ -220,6 +321,12 @@ internal sealed partial class RoutePanel : StackPanel
                 single ? "请检查角色绑定和 UID。" : "请选择至少一条 07 至 10 路线。";
             return;
         }
+        bool capture = jobs[selected.Id].SaveScreenshots;
+        if (capture)
+        {
+            screenshotFolder = null;
+            RefreshScreenshotHint();
+        }
         using var source = new CancellationTokenSource();
         ActiveAccounts = jobs.Keys.ToArray();
         cancellation = source;
@@ -228,6 +335,8 @@ internal sealed partial class RoutePanel : StackPanel
         Render();
         status.Text = exitOnly ? $"正在验证 {selected.Name} 退出联机，不跑路线。" :
             single ? $"正在调试 {selected.Name}，请保持原神在前台。" : $"{selected.Name} 已请求匹配，请保持原神在前台。";
+        int round = 1;
+        string Prefix() => rounds > 1 ? $"第 {round}/{rounds} 轮 · " : "";
         string? exitResult = null;
         void Progress(string id, string text)
         {
@@ -235,25 +344,41 @@ internal sealed partial class RoutePanel : StackPanel
                 exitResult = text;
             void Show()
             {
-                if (cancellation == source && id == selected.Id)
-                    status.Text = text switch
-                    { "ready" => "等待组队", "party" => "已核对队伍", _ => text };
+                if (cancellation != source || id != selected.Id) return;
+                if (capture && DebugScreenshotPath.FromNotice(text) is { } location)
+                {
+                    var root = location.Shared ? DebugScreenshotPath.ForAccount(selected.Session) ?? DebugScreenshotPath.PreferredRoot
+                        : DebugScreenshotPath.TempRoot;
+                    screenshotFolder = Path.Combine(root, location.Run);
+                    RefreshScreenshotHint();
+                    return;
+                }
+                status.Text = Prefix() + (text switch { "ready" => "等待组队", "party" => "已核对队伍", _ => text });
             }
             if (Dispatcher.CheckAccess()) Show(); else Dispatcher.InvokeAsync(Show);
         }
         try
         {
-            await execute(jobs, Progress, source.Token);
+            for (; round <= rounds; round++)
+            {
+                source.Token.ThrowIfCancellationRequested();
+                if (rounds > 1) status.Text = Prefix() + "开始占位调试";
+                await execute(jobs, Progress, source.Token);
+                source.Token.ThrowIfCancellationRequested();
+                if (rounds > 1)
+                    ApplicationLog.Write("app", $"feature=coop_dogfood task=seat_test session={selected.Session} round={round}/{rounds} result=completed");
+            }
             status.Text = exitOnly ? (exitResult ?? "未收到退出验证结果") + "。" :
+                rounds > 1 ? $"已完成 {rounds} 轮占位调试，所选终点均已核对。" :
                 guest ? "已核对所选占位路线终点，调试结束。" : "所选路线已完成。";
         }
         catch (Exception error)
         {
             // Worker failures contain a short, validated stage message. Other exceptions may include private paths.
-            status.Text = source.IsCancellationRequested ? "已停止。"
-                : error is NotSupportedException ? "请更新轻量化BGI执行器后再试。"
+            status.Text = Prefix() + (source.IsCancellationRequested ? "已停止。"
                 : error is RouteConflictException conflict ? conflict.Message
-                : UserMessage(error) ?? "任务中断，请检查角色绑定、执行器与会话进度。";
+                : UserMessage(error) ?? (error is NotSupportedException ? "请更新轻量化BGI执行器后再试。"
+                    : "任务中断，请检查角色绑定、执行器与会话进度。"));
             ApplicationLog.Write("app", $"feature=coop_dogfood task={(guest ? "seat_test" : "pots")} result={error.GetType().Name}");
         }
         finally

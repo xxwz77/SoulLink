@@ -22,7 +22,7 @@ internal sealed class WorldEntry : DoorPrompt
 
     private bool OpenObserved(IGameWindow game, TimeSpan elapsed, CancellationToken ct)
     {
-        if (clicks >= 2 || elapsed < nextAttempt) return false;
+        if (clicks >= 5 || elapsed < nextAttempt) return false;
         var last = previous;
         previous = Observed;
         if (last is not { } a || previous is not { } b || Math.Abs(a.X - b.X) > 8 || Math.Abs(a.Y - b.Y) > 8)
@@ -31,19 +31,23 @@ internal sealed class WorldEntry : DoorPrompt
         game.Click(b.X, b.Y);
         previous = null;
         clicks++;
-        nextAttempt = elapsed + TimeSpan.FromSeconds(6);
+        nextAttempt = elapsed + TimeSpan.FromSeconds(Math.Min(30, 6 << (clicks - 1)));
         return true;
     }
 
-    internal static async Task<GameWindow> WaitAsync(bool launching, Action<string> update, CancellationToken ct, Func<GameScreen, OpenCvSharp.Mat, string>? consult = null)
+    internal static async Task<GameWindow> WaitAsync(bool launching, Action<string> update, CancellationToken ct, Func<GameScreen, OpenCvSharp.Mat, string>? consult = null, bool soloRecovery = false,
+        Func<GameWindow, Task>? remoteLogin = null)
     {
         var watch = Stopwatch.StartNew();
-        var limit = TimeSpan.FromSeconds(launching ? 180 : 20);
+        // A process found on entry can still be in the middle of a cold start.
+        var limit = TimeSpan.FromMinutes(5);
         var recovery = new ScreenRecovery(consult);
         var updates = new ResourceUpdateWait();
         using var screens = new GameScreens();
         using var door = new WorldEntry();
-        int retries = 0;
+        int retries = 0, poll = launching ? 900 : 550;
+        string? lastCaptureError = null;
+        bool receivedFrame = false;
         GameWindow? game = null;
         string? last = null;
         void Status(string message)
@@ -63,32 +67,72 @@ internal sealed class WorldEntry : DoorPrompt
                 {
                     game ??= new GameWindow(ct);
                     frame = game.Capture();
-                    retries = 0;
                 }
-                catch (System.Runtime.InteropServices.COMException error)
+                catch (Exception error) when (error is InvalidOperationException or TimeoutException or System.Runtime.InteropServices.COMException)
                 {
-                    game?.Dispose();
-                    game = null;
-                    if (++retries > 3) throw new NavigationFailure($"窗口采集失败 0x{error.HResult:X8}");
-                    door.ResetObservation();
-                    recovery = new ScreenRecovery(consult);
-                    updates.Hold(GameScreen.Unknown, Environment.TickCount64);
-                    Status($"重新建立原神窗口采集 {retries}/3 · 0x{error.HResult:X8}");
-                }
-                catch (Exception error) when (error is InvalidOperationException or TimeoutException)
-                {
+                    ct.ThrowIfCancellationRequested();
+                    bool bound = game != null;
                     game?.Dispose();
                     game = null;
                     door.ResetObservation();
                     recovery = new ScreenRecovery(consult);
                     updates.Hold(GameScreen.Unknown, Environment.TickCount64);
-                    Status(error is TimeoutException ? "等待原神窗口画面" : "请保持原神窗口在前台");
+                    if (error is WindowCaptureFailure or System.Runtime.InteropServices.COMException)
+                    {
+                        lastCaptureError = error is WindowCaptureFailure capture ? capture.Detail : $"窗口采集 · 0x{error.HResult:X8}";
+                        if (error is WindowCaptureFailure { Retryable: false })
+                            throw new NavigationFailure($"窗口采集失败 · {lastCaptureError}");
+                        Status($"正在重建窗口采集 · 0x{error.HResult:X8}");
+                    }
+                    else
+                    {
+                        lastCaptureError = null;
+                        Status(error switch
+                        {
+                            TimeoutException => "等待原神窗口画面",
+                            NavigationFailure => "请保持原神窗口在前台",
+                            _ when !bound => "等待本会话唯一可验证的原神窗口",
+                            _ => "等待原神窗口尺寸稳定（16:9）"
+                        });
+                    }
+                    // Cold startup may recreate the window several times. Use the remaining
+                    // entry budget and release all capture resources between attempts.
+                    int delay = Math.Min(3000, 750 * ++retries);
+                    await Task.Delay(Math.Clamp((int)(limit - watch.Elapsed).TotalMilliseconds, 0, delay), ct);
+                    continue;
                 }
                 if (frame != null && game != null)
                 {
                     using (frame)
                     {
+                        if (watch.Elapsed >= limit) break;
+                        if (!receivedFrame || retries != 0) Status("已收到原神窗口画面");
+                        receivedFrame = true;
+                        lastCaptureError = null;
+                        retries = 0;
                         var screen = screens.Detect(game, frame, door);
+                        if (remoteLogin != null && screen is GameScreen.Prompt or GameScreen.Unknown &&
+                            screens.ReadRemoteLoginPrompt(game, frame, out _))
+                        {
+                            await remoteLogin(game);
+                            throw new InvalidOperationException("已交回联机调度");
+                        }
+                        if (soloRecovery && !game.NeedsStatue && screen != GameScreen.World &&
+                            screen != GameScreen.Door && screen != GameScreen.Updating && screen != GameScreen.Loading &&
+                            Revival.ItemPrompt(game, frame))
+                        {
+                            await Task.Delay(150, ct);
+                            using var check = game.CaptureFresh();
+                            if (!Revival.ItemPrompt(game, check)) continue;
+                            ct.ThrowIfCancellationRequested();
+                            game.Press("Escape");
+                            game.NeedsStatue = true;
+                            Status("已取消道具复苏，等待前往明蕴镇神像");
+                            await Task.Delay(350, ct);
+                            continue;
+                        }
+                        poll = screen == GameScreen.Door ? 550 :
+                            watch.Elapsed.TotalSeconds >= 15 ? 1700 : door.Clicked ? 900 : 550;
                         if (updates.Hold(screen, Environment.TickCount64))
                         {
                             door.ResetObservation();
@@ -115,8 +159,6 @@ internal sealed class WorldEntry : DoorPrompt
                             game = null;
                             return ready;
                         }
-                        if (screen is GameScreen.Login or GameScreen.Server or GameScreen.Verification or GameScreen.Loading or GameScreen.UpdateManual or GameScreen.UpdateNotice)
-                            limit = TimeSpan.FromSeconds(Math.Max(180, limit.TotalSeconds));
                         if (!door.Clicked || screen is not (GameScreen.Unknown or GameScreen.Door))
                             Status(ScreenInfo.Describe(screen));
                         if (recovery.ReturnIfStable(game, screen, ct, frame))
@@ -124,16 +166,20 @@ internal sealed class WorldEntry : DoorPrompt
                             Status($"正在从{ScreenInfo.Describe(screen)}返回主界面");
                             await Task.Delay(300, ct);
                         }
-                        if (screen == GameScreen.Door && door.OpenObserved(game, watch.Elapsed, ct))
+                        bool firstClick = !door.Clicked;
+                        if (screen == GameScreen.Door && watch.Elapsed < limit && door.OpenObserved(game, watch.Elapsed, ct))
                         {
                             Status("已点击进入，等待世界加载");
-                            // An already running client may still be on the door screen.
-                            limit = watch.Elapsed + TimeSpan.FromSeconds(180);
+                            // Only a first confirmed transition earns additional loading time.
+                            if (firstClick && limit - watch.Elapsed < TimeSpan.FromMinutes(3))
+                                limit = watch.Elapsed + TimeSpan.FromMinutes(3);
                         }
                     }
                 }
-                await Task.Delay(game == null || door.Clicked ? 900 : 550, ct);
+                await Task.Delay(poll, ct);
             }
+            ct.ThrowIfCancellationRequested();
+            if (lastCaptureError != null) throw new NavigationFailure($"窗口采集失败 · {lastCaptureError}");
             throw new TimeoutException();
         }
         finally { game?.Dispose(); }

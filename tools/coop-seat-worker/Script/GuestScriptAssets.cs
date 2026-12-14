@@ -67,6 +67,9 @@ internal sealed class GuestScriptAssets(string workerRoot)
     internal static bool IsResortIntro(ReadOnlySpan<byte> bytes) =>
         Convert.ToHexString(SHA256.HashData(bytes)) == Routes[0][0].Hash;
 
+    internal static bool IsHallGlide(ReadOnlySpan<byte> bytes) =>
+        Convert.ToHexString(SHA256.HashData(bytes)) == Routes[1][1].Hash;
+
     internal (string Path, double X, double Y)[] TestRoutes(int position)
     {
         if (position is < 2 or > 4) throw new InvalidDataException();
@@ -80,9 +83,10 @@ internal sealed class GuestScriptAssets(string workerRoot)
 
     internal (string Path, double X, double Y)[] SoloRoutes(int position)
     {
-        // Verify both source files even when omitting the multiplayer preparation.
+        // Verify every signed segment before selecting the solo route.
         var routes = TestRoutes(position);
-        if (position is not (3 or 4) || routes.Length != 2) return routes;
+        if (position == 2) return routes[^1..];
+        if (routes.Length != 2) return routes;
         var intro = SeatRoute.Read(routes[0].Path, "");
         var start = SeatRoute.Read(routes[1].Path, "")[0];
         return intro is [

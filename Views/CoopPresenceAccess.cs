@@ -69,6 +69,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     private readonly ConcurrentDictionary<Guid, Guid> _ownerLinked = new();
     private readonly ConcurrentDictionary<Guid, DateTimeOffset> _ownerRetryAfter = new();
     private readonly IDisposable? _heartbeat;
+    private Task _leaseHeartbeatPending = Task.CompletedTask;
     private Task _heartbeatPending = Task.CompletedTask;
     private bool _heartbeatStopped;
     private int _disposed;
@@ -785,13 +786,6 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         };
     }
 
-    internal bool HasCompletedHostedRide(CoopSelection selection, Guid onlineCommand) =>
-        onlineCommand != Guid.Empty && selection.Role == LocalRole.Main && ReadSlot(selection) is
-        {
-            Canceled: false,
-            Online: { Status: CoopWriteOutcome.Rejected, RecheckRequired: false, Revision: > 0 } online,
-            PresenceRide: { } ride
-        } && online.CommandId == onlineCommand && ride.CompletedOnlineCommand == onlineCommand;
     internal Task<bool> OfflineFromCommandAsync(CoopSelection selection, Func<bool> permitted, CancellationToken ct) =>
         OfflineAsync(selection, ct, permitted, alreadyOfflineIsSuccess: true);
 
@@ -858,18 +852,36 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         lock (_gate)
         {
             if (_heartbeatStopped || _rideRulesSuspended || !ClientAccessAllowed) return;
+            var token = _heartbeatLife.Token;
+            if (_leaseHeartbeatPending.IsCompleted)
+                _leaseHeartbeatPending = Task.Run(() => MaintainLeasesAsync(token));
             if (_heartbeatPending.IsCompleted)
-                _heartbeatPending = MaintainPresenceAsync(_heartbeatLife.Token);
+            {
+                var leases = _leaseHeartbeatPending;
+                _heartbeatPending = Task.Run(async () =>
+                {
+                    await leases.ConfigureAwait(false);
+                    await MaintainRuntimeAsync(token).ConfigureAwait(false);
+                });
+            }
             if (_rideRules != null && _assignmentStream.IsCompleted && RemoteLink.CoopOwnerSession != null)
                 _assignmentStream = WatchAssignmentsAsync(_heartbeatLife.Token);
             QueueGainSync();
         }
     }
 
-    internal Task MaintainPresenceAsync(CancellationToken ct) => Parallel.ForEachAsync(AuthorizedSeats(), ct,
+    internal async Task MaintainPresenceAsync(CancellationToken ct)
+    {
+        await MaintainLeasesAsync(ct).ConfigureAwait(false);
+        await MaintainRuntimeAsync(ct).ConfigureAwait(false);
+    }
+
+    private Task MaintainLeasesAsync(CancellationToken ct) => Parallel.ForEachAsync(AuthorizedSeats(), ct,
+        async (seat, token) => await MaintainSeatAsync(seat.Selection, token).ConfigureAwait(false));
+
+    private Task MaintainRuntimeAsync(CancellationToken ct) => Parallel.ForEachAsync(AuthorizedSeats(), ct,
         async (seat, token) =>
         {
-            await MaintainSeatAsync(seat.Selection, token).ConfigureAwait(false);
             bool waiting = await MaintainAssignmentAsync(seat.Selection, token).ConfigureAwait(false);
             if (seat.Selection.Role == LocalRole.Alternate)
                 await MaintainAlternateScheduleAsync(seat.Selection, waiting, token).ConfigureAwait(false);
@@ -916,14 +928,30 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
 
             // An uncertain renewal is reconciled before issuing any further write.
             if (profile.ActiveNameImageCommand != online.CommandId || profile.ActiveNameImage is not { } image ||
-                !Host.RequireOnlineReadback(selection, online.CommandId) || !Authorized()) return;
-            if (linkExisting) _ownerRetryAfter[selection.Seat] = now.AddMinutes(2);
-            using var reply = await SendAsync(profile, "online", Guid.NewGuid(), online.Lease, ct, nameImageBase64: image,
-                effectiveRole: selection.Role).ConfigureAwait(false);
-            if (reply.IsSuccessStatusCode && RemoteLink.State.SignedIn) _ownerLinked[selection.Seat] = online.Lease;
-            if (reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-                _renewDenied[selection.Seat] = online.Lease;
-            await Host.ReconcileOnlineAsync(selection, online.CommandId, Authorized, ct).ConfigureAwait(false);
+                RemoteLink.CoopOwnerSession is not { } ownerSession || !Authorized() ||
+                Host.BeginOnlineRenewal(selection, online) is not { } renewal) return;
+            try
+            {
+                bool SameOwner() => Authorized() && ReferenceEquals(ownerSession, RemoteLink.CoopOwnerSession);
+                bool SendAllowed() => SameOwner() && Host.MaySendOnlineRenewal(renewal);
+                if (!SendAllowed()) return;
+                if (linkExisting) _ownerRetryAfter[selection.Seat] = now.AddMinutes(2);
+                using var reply = await SendAsync(profile, "online", Guid.NewGuid(), online.Lease, ct, nameImageBase64: image,
+                    effectiveRole: selection.Role, gainCurrent: SendAllowed, accountSession: ownerSession).ConfigureAwait(false);
+                if (reply.IsSuccessStatusCode)
+                {
+                    if (RemoteLink.State.SignedIn) _ownerLinked[selection.Seat] = online.Lease;
+                    await Host.ReconcileOnlineRenewalAsync(renewal, SameOwner, ct).ConfigureAwait(false);
+                }
+                else
+                {
+                    Host.EndOnlineRenewal(renewal);
+                    if (reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+                        _renewDenied[selection.Seat] = online.Lease;
+                    await Host.ReconcileOnlineAsync(selection, online.CommandId, SameOwner, ct).ConfigureAwait(false);
+                }
+            }
+            finally { Host.EndOnlineRenewal(renewal); }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is HttpRequestException or IOException or UnauthorizedAccessException or JsonException or
@@ -944,7 +972,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         {
             _heartbeatStopped = true;
             pending = Task.WhenAll(_pushWork.Values.Concat(_prohibitionWork.Values).Concat(_hostedRideChecks.Values.Select(check => (Task)check.Result))
-                .Append(_heartbeatPending).Append(_gainWork).Append(_assignmentStream));
+                .Append(_leaseHeartbeatPending).Append(_heartbeatPending).Append(_gainWork).Append(_assignmentStream));
         }
         _heartbeat?.Dispose();
         AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;

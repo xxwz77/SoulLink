@@ -16,21 +16,43 @@ internal sealed class MapStability : IDisposable
 
     internal bool Observe(Mat frame, int slider)
     {
-        // Exclude the quest list, side panels, slider and bottom status bar.
-        using var terrain = new Mat(frame, new Rect(416, 120, 992, 832));
-        Cv2.Resize(terrain, _small, new Size(248, 208), interpolation: InterpolationFlags.Area);
-        Cv2.CvtColor(_small, _gray, ColorConversionCodes.BGR2GRAY);
-        if (_samples > 0 && Math.Abs(slider - _slider) <= 1)
-        {
-            Cv2.Absdiff(_gray, _baseline, _delta);
-            Cv2.Threshold(_delta, _delta, 10, 255, ThresholdTypes.Binary);
-            if (Cv2.CountNonZero(_delta) <= _delta.Total() / 100)
-                return ++_samples >= 3;
-        }
+        ReadTerrain(frame, _small, _gray);
+        if (_samples > 0 && Math.Abs(slider - _slider) <= 1 && !TerrainChangedSince(_baseline))
+            return ++_samples >= 3;
         _gray.CopyTo(_baseline);
         _slider = slider;
         _samples = 1;
         return false;
+    }
+
+    internal bool TerrainChangedSince(Mat previous)
+    {
+        Cv2.Absdiff(_gray, previous, _delta);
+        Cv2.Threshold(_delta, _delta, 10, 255, ThresholdTypes.Binary);
+        return Cv2.CountNonZero(_delta) > _delta.Total() / 100;
+    }
+
+    internal static Mat Snapshot(Mat frame)
+    {
+        using var small = new Mat();
+        var gray = new Mat();
+        try { ReadTerrain(frame, small, gray); }
+        catch { gray.Dispose(); throw; }
+        return gray;
+    }
+
+    internal static bool IsBlackTerrain(Mat snapshot)
+    {
+        Cv2.MeanStdDev(snapshot, out var mean, out var contrast);
+        return mean.Val0 < 42 && contrast.Val0 < 13;
+    }
+
+    private static void ReadTerrain(Mat frame, Mat small, Mat gray)
+    {
+        // Exclude the quest list, side panels, slider and bottom status bar.
+        using var terrain = new Mat(frame, new Rect(416, 120, 992, 832));
+        Cv2.Resize(terrain, small, new Size(248, 208), interpolation: InterpolationFlags.Area);
+        Cv2.CvtColor(small, gray, ColorConversionCodes.BGR2GRAY);
     }
 
     public void Dispose()

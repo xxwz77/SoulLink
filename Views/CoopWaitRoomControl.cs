@@ -451,7 +451,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         var panels = _routePanels.Values.ToArray();
         foreach (var panel in panels) panel.Cancel();
         // Drain all readers. A completed history query cannot own a seat or a schedule.
-        var reads = Task.WhenAll([_readEvents, _readRides, .. _boardReads]);
+        var reads = Task.WhenAll([_readEvents, _readRides, .. _boardReads, .. panels.Select(panel => panel.RoomRead)]);
         var work = Task.WhenAll(_pending, _rideReportPending, _adminMenuWork, _schedule.Pending,
             _alternateSchedule.Pending, _roomSettings.Pending, Task.WhenAll(panels.Select(panel => panel.Pending)));
         try { await reads; }
@@ -473,6 +473,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             _ticker=TickHub.Register("coop.online.members",5,() =>
             {
                 _roomSettings.Refresh();
+                RefreshVisiblePotRooms();
                 Run(null);
             });
             _roomSettings.SetActive(_activity.Token);

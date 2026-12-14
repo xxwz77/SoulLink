@@ -154,6 +154,13 @@ internal sealed class SeatMapFeatures : IDisposable
         return transform;
     }
 
+    internal static SeatMapFeatures PrepareGlobal(string root)
+    {
+        var features = new SeatMapFeatures(root, 256);
+        try { features.EnsureGlobal(); return features; }
+        catch { features.Dispose(); throw; }
+    }
+
     private void EnsureGlobal()
     {
         if (_global is not null)

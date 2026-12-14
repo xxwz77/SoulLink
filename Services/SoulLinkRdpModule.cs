@@ -61,6 +61,11 @@ internal static class SoulLinkRdpModule
         string.Equals(Path.GetFileName(path), PayloadDirectory, StringComparison.OrdinalIgnoreCase) &&
         Path.GetFileName(Path.GetDirectoryName(path))?.StartsWith("SoulLink-Module-", StringComparison.OrdinalIgnoreCase) == true;
 
+    internal static bool IsBuiltInPackage(string path) =>
+        IsExtractedPackage(path) &&
+        Path.GetFileName(Path.GetDirectoryName(path))?.StartsWith(DesktopPlugins.BuiltInRdpCachePrefix,
+            StringComparison.Ordinal) == true;
+
     internal static VerifiedPayload? ReadVerifiedPayload(string path) =>
         VerifiedPackages.TryGetValue(path, out var payload) ? payload : null;
 
@@ -161,7 +166,7 @@ internal static class SoulLinkRdpModule
             !string.Equals(Path.GetFileName(path), PayloadDirectory, StringComparison.Ordinal)) return false;
         string? parent = Path.GetDirectoryName(path);
         return string.Equals(parent, hostDirectory, StringComparison.OrdinalIgnoreCase) ||
-            (Path.GetFileName(parent)?.StartsWith("SoulLink-Module-", StringComparison.Ordinal) == true &&
+            (IsBuiltInPackage(path) &&
              string.Equals(Path.GetDirectoryName(parent), Path.TrimEndingDirectorySeparator(Path.GetTempPath()),
                  StringComparison.OrdinalIgnoreCase));
     }

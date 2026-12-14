@@ -55,7 +55,11 @@ internal sealed partial class CoopAlternateScheduleControl : StackPanel
         Children.Add(_closeAdmittedBgi);
         var holdingTimeout = new TextBlock
         {
+#if COOP_DOGFOOD_MODULE
+            Text = "轻量节能占位每分钟检查一次。支持逐席超时的房间按历史平均踢人时间加 8 分钟，2P、3P、4P 分别为 22 分 54 秒、30 分 07 秒、42 分 40 秒。到期后按通知离队。房主本车继续运行，北京时间次日零点恢复上线资格。",
+#else
             Text = "轻量节能占位每分钟检查一次。2P、3P、4P 分别限时 20、35、50 分钟。超时由联机服务通知离队，房主冻结至次日零点。",
+#endif
             TextWrapping = TextWrapping.Wrap,
             Margin = new(0, 0, 0, 6)
         };

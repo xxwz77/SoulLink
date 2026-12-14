@@ -196,6 +196,15 @@ internal static partial class BgiLogParser
                 host = true;
             }
             if (host && !all && StrictCancellation(text)) canceled = true;
+            // 跑图时的房主人数可核实刚才的踢人。只认可同一脚本内预期的一人变化，
+            // 不以跑图日志发起踢人，也不使用其他世界的队伍人数。
+            if (pendingKick is 2 or 3 && !canceled && CoopRunEvidence.Match(text) is { Success: true } context &&
+                context.Groups["host"].Success)
+            {
+                int remaining = context.Groups["players"].ValueSpan[0] - '0';
+                if (remaining == count - 1) confirmedKicks |= 1 << pendingKick;
+                if (remaining != count) pendingKick = 0;
+            }
             if (host && HostPlayerCount.Match(text) is { Success: true } detected)
             {
                 int current = detected.Groups["count"].ValueSpan[0] - '0';

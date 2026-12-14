@@ -15,6 +15,9 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
     private readonly CoopLaunchQueue _launchQueue = launchSettings.Queue;
     private readonly CoopMainRoleCycleStore _roleCycles = new(AppIdentity.DataDir);
     public bool ProvidesAlternateLaunch(string group) => group == IndependentGuestGroup;
+    public bool PreserveHostGroupOnFailure => false;
+    public bool LocalGroupCompleted(CoopSelection selection, CoopPresenceRide ride) =>
+        manualHostTasks.LocalGroupCompleted(selection, ride);
     internal bool IsCoolingDown => _launchQueue.IsCoolingDown || GuestsBusy;
 
     public CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId) => launchSettings.RoleWindow(key, accountId);
@@ -119,9 +122,14 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
             }
         }
 
-        var result = await groups.LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress,
-            current, ct, launchSettings.CloseGameBeforeLaunch(ride.AccountId))
-            .ConfigureAwait(false);
+        bool closeGame = launchSettings.CloseGameBeforeLaunch(ride.AccountId);
+        var result = FindOwnMember(ride.Seat, ride.Members) is { Position: 1 }
+            ? await new TrackedGroupLaunch((sessionId, sid, requested, receipt) =>
+                    manualHostTasks.RecordDispatch(Presence, ride, sessionId, sid, requested, receipt))
+                .LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress, current, ct, closeGame)
+                .ConfigureAwait(false)
+            : await groups.LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress,
+                current, ct, closeGame).ConfigureAwait(false);
         string session = result.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "unresolved";
         string received = ride.AssignmentDelayMs?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
         string error = result.Error == null ? "" : $" error={result.Error} hresult=0x{result.HResult:X8}";
@@ -198,7 +206,7 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
                 return;
         }
 
-        if (!await LeaveInterruptedGuestAsync(seat, ct).ConfigureAwait(false)) return;
+        if (!await LeaveForcedGuestAsync(seat, ct).ConfigureAwait(false)) return;
         bool MayRequeue() => !seat.IsMain && seat.IsCurrent &&
             AllowsRequeue(seat.Settings, seat.LocalNow);
         if (!seat.IsCurrent) return;

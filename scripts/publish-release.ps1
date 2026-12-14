@@ -6,7 +6,8 @@ param(
     [string]$WindowsUpdateSourceFile,
     [string]$ExperimentalQqPackageDirectory,
     [string]$RemoteClientReleaseFile,
-    [switch]$ValidateNotesOnly
+    [switch]$ValidateNotesOnly,
+    [string]$SoulLinkBuiltinRdpPayload = $env:SOULLINK_BUILTIN_RDP_PAYLOAD
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -87,6 +88,15 @@ try {
         Write-Host "已核对 v$version 更新说明及历史文件。"
         return
     }
+    if (-not $SoulLinkBuiltinRdpPayload) { throw '请通过 SoulLinkBuiltinRdpPayload 指定已审核的内置 RDP 资源目录。' }
+    $rdp = (Resolve-Path -LiteralPath $SoulLinkBuiltinRdpPayload).ProviderPath
+    $offer = Get-Content -LiteralPath (Join-Path $rdp 'offer.json') -Raw -Encoding utf8 | ConvertFrom-Json
+    $package = Get-Item -LiteralPath (Join-Path $rdp 'package.zip')
+    if ($offer.id -cne 'soullink-rdp' -or $offer.author -cne 'SoulLink' -or
+        !$offer.signature -or !$offer.presentationSignature -or !$offer.authorBindingSignature -or !$offer.authorFingerprint -or
+        $offer.size -ne $package.Length -or (Get-FileHash -LiteralPath $package.FullName -Algorithm SHA256).Hash -ine $offer.sha256) {
+        throw '内置 RDP 资源与审核条目不一致。'
+    }
     $agentVersion = Get-Version Agent/SoulLink.Agent.csproj
     $brokerVersion = Get-Version Agent/SoulLink.Broker.csproj
     if ((Get-Version SoulLink.csproj AgentVersion) -ne $agentVersion) { throw '主程序和代理的版本要求不一致' }
@@ -98,7 +108,7 @@ try {
     $built = Join-Path $work.FullName 'tools'
     New-Item -Type Directory $core, $agent, $broker, $built, "$core/tools", "$core/docs", $output -Force | Out-Null
 
-    Build-Package SoulLink.csproj $client @('-f', 'net11.0-windows10.0.26100.0', '-p:BuildReleaseTools=false', '-p:SoulLinkDesktopFlavor=Public')
+    Build-Package SoulLink.csproj $client @('-f', 'net11.0-windows10.0.26100.0', '-p:BuildReleaseTools=false', '-p:SoulLinkDesktopFlavor=Public', "-p:SoulLinkBuiltinRdpPayload=$rdp")
     Build-Package Agent/SoulLink.Agent.csproj "$built/agent" @('-p:BaseIntermediateOutputPath=obj/agent-release/')
     Build-Package Agent/SoulLink.Broker.csproj "$built/broker" @('-p:BaseIntermediateOutputPath=obj/broker-release/')
     Build-Package tools/updater/SoulLink.Updater.csproj "$built/updater"

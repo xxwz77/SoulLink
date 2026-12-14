@@ -1,17 +1,37 @@
 using System;
+#if COOP_DOGFOOD_MODULE
+using System.Collections.Generic;
+#endif
 using System.Globalization;
 using System.IO;
 using System.Text;
 using System.Text.RegularExpressions;
 
+#if COOP_DOGFOOD_MODULE
+using SoulLink.Services;
+namespace SoulLink.Services.CoopDispatch;
+#else
 namespace SoulLink.Services;
+#endif
+#if COOP_DOGFOOD_MODULE
+
+internal enum BgiDispatchedGroupState { AwaitingStart, Running, Completed, Failed, Stopped, Superseded, Unavailable }
+
+internal readonly record struct BgiDispatchedGroupStatus(BgiDispatchedGroupState State,
+    DateTime? StartedAt = null, DateTime? EndedAt = null, bool WasCompleted = false);
+#endif
 
 /// <summary>
 /// Identifies a public BetterGI task from ordered lifecycle events from its official loggers.
 /// Each named child in a one-dragon run requires a one-dragon dispatch followed by its group start.
 /// </summary>
 internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, DateTime now, bool hasBeginning,
+#if COOP_DOGFOOD_MODULE
+    BgiActiveTaskKind? expectedKind = null, string expectedName = "", string? completionGroup = null,
+    DateTimeOffset? dispatchedGroupAt = null, string? dispatchedHostUid = null)
+#else
     BgiActiveTaskKind? expectedKind = null, string expectedName = "", string? completionGroup = null)
+#endif
 {
     private const string LegacyDragonLogger = "BetterGenshinImpact.ViewModel.Pages.OneDragonFlowViewModel";
     private const string DragonLogger = "BetterGenshinImpact.GameTask.OneDragon.OneDragonTask";
@@ -37,8 +57,14 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     private string _logger = "", _lastFile = "", _startedGroup = "";
     private bool _current, _groupExecuted, _dragonExecuted, _dragonFailed;
     private DateTime _at;
+#if COOP_DOGFOOD_MODULE
+    private List<BgiCoopSeatLogLine>? _dispatchCoopLines;
+#endif
 
     internal DateTime? CompletedAt { get; private set; }
+#if COOP_DOGFOOD_MODULE
+    internal BgiDispatchedGroupStatus DispatchedGroup { get; private set; }
+#endif
 
     internal BgiActiveTask? ActiveTask
     {
@@ -92,6 +118,9 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
 
     private void Observe(string logger, string message, BgiLogBatchLine line, string file, long offset, DateTime at)
     {
+#if COOP_DOGFOOD_MODULE
+        if (dispatchedGroupAt is { } dispatched) ObserveDispatchedGroup(logger, message, line, at, dispatched);
+#endif
         if (logger is DragonLogger or LegacyDragonLogger)
         {
             if (message.StartsWith(DragonConfig, StringComparison.Ordinal)
@@ -239,6 +268,90 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
         }
     }
 
+#if COOP_DOGFOOD_MODULE
+    private void ObserveDispatchedGroup(string logger, string message, BgiLogBatchLine line, DateTime at, DateTimeOffset dispatched)
+    {
+        var group = DispatchedGroup;
+        if (group.State == BgiDispatchedGroupState.Superseded) return;
+
+        bool groupStart = logger == ScriptLogger && line.GroupEvent is { Kind: BgiGroupEventKind.Start };
+        if (groupStart)
+        {
+            var start = line.GroupEvent!.Value;
+            DispatchedGroup = group.State == BgiDispatchedGroupState.AwaitingStart && at <= dispatched.LocalDateTime.AddMinutes(2) &&
+                start.Name == expectedName && start.ScriptCount > 0 && _dragon.Length == 0 && _standaloneKnown
+                ? new(BgiDispatchedGroupState.Running, at)
+                : group with { State = BgiDispatchedGroupState.Superseded };
+            if (DispatchedGroup.State == BgiDispatchedGroupState.Running && dispatchedHostUid != null)
+                _dispatchCoopLines = [new(new DateTimeOffset(at).ToUnixTimeMilliseconds(), expectedName, message)];
+            return;
+        }
+        if ((logger is DragonLogger or LegacyDragonLogger && message.StartsWith(DragonConfig, StringComparison.Ordinal)) ||
+            (logger == ScriptControlLogger && group.State != BgiDispatchedGroupState.AwaitingStart &&
+                message.StartsWith(GroupSequence, StringComparison.Ordinal)) ||
+            (logger == RunnerLogger && group.EndedAt.HasValue &&
+                message is "任务启动！" or "→ 任务启动！" or "→ \"任务启动！\""))
+        {
+            DispatchedGroup = group with { State = BgiDispatchedGroupState.Superseded };
+            return;
+        }
+
+        if ((logger == HotkeyLogger && BgiLogParser.IsStopHotkey(message)) ||
+            (logger == ControlLogger && message == "启动等待已取消，未开始执行任务") ||
+            (logger == ScriptLogger && message.StartsWith("取消执行配置组", StringComparison.Ordinal)) ||
+            (logger == RunnerLogger && message.StartsWith("任务中断", StringComparison.Ordinal)) ||
+            (group.State == BgiDispatchedGroupState.Running && line.IsInterruptionSignal))
+        {
+            DispatchedGroup = group with { State = BgiDispatchedGroupState.Stopped, EndedAt = at };
+            return;
+        }
+
+        if (group.State == BgiDispatchedGroupState.Running && (line.CoopProhibited ||
+            (logger == ScriptLogger && BgiLogParser.IsCoopProhibitionException(message))))
+        {
+            DispatchedGroup = group with { State = BgiDispatchedGroupState.Stopped, EndedAt = at };
+            return;
+        }
+
+        if (group.State == BgiDispatchedGroupState.Running && _dispatchCoopLines is { } coop && BgiLogParser.IsNativeCoopEvent(message))
+        {
+            // A noisy or ambiguous log cannot provide affirmative completion evidence.
+            if (coop.Count >= 4096)
+            {
+                DispatchedGroup = group with { State = BgiDispatchedGroupState.Superseded };
+                _dispatchCoopLines = null;
+                return;
+            }
+            coop.Add(new(new DateTimeOffset(at).ToUnixTimeMilliseconds(), expectedName, message));
+        }
+
+        if (group.State != BgiDispatchedGroupState.Running || logger != ScriptLogger ||
+            line.GroupEvent is not { } terminal || terminal.Name != expectedName || at < group.StartedAt) return;
+        if (terminal.Kind == BgiGroupEventKind.Finish && _dispatchCoopLines is { } observed && dispatchedHostUid != null)
+        {
+            var outcome = BgiLogParser.ReadNativeCoopSeat(observed, dispatched.ToUnixTimeMilliseconds(), expectedName, dispatchedHostUid);
+            _dispatchCoopLines = null;
+            if (outcome.RosterCanceled || outcome.HostFailure != BgiCoopHostFailure.None)
+            {
+                DispatchedGroup = group with
+                {
+                    State = outcome.RosterCanceled ? BgiDispatchedGroupState.Stopped : BgiDispatchedGroupState.Failed,
+                    EndedAt = at,
+                };
+                return;
+            }
+        }
+        DispatchedGroup = terminal.Kind switch
+        {
+            BgiGroupEventKind.Finish when _groupExecuted => group with
+                { State = BgiDispatchedGroupState.Completed, EndedAt = at, WasCompleted = true },
+            BgiGroupEventKind.Fail when terminal.Result.Equals("Failed", StringComparison.OrdinalIgnoreCase) =>
+                group with { State = BgiDispatchedGroupState.Failed, EndedAt = at },
+            _ => group with { State = BgiDispatchedGroupState.Stopped, EndedAt = at },
+        };
+    }
+
+#endif
     private void ClearGroup()
     {
         _group = _groupId = _script = "";

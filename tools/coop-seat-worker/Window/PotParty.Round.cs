@@ -24,7 +24,7 @@ internal sealed partial class PotParty
         string? previous = null;
         bool sawWorld = false;
         var clock = Stopwatch.StartNew();
-        while (clock.Elapsed < (limit ?? TimeSpan.FromSeconds(8)))
+        while (clock.Elapsed < (limit ?? PartyUiWait))
         {
             ct.ThrowIfCancellationRequested();
             using var frame = GameVision.CaptureIfAvailable(_game);
@@ -74,11 +74,11 @@ internal sealed partial class PotParty
 
         // If the game exposes a profile from the request, the original request must still be live on return.
         if (JoinSeconds(frame) is not >= 4) return null;
-        var before = Stopwatch.GetTimestamp();
-        var uid = await ReadProfileUidAsync(ApplicantAvatar, ct, allowDirectProfile: true).ConfigureAwait(false);
-        if (uid is null || Stopwatch.GetElapsedTime(before) >= TimeSpan.FromSeconds(3)) return null;
-        using var returned = _game.Capture();
-        if (!SameJoinRequest(frame, returned, request) || JoinSeconds(returned) is not { } remaining
+        var uid = await ReadProfileUidAsync(ApplicantAvatar, ct, allowDirectProfile: true, wait: TimeSpan.FromSeconds(3))
+            .ConfigureAwait(false);
+        if (uid is null) return null;
+        using var returned = GameVision.CaptureIfAvailable(_game);
+        if (returned is null || !SameJoinRequest(frame, returned, request) || JoinSeconds(returned) is not { } remaining
             || remaining < 1 || remaining > JoinSeconds(frame))
             return null;
         return (uid, false, remaining);
@@ -91,9 +91,6 @@ internal sealed partial class PotParty
         using var second = new Mat(after, JoinIdentityArea);
         return Cv2.Norm(first, second, NormTypes.L1) <= JoinIdentityArea.Width * JoinIdentityArea.Height * 3 * 1.5;
     }
-
-    private static bool ClaimPending(Dictionary<string, long> accepted, HashSet<string> present) => accepted.Any(entry =>
-        !present.Contains(entry.Key) && Stopwatch.GetElapsedTime(entry.Value) < TimeSpan.FromSeconds(12));
 
     internal async Task EndRoundAsync(CancellationToken ct)
     {

@@ -13,6 +13,8 @@ internal static class NativeTabReconnectCheck
     internal static async Task RunAsync()
     {
         await CheckGraphicsFallbackAsync();
+        await CheckLiveGraphicsFallbackAsync();
+        await CheckQueuedCurrentAsync();
         foreach (var intent in new[] { NativeTabIntent.Auto, NativeTabIntent.Manual, NativeTabIntent.Reconnect })
         {
             var resume = new Provider(Local, original: Login);
@@ -43,6 +45,14 @@ internal static class NativeTabReconnectCheck
         await WaitFor(Start(manualOnly, (_, expected, stage) => Evaluate([Detached], expected, stage),
             NativeTabIntent.Manual, singleSession: true), NativeTabState.ReconnectBlocked);
         Check(manualOnly.Dials == 0, "single session policy alone is not an unattended grant");
+        var explicitOpen = new Provider(Local, original: Login, permitUnattended: false, savedBackground: true);
+        var manualTab = Start(explicitOpen, (_, expected, stage) =>
+            Evaluate(stage == Stage.Active ? [Login] : [Detached], expected, stage), NativeTabIntent.Manual, singleSession: true);
+        await WaitFor(manualTab, NativeTabState.Connected);
+        Check(explicitOpen.Dials == 1 && explicitOpen.InputConfirmations == 1 && explicitOpen.ExpectedLogin == Detached,
+            "a fresh manual gesture does not mask a separately verified matching background grant");
+        explicitOpen.DropOriginal();
+        await manualTab.RetireAsync();
         foreach (var intent in new[] { NativeTabIntent.Manual, NativeTabIntent.Auto, NativeTabIntent.Reconnect, NativeTabIntent.PasswordLogin })
         {
             var existing = new Provider(Local with { Host = "127.0.0.2" });
@@ -261,6 +271,33 @@ internal static class NativeTabReconnectCheck
     {
         NativeLoginOutcome decodeError = NativeLoginOutcome.GraphicsDecodeFailure;
         NativeLoginOutcome ready = NativeLoginOutcome.Authenticated;
+        foreach (bool alreadyDetached in new[] { false, true })
+        {
+            int waiting = 0;
+            var gpu = new Provider(Local, reconnected: Login, graphicsOutcomes: [decodeError, ready], verifiedFailure: true);
+            var recovered = Start(gpu, (_, expected, stage) => Evaluate(stage switch
+            {
+                Stage.Capture or Stage.Active => [Login],
+                Stage.Disconnected when ++waiting == 1 => [Login],
+                _ => alreadyDetached || gpu.Credentials != 0 ? [Detached] : []
+            }, expected, stage), singleSession: true);
+            await WaitFor(recovered, NativeTabState.Connected);
+            Check(waiting == 2 && gpu.Dials == 2 && gpu.Credentials == 2 && gpu.ExpectedLogin == Detached &&
+                gpu.GraphicsAdvances == 1 && gpu.InputConfirmations == 1,
+                "0x314 waits for disconnect then recovers the same desktop with a fresh verified stream");
+            gpu.DropOriginal();
+            await recovered.RetireAsync();
+        }
+        foreach (var changed in new[] { Replacement, Detached with {LogonTime = Login.LogonTime + 1} })
+        {
+            var gpu = new Provider(Local, graphicsOutcomes: [decodeError, ready], verifiedFailure: true);
+            var stopped = await WaitFor(Start(gpu, (_, expected, stage) => Evaluate(stage switch
+            {
+                Stage.Capture => [Login], Stage.Disconnected => [changed], _ => []
+            }, expected, stage), singleSession: true), NativeTabState.PictureRecoveryStopped);
+            Check(gpu.Dials == 1 && gpu.Credentials == 1 && gpu.GraphicsAdvances == 0 &&
+                stopped.ReconnectRefusal?.Contains("解码") == true, "0x314 protects a replaced desktop and explains the graphics failure");
+        }
         foreach (var intent in new[] { NativeTabIntent.Manual, NativeTabIntent.Auto })
         {
             bool background = intent == NativeTabIntent.Auto;
@@ -375,6 +412,181 @@ internal static class NativeTabReconnectCheck
     private static RdpReconnectSession.Review Evaluate(Session?[]? roster, Session? expected, Stage stage) =>
         RdpReconnectSession.Evaluate(roster, Login.OwnerSid, expected?.Id ?? 0, 1, stage, expected);
 
+    private static async Task CheckLiveGraphicsFallbackAsync()
+    {
+        NativeLoginOutcome ready = NativeLoginOutcome.Authenticated;
+        var released = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var provider = new Provider(Local, reconnected: Login, permitUnattended: false, savedBackground: true,
+            finishDisposal: released.Task, liveGraphicsDial: 2, verifiedFailure: true,
+            graphicsOutcomes: [NativeLoginOutcome.GraphicsDecodeFailure, ready, ready]);
+        int disconnectedChecks = 0;
+        var tab = Start(provider, (_, expected, stage) => Evaluate(stage switch
+        {
+            Stage.Active or Stage.Capture => [Login],
+            Stage.Disconnected when provider.Dials == 2 && ++disconnectedChecks == 1 => [Login],
+            _ => provider.Credentials > 0 ? [Detached] : []
+        }, expected, stage), NativeTabIntent.Manual, singleSession: true);
+        var cpu = await WaitFor(tab, NativeTabState.Connected);
+        Check(cpu.Attempt == 2 && provider.GraphicsAdvances == 1, "confirmed GPU fault recovers the original desktop on CPU GFX");
+        provider.DropOriginal(NativeTabDisconnect.GraphicsUnavailable);
+        await provider.ConnectionDisposalStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(provider.Dials == 2 && provider.ConnectionDisposals == 0 && provider.Retired == 1,
+            "a finished GFX poll does not release the fence while its connection is still closing");
+        released.SetResult();
+        var bitmap = await WaitFor(tab, NativeTabState.Connected, attempt: 3);
+        Check(bitmap.Generation == cpu.Generation && disconnectedChecks == 2 && provider.Dials == 3 &&
+            provider.Credentials == 3 && provider.Retired == 2 && provider.ConnectionDisposals == 1 &&
+            provider.ExpectedLogin == Detached && provider.GraphicsSequences == 1 && provider.GraphicsAdvances == 2 &&
+            provider.InputConfirmations == 2 && provider.DialAuthorizations.SequenceEqual([false, true, true]),
+            "the same recovery sequence reaches Bitmap after CPU GFX, using a saved grant and checking the same detached login");
+        await tab.RetireAsync();
+
+        foreach (var (name, roster) in new (string, Session?[])[]
+        {
+            ("a session still connecting", [Login with { State = "Conn" }]),
+            ("an owner change on the same session ID", [Detached with { OwnerSid = Replacement.OwnerSid + "-other" }]),
+            ("a reused session ID", [Detached with { LogonTime = Detached.LogonTime + 1 }]),
+            ("multiple Windows logins", [Detached, Replacement])
+        })
+        {
+            var guarded = new Provider(Local, original: Login, graphicsOutcomes: [ready, ready]);
+            var guardedTab = Start(guarded, (_, expected, stage) =>
+                Evaluate(stage == Stage.Disconnected ? roster : [], expected, stage), singleSession: true);
+            await WaitFor(guardedTab, NativeTabState.Connected);
+            guarded.DropOriginal(NativeTabDisconnect.GraphicsUnavailable);
+            await WaitFor(guardedTab, NativeTabState.PictureRecoveryStopped);
+            Check(guarded.Dials == 1 && guarded.Credentials == 1 && guarded.GraphicsAdvances == 0,
+                $"live graphics fallback protects {name}");
+        }
+
+        foreach (var (name, saved, revoke, fault) in new[]
+        {
+            ("no saved background approval", false, false, NativeTabDisconnect.GraphicsUnavailable),
+            ("approval revoked during the Windows roster inspection", true, true, NativeTabDisconnect.GraphicsUnavailable),
+            ("an unverified local presentation failure", true, false, NativeTabDisconnect.PicturePresentationFailed)
+        })
+        {
+            var guarded = new Provider(Local, original: Login, permitUnattended: false, savedBackground: saved,
+                graphicsOutcomes: [ready, ready]);
+            var guardedTab = Start(guarded, (_, expected, stage) =>
+            {
+                if (revoke && stage == Stage.Disconnected) guarded.BackgroundApprovalAvailable = false;
+                return Evaluate(stage == Stage.Disconnected ? [Detached] : [], expected, stage);
+            }, NativeTabIntent.Manual, singleSession: true);
+            await WaitFor(guardedTab, NativeTabState.Connected);
+            guarded.DropOriginal(fault);
+            await WaitFor(guardedTab, NativeTabState.PictureRecoveryStopped);
+            Check(guarded.Dials == 1 && guarded.Credentials == 1 && guarded.GraphicsAdvances == 0,
+                $"live graphics fallback stops with {name}");
+        }
+
+        var inspecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new Provider(Local, original: Login, graphicsOutcomes: [ready, ready]);
+        var cancelledTab = Start(cancelled, (_, expected, stage) =>
+        {
+            if (stage != Stage.Disconnected) return Evaluate([], expected, stage);
+            inspecting.TrySetResult();
+            return Evaluate([Login], expected, stage);
+        }, singleSession: true);
+        await WaitFor(cancelledTab, NativeTabState.Connected);
+        cancelled.DropOriginal(NativeTabDisconnect.GraphicsUnavailable);
+        await inspecting.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Check(await cancelledTab.StopAsync(TimeSpan.FromSeconds(5)) && cancelledTab.ReadStatus().State == NativeTabState.Cancelled &&
+            cancelled.Dials == 1 && cancelled.Credentials == 1 && cancelled.GraphicsAdvances == 0,
+            "stopping the tab while Windows is detaching cancels live graphics fallback");
+    }
+
+    private enum QueuedDecision { Allow, Revoke, Cancel, Disconnect }
+
+    private static async Task CheckQueuedCurrentAsync()
+    {
+        foreach (var phase in new[] { NativeTabState.Authenticating, NativeTabState.Connected })
+        foreach (var decision in Enum.GetValues<QueuedDecision>().Where(decision =>
+            phase == NativeTabState.Connected || decision != QueuedDecision.Disconnect))
+        {
+            var provider = new Provider(Local, original: Login);
+            var queued = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var checkCancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var runCheck = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var inDispatcher = new AsyncLocal<bool>();
+            var timeout = TimeSpan.FromSeconds(5);
+            int authorized = 1;
+            NativeTabLifecycle tab = null!;
+
+            bool NeedsDispatcher() => provider.FirstPictureDelivered && tab.ReadStatus().State == phase;
+            bool Current() => Volatile.Read(ref authorized) == 1 && (inDispatcher.Value || !NeedsDispatcher());
+
+            async Task<bool> CheckCurrentAsync(Func<bool> current, CancellationToken ct)
+            {
+                if (NeedsDispatcher() && queued.TrySetResult())
+                {
+                    try { await runCheck.Task.WaitAsync(ct); }
+                    catch (OperationCanceledException) { checkCancelled.TrySetResult(); throw; }
+                }
+                ct.ThrowIfCancellationRequested();
+                inDispatcher.Value = true;
+                try { return current(); }
+                finally { inDispatcher.Value = false; }
+            }
+
+            tab = new NativeTabLifecycle(provider, new(), provider.Target, Current, () => true,
+                inspectWindowsReconnect: (_, expected, stage) => Evaluate(stage == Stage.Active ? [Login] : [Detached], expected, stage),
+                singleSession: () => true, checkCurrentAsync: CheckCurrentAsync);
+            Check(tab.TryStart(NativeTabIntent.Auto), $"{phase}: start fixture with a queued UI authorization check");
+            try
+            {
+                await queued.Task.WaitAsync(timeout);
+                Check(!Current() && provider.ConnectionDisposals == 0 && provider.Dials == 1 && provider.Credentials == 1 &&
+                    provider.InputConfirmations == (phase == NativeTabState.Connected ? 1 : 0),
+                    $"{phase}: temporary synchronous refusal does not dispose the exact stream while its UI check is queued");
+
+                if (decision == QueuedDecision.Disconnect)
+                {
+                    provider.DropOriginal(NativeTabDisconnect.Ended);
+                    await WaitFor(tab, NativeTabState.Stopped);
+                    await checkCancelled.Task.WaitAsync(timeout);
+                    Check(provider.ConnectionDisposals == 1 && provider.Retired == 1 && provider.Dials == 1,
+                        "Connected: transport ending cancels the queued UI check and releases that stream");
+                    continue;
+                }
+
+                if (decision == QueuedDecision.Cancel)
+                {
+                    Check(await tab.StopAsync(timeout) && tab.ReadStatus().State == NativeTabState.Cancelled &&
+                        checkCancelled.Task.IsCompletedSuccessfully && provider.ConnectionDisposals == 1 &&
+                        provider.Retired == 1 && provider.Dials == 1,
+                        $"{phase}: cancellation drains the queued authorization and retires only the existing stream");
+                    continue;
+                }
+
+                if (decision == QueuedDecision.Revoke)
+                    Volatile.Write(ref authorized, 0);
+                runCheck.TrySetResult();
+
+                if (decision == QueuedDecision.Revoke)
+                {
+                    await WaitFor(tab, NativeTabState.TargetChanged);
+                    Check(!tab.ReadPictureStatus().Ready && provider.ConnectionDisposals == 1 &&
+                        provider.Retired == 1 && provider.Dials == 1,
+                        $"{phase}: the queued recheck rejects withdrawn authorization and retires the exact stream");
+                }
+                else
+                {
+                    await provider.TransportChecked.Task.WaitAsync(timeout);
+                    Check(tab.ReadPictureStatus().Ready && provider.ConnectionDisposals == 0 &&
+                        provider.Dials == 1 && provider.Credentials == 1 && provider.InputConfirmations == 1 &&
+                        provider.ExpectedLogin == Detached,
+                        $"{phase}: a successful queued check retains the connection, picture and original Windows login");
+                }
+            }
+            finally
+            {
+                runCheck.TrySetResult();
+                await tab.StopAsync(timeout);
+            }
+        }
+    }
+
     private static NativeTabLifecycle Start(Provider provider,
         Func<SoulLinkNativeTarget, Session?, Stage, RdpReconnectSession.Review> inspect, NativeTabIntent intent = NativeTabIntent.Auto,
         bool allowAuto = true, Func<bool>? current = null, Func<TimeSpan, CancellationToken, Task>? delay = null,
@@ -386,10 +598,10 @@ internal static class NativeTabReconnectCheck
         return tab;
     }
 
-    private static async Task<NativeTabStatus> WaitFor(NativeTabLifecycle tab, NativeTabState state)
+    private static async Task<NativeTabStatus> WaitFor(NativeTabLifecycle tab, NativeTabState state, int? attempt = null)
     {
         using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(5));
-        while (tab.ReadStatus() is var status && status.State != state)
+        while (tab.ReadStatus() is var status && (status.State != state || attempt != null && status.Attempt != attempt))
         {
             if (deadline.IsCancellationRequested)
                 throw new InvalidOperationException($"Expected {state}. Observed {status.State} at attempt {status.Attempt}.");
@@ -407,13 +619,15 @@ internal static class NativeTabReconnectCheck
     private sealed class Provider(SoulLinkNativeTarget target, NativeLoginOutcome first = NativeLoginOutcome.Authenticated,
         Session? original = null, Session? reconnected = null, bool transientFirst = false, bool waitForDrop = false,
         Task? finishDisposal = null, NativePeerOutcome? openingFailure = null, bool permitUnattended = true,
-        NativeLoginOutcome[]? graphicsOutcomes = null, int? changedPeerAt = null, int? openingFailureAt = null)
+        NativeLoginOutcome[]? graphicsOutcomes = null, int? changedPeerAt = null, int? openingFailureAt = null,
+        bool verifiedFailure = false, bool savedBackground = false, int? liveGraphicsDial = null)
         : IVerifiedNativeTabProvider
     {
         private NativeTabApproval _approval = new(target, Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(),
             new string('a', 64), permitUnattended, new(1920, 1080));
         private readonly TaskCompletionSource<NativeTabDisconnect> _originalEnd = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        private int _dials, _credentials, _retired, _connectionDisposals, _inputConfirmations;
+        private readonly TaskCompletionSource<NativeTabDisconnect> _replacementEnd = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private int _dials, _credentials, _retired, _connectionDisposals, _inputConfirmations, _firstPictureDelivered;
         private int _graphicsMode, _graphicsSequences, _graphicsAdvances;
         private NativeTabApproval? _sequenceApproval;
 
@@ -425,10 +639,15 @@ internal static class NativeTabReconnectCheck
         internal int GraphicsSequences => Volatile.Read(ref _graphicsSequences);
         internal int GraphicsAdvances => Volatile.Read(ref _graphicsAdvances);
         internal int InputConfirmations => Volatile.Read(ref _inputConfirmations);
+        internal bool FirstPictureDelivered => Volatile.Read(ref _firstPictureDelivered) != 0;
         internal bool ApprovalAvailable { get; set; } = true;
+        internal bool BackgroundApprovalAvailable { get; set; } = true;
         internal bool AllowContinuation { get; set; } = true;
         internal Session? ExpectedLogin { get; private set; }
         internal ConcurrentQueue<string> Trace { get; } = new();
+        internal ConcurrentQueue<bool> DialAuthorizations { get; } = new();
+        internal TaskCompletionSource ConnectionDisposalStarted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource TransportChecked { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal void DropOriginal(NativeTabDisconnect reason = NativeTabDisconnect.TransportLost) => _originalEnd.SetResult(reason);
 
         internal void RenewApproval(bool changedBinding = false) => _approval = _approval with
@@ -438,6 +657,9 @@ internal static class NativeTabReconnectCheck
         };
 
         public NativeTabApproval? ReadApproval(SoulLinkNativeTarget exact) => ApprovalAvailable && exact == target ? _approval : null;
+        public NativeTabApproval? ReadBackgroundApproval(SoulLinkNativeTarget exact) =>
+            BackgroundApprovalAvailable && ReadApproval(exact) is { } grant && (grant.PermitUnattended || savedBackground)
+                ? grant with { PermitUnattended = true } : null;
         public bool HasGraphicsPolicy => graphicsOutcomes != null;
         public void BeginGraphicsSequence()
         {
@@ -464,6 +686,7 @@ internal static class NativeTabReconnectCheck
             _sequenceApproval ??= exact;
             int number = Interlocked.Increment(ref _dials);
             Trace.Enqueue($"verify:{number}:{_graphicsMode}");
+            DialAuthorizations.Enqueue(exact.PermitUnattended);
             if (openingFailure is { } failure && (openingFailureAt == null || openingFailureAt == number))
                 return Task.FromResult(new NativePeerOpen(failure));
             string fingerprint = number == changedPeerAt ? new('b', 64) : exact.PeerSha256;
@@ -483,9 +706,11 @@ internal static class NativeTabReconnectCheck
             Interlocked.Increment(ref _credentials);
             Trace.Enqueue($"authenticate:{dial}:{_graphicsMode}");
             var outcome = graphicsOutcomes?[_graphicsMode] ?? (dial == 1 ? first : NativeLoginOutcome.Authenticated);
-            if (outcome != NativeLoginOutcome.Authenticated) return new(outcome);
-            var disconnected = (dial == 1 && (original != null || waitForDrop)) || (dial > 1 && reconnected != null)
-                ? _originalEnd.Task : Task.FromResult(NativeTabDisconnect.Ended);
+            if (outcome != NativeLoginOutcome.Authenticated) return new(outcome, VerifiedGraphicsFailure: verifiedFailure);
+            var disconnected = liveGraphicsDial is { } live ? (dial == live ? _originalEnd.Task : _replacementEnd.Task) :
+                (dial == 1 && (original != null || waitForDrop)) || (dial > 1 && reconnected != null)
+                    ? _originalEnd.Task : Task.FromResult(NativeTabDisconnect.Ended);
+            Volatile.Write(ref _firstPictureDelivered, 1);
             return new(NativeLoginOutcome.Authenticated,
                 new Connection(this, proof, disconnected, dial == 1 ? original : reconnected, finishDisposal));
         }
@@ -517,8 +742,10 @@ internal static class NativeTabReconnectCheck
             public Task<NativeTabDisconnect> Disconnected => disconnected;
             public Session? WindowsReconnectLogin => session;
             public void ConfirmSameStreamInput() => Interlocked.Increment(ref provider._inputConfirmations);
+            public void CheckTransportHealth() => provider.TransportChecked.TrySetResult();
             public async ValueTask DisposeAsync()
             {
+                provider.ConnectionDisposalStarted.TrySetResult();
                 if (finishDisposal != null) await finishDisposal;
                 Interlocked.Increment(ref provider._connectionDisposals);
             }

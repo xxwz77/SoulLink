@@ -61,12 +61,16 @@ internal sealed partial class CoopPresenceAccess
         bool Current() => OwnsRide() && failure.Scope == CurrentOwnerHistoryScope();
         if (!failure.Stopped)
         {
-            if (!await StopRideApplicationAsync(selection, profile, ride, Current, ct, prohibition: true).ConfigureAwait(false) ||
-                !Current()) return true;
+            bool preserve = selection.Role == LocalRole.Main && ride.DispatchedAt.HasValue &&
+                _rideRules?.PreserveHostGroupOnFailure == true;
+            if (!preserve && !await StopRideApplicationAsync(selection, profile, ride, Current, ct, prohibition: true).ConfigureAwait(false))
+                return true;
+            if (!Current()) return true;
             if (_verifiedRideFailures.TryUpdate(selection.Seat, failure with { Stopped = true }, failure))
             {
                 ForgetHostRuntime(selection, ride);
-                CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "本车因角色禁止联机结束", "已停止本车",
+                CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "本车因角色禁止联机结束",
+                    preserve ? "保留大号配置组继续运行" : "已停止本车",
                     $"责任角色 UID {failure.ResponsibleUid}，车次 {ride.Ride:N}");
             }
         }

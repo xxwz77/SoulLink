@@ -8,6 +8,8 @@ namespace SoulLink.CoopSeat;
 internal sealed partial class PotParty : IDisposable
 {
     private const double UiThreshold = 0.86;
+    private static readonly TimeSpan PartyUiWait = TimeSpan.FromSeconds(24);
+    private static readonly TimeSpan PartyJoinWait = TimeSpan.FromMinutes(3);
     private static readonly Rect UidInputArea = new(90, 70, 1320, 102);
     private static readonly Rect SearchArea = new(1450, 75, 350, 114);
     private static readonly Rect ApplyArea = new(1320, 178, 445, 735);
@@ -78,7 +80,7 @@ internal sealed partial class PotParty : IDisposable
         int? previous = null;
         bool sawWorld = false;
         var clock = Stopwatch.StartNew();
-        while (clock.Elapsed < (limit ?? TimeSpan.FromSeconds(8)))
+        while (clock.Elapsed < (limit ?? PartyUiWait))
         {
             ct.ThrowIfCancellationRequested();
             using var frame = GameVision.CaptureIfAvailable(_game);
@@ -122,27 +124,49 @@ internal sealed partial class PotParty : IDisposable
 
         var round = new PartyRound(selfUid, hostUid, expected);
         _round = round;
-        var present = new HashSet<string>(StringComparer.Ordinal) { selfUid };
+        using var join = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        join.CancelAfter(PartyJoinWait);
+        try { await AssembleRosterAsync(round, isHost, join.Token).ConfigureAwait(false); }
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested && join.IsCancellationRequested)
+        {
+            throw new TimeoutException(isHost ? "等待并核验指定成员的联机队伍超时。" : "等待加入指定房主或核实完整队伍超时。");
+        }
+    }
+
+    private async Task AssembleRosterAsync(PartyRound round, bool isHost, CancellationToken ct)
+    {
+        var expected = round.Members;
+        var present = new HashSet<string>(StringComparer.Ordinal) { round.Self };
         var accepted = new Dictionary<string, long>(StringComparer.Ordinal);
         var started = Stopwatch.GetTimestamp();
         long lastProbe = 0;
         long lastRequest = 0;
         bool unverifiedApplicant = false;
+        int? previousPlayer = null;
 
-        while (Stopwatch.GetElapsedTime(started) < TimeSpan.FromMinutes(2))
+        while (Stopwatch.GetElapsedTime(started) < PartyJoinWait)
         {
             ct.ThrowIfCancellationRequested();
-            using var frame = _game.Capture();
+            using var frame = GameVision.CaptureIfAvailable(_game);
+            if (frame is null)
+            {
+                previousPlayer = null;
+                await Task.Delay(450, ct).ConfigureAwait(false);
+                continue;
+            }
             if (isHost && FindJoinRequest(frame) is { } request)
             {
-                if (present.Count < expected.Count && !ClaimPending(accepted, present))
+                previousPlayer = null;
+                if (present.Count < expected.Count)
                 {
                     var member = await ReadApplicantAsync(frame, request, ct).ConfigureAwait(false);
                     unverifiedApplicant |= member is null;
-                    if (member is { } applicant && expected.Contains(applicant.Uid) && !present.Contains(applicant.Uid))
+                    if (member is { } applicant && expected.Contains(applicant.Uid) && !present.Contains(applicant.Uid)
+                        && (!accepted.TryGetValue(applicant.Uid, out var acceptedAt)
+                            || Stopwatch.GetElapsedTime(acceptedAt) >= TimeSpan.FromSeconds(35)))
                     {
-                        using var current = _game.Capture();
-                        if (SameJoinRequest(frame, current, request) && (applicant.FromCard
+                        using var current = GameVision.CaptureIfAvailable(_game);
+                        if (current is not null && SameJoinRequest(frame, current, request) && (applicant.FromCard
                             ? JoinCardUid(current) == applicant.Uid
                             : JoinSeconds(current) is { } seconds && seconds >= 1 && seconds <= applicant.Seconds))
                         {
@@ -159,11 +183,18 @@ internal sealed partial class PotParty : IDisposable
             }
             if (!IsMain(frame))
             {
+                previousPlayer = null;
                 await Task.Delay(350, ct).ConfigureAwait(false);
                 continue;
             }
 
             int? player = FindPlayerIndex(frame);
+            if (player is null || player != previousPlayer)
+            {
+                previousPlayer = player;
+                await Task.Delay(350, ct).ConfigureAwait(false);
+                continue;
+            }
             if (player is > 0 && (isHost ? player == 1 : player > 1)
                 && (lastProbe == 0 || Stopwatch.GetElapsedTime(lastProbe) >= TimeSpan.FromSeconds(4)))
             {
@@ -177,20 +208,22 @@ internal sealed partial class PotParty : IDisposable
                 }
             }
             else if (player is 0 && !isHost
-                && (lastRequest == 0 || Stopwatch.GetElapsedTime(lastRequest) >= TimeSpan.FromSeconds(14)))
+                && (lastRequest == 0 || Stopwatch.GetElapsedTime(lastRequest) >= TimeSpan.FromSeconds(20)))
             {
+                await RequestHostAsync(round.Host, ct).ConfigureAwait(false);
                 lastRequest = Stopwatch.GetTimestamp();
-                await RequestHostAsync(hostUid, ct).ConfigureAwait(false);
+                previousPlayer = null;
             }
             else if (player is > 0 && (isHost ? player != 1 : player == 1))
                 throw new InvalidOperationException("当前原神联机身份与本次房主配置不一致。");
             else if (isHost && (player is 0 or 1)
-                && (lastRequest == 0 || Stopwatch.GetElapsedTime(lastRequest) >= TimeSpan.FromSeconds(1)))
+                && (lastRequest == 0 || Stopwatch.GetElapsedTime(lastRequest) >= TimeSpan.FromSeconds(2)))
             {
-                if (player == 0) present.IntersectWith([selfUid]);
+                if (player == 0) present.IntersectWith([round.Self]);
                 lastRequest = Stopwatch.GetTimestamp();
                 ct.ThrowIfCancellationRequested();
                 _game.Press("Y");
+                previousPlayer = null;
             }
 
             await Task.Delay(450, ct).ConfigureAwait(false);
@@ -202,72 +235,121 @@ internal sealed partial class PotParty : IDisposable
 
     private async Task RequestHostAsync(string hostUid, CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         _game.Press("F2");
-        await Task.Delay(700, ct).ConfigureAwait(false);
-        using var screen = _game.Capture();
-        var input = GameVision.Match(screen, _templates["enterUID"], UidInputArea, UiThreshold);
-        var search = GameVision.Match(screen, _templates["search"], SearchArea, UiThreshold);
-        if (input is null || search is null || IsMain(screen))
+        var input = await WaitForCoopUiAsync(FindHostSearchInput, PartyUiWait, ct).ConfigureAwait(false);
+        if (input is null)
         {
-            await _game.ReturnMainAsync(ct).ConfigureAwait(false);
+            await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
             return;
         }
 
+        ct.ThrowIfCancellationRequested();
         _game.Click(input.Value.X, input.Value.Y);
         _game.KeyDown("Ctrl");
         try { _game.Press("A"); }
         finally { _game.KeyUp("Ctrl"); }
         _game.InputText(hostUid);
-        await Task.Delay(250, ct).ConfigureAwait(false);
-        using var typed = _game.Capture();
-        if (!ReadDigits(typed, UidInputArea).SetEquals([hostUid]))
+        Point? search = await WaitForCoopUiAsync<Point>(frame => FindHostSearchInput(frame) != null &&
+            ReadDigits(frame, UidInputArea).SetEquals([hostUid])
+            ? GameVision.Match(frame, _templates["search"], SearchArea, UiThreshold) : null, PartyUiWait, ct)
+            .ConfigureAwait(false);
+        if (search is null)
         {
-            await _game.ReturnMainAsync(ct).ConfigureAwait(false);
+            await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
             return;
         }
 
+        ct.ThrowIfCancellationRequested();
         _game.Click(search.Value.X, search.Value.Y);
-        await Task.Delay(900, ct).ConfigureAwait(false);
-        using var result = _game.Capture();
-        var apply = GameVision.Match(result, _templates["requestEnter"], ApplyArea, UiThreshold);
-        if (apply is { Y: < 310 } && !IsMain(result) && ReadDigits(result, UidInputArea).SetEquals([hostUid]))
+        var apply = await WaitForCoopUiAsync(FindMatchingResult, PartyUiWait, ct).ConfigureAwait(false);
+        if (apply is { } button)
         {
-            var otherRows = new Rect(ApplyArea.X, 310, ApplyArea.Width, ApplyArea.Bottom - 310);
-            if (GameVision.Match(result, _templates["requestEnter"], otherRows, UiThreshold) is null)
+            var verified = await ReadProfileUidAsync(new Point(350, button.Y), ct).ConfigureAwait(false);
+            if (verified != hostUid)
             {
-                var verified = await ReadProfileUidAsync(new Point(350, apply.Value.Y), ct).ConfigureAwait(false);
-                if (verified != hostUid)
-                {
-                    await _game.ReturnMainAsync(ct).ConfigureAwait(false);
-                    if (verified is not null) throw new InvalidOperationException("搜索结果的原神资料与指定房主 UID 不符。");
-                    return;
-                }
-                using var verifiedScreen = _game.Capture();
-                var currentApply = GameVision.Match(verifiedScreen, _templates["requestEnter"], ApplyArea, UiThreshold);
-                if (currentApply == apply && ReadDigits(verifiedScreen, UidInputArea).SetEquals([hostUid]))
-                    _game.Click(apply.Value.X, apply.Value.Y);
+                await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
+                if (verified is not null) throw new InvalidOperationException("搜索结果的原神资料与指定房主 UID 不符。");
+                return;
+            }
+            var returned = await WaitForCoopUiAsync(FindMatchingResult, PartyUiWait, ct).ConfigureAwait(false);
+            if (returned is { } position && SameUiPoint(position, button))
+            {
+                ct.ThrowIfCancellationRequested();
+                _game.Click(position.X, position.Y);
+                // The host can accept while the search panel is closing. Give the request
+                // time to leave its actionable state before sending any more input.
+                await WaitForCoopUiAsync<bool>(frame => FindMatchingResult(frame) is null ? true : null,
+                    TimeSpan.FromSeconds(3), ct).ConfigureAwait(false);
             }
         }
 
         // Closing the search screen leaves the submitted join request active while the game loads.
-        await Task.Delay(550, ct).ConfigureAwait(false);
-        using var after = _game.Capture();
-        if (!IsMain(after) && GameVision.Match(after, _templates["search"], SearchArea, UiThreshold) is not null)
-            await _game.ReturnMainAsync(ct).ConfigureAwait(false);
+        if (await WaitForCoopUiAsync<bool>(frame => IsMain(frame) ? false :
+            FindHostSearchInput(frame) is not null ? true : null, PartyUiWait, ct).ConfigureAwait(false) == true)
+            await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
+
+        Point? FindMatchingResult(Mat frame)
+        {
+            if (FindHostSearchInput(frame) is null) return null;
+            var result = GameVision.Match(frame, _templates["requestEnter"], ApplyArea, UiThreshold);
+            var otherRows = new Rect(ApplyArea.X, 310, ApplyArea.Width, ApplyArea.Bottom - 310);
+            return result is { Y: < 310 } &&
+                GameVision.Match(frame, _templates["requestEnter"], otherRows, UiThreshold) is null &&
+                ReadDigits(frame, UidInputArea).SetEquals([hostUid]) ? result : null;
+        }
     }
+
+    private Point? FindHostSearchInput(Mat frame) =>
+        GameVision.Match(frame, _templates["search"], SearchArea, UiThreshold) is not null && !IsMain(frame)
+            ? GameVision.Match(frame, _templates["enterUID"], UidInputArea, UiThreshold) : null;
+
+    private async Task<T?> WaitForCoopUiAsync<T>(Func<Mat, T?> observe, TimeSpan budget, CancellationToken ct, bool partyEditor = false)
+        where T : struct
+    {
+        var clock = Stopwatch.StartNew();
+        T? previous = null;
+        while (clock.Elapsed < budget)
+        {
+            int wait = partyEditor ? (clock.ElapsedMilliseconds < 3000 ? 90 : 250) :
+                (clock.ElapsedMilliseconds < 3000 ? 300 : 600);
+            await Task.Delay(wait, ct).ConfigureAwait(false);
+            using var frame = GameVision.CaptureIfAvailable(_game, fresh: partyEditor);
+            ct.ThrowIfCancellationRequested();
+            if (clock.Elapsed >= budget) break;
+            var current = frame is null ? null : observe(frame);
+            if (current is { } value && previous is { } prior && Consistent(value, prior))
+                return value;
+            previous = current;
+        }
+        return null;
+
+        static bool Consistent(T current, T previous) => (current, previous) switch
+        {
+            (Point a, Point b) => SameUiPoint(a, b),
+            (TeamPanel a, TeamPanel b) =>
+                a.Name == b.Name && SameUiPoint(a.Menu, b.Menu) && SameUiPoint(a.Deploy, b.Deploy),
+            _ => EqualityComparer<T>.Default.Equals(current, previous)
+        };
+    }
+
+    private static bool SameUiPoint(Point? first, Point? second) => first is { } a && second is { } b
+        ? Math.Abs(a.X - b.X) <= 4 && Math.Abs(a.Y - b.Y) <= 4 : first == second;
 
     private async Task<HashSet<string>?> ReadRosterAsync(PartyRound round, int selfIndex,
         bool requireFull, bool panelOpen, CancellationToken ct, Stopwatch? recheckWatch = null)
     {
         bool isHost = round.Self == round.Host;
         ct.ThrowIfCancellationRequested();
-        var exitWatch = recheckWatch ?? (panelOpen ? Stopwatch.StartNew() : null);
+        var phase = recheckWatch ?? Stopwatch.StartNew();
+        var limit = recheckWatch is null ? PartyUiWait : CoopExitWait;
         if (recheckWatch is null)
         {
             _game.Press("F2");
-            await Task.Delay(650, ct).ConfigureAwait(false);
+            await Task.Delay(400, ct).ConfigureAwait(false);
         }
-        int? count = await ObserveRosterCountAsync(isHost, exitWatch, ct).ConfigureAwait(false);
+        int? count = await ObserveRosterCountAsync(isHost, phase, limit, ct, opening: recheckWatch is null)
+            .ConfigureAwait(false);
         if (count > round.Members.Count)
             throw new InvalidOperationException("当前原神队伍人数超出联机授权名单。");
         if (count is null || (requireFull && count != round.Members.Count) || selfIndex > count)
@@ -281,7 +363,9 @@ internal sealed partial class PotParty : IDisposable
         for (int i = 1; i <= memberCount; i++)
         {
             if (i == selfIndex) continue;
-            var uid = await ReadProfileUidAsync(new Point(350, RosterAvatarY[i - 1]), ct, exitWatch: exitWatch).ConfigureAwait(false);
+            if (recheckWatch is null) phase.Restart();
+            var uid = await ReadProfileUidAsync(new Point(350, RosterAvatarY[i - 1]), ct,
+                exitWatch: phase, wait: limit).ConfigureAwait(false);
             if (uid is null)
             {
                 await CloseRosterAsync(ct).ConfigureAwait(false);
@@ -290,7 +374,8 @@ internal sealed partial class PotParty : IDisposable
             if ((i == 1 && uid != round.Host) || !round.Members.Contains(uid) || !players.Add(uid))
                 throw new InvalidOperationException("当前原神队伍与联机授权名单不一致。");
 
-            if (await ObserveRosterCountAsync(isHost, exitWatch, ct).ConfigureAwait(false) != memberCount)
+            if (recheckWatch is null) phase.Restart();
+            if (await ObserveRosterCountAsync(isHost, phase, limit, ct).ConfigureAwait(false) != memberCount)
             {
                 await CloseRosterAsync(ct).ConfigureAwait(false);
                 return null;
@@ -301,21 +386,24 @@ internal sealed partial class PotParty : IDisposable
         return players;
     }
 
-    private async Task<int?> ObserveRosterCountAsync(bool host, Stopwatch? exitWatch, CancellationToken ct)
+    private async Task<int?> ObserveRosterCountAsync(bool host, Stopwatch clock, TimeSpan limit, CancellationToken ct,
+        bool opening = false)
     {
-        do
+        int? previous = null;
+        while (clock.Elapsed < limit)
         {
             ct.ThrowIfCancellationRequested();
             using var frame = GameVision.CaptureIfAvailable(_game);
             if (frame is not null)
             {
-                if (FindJoinRequest(frame) is not null || IsMain(frame)) return null;
-                if (FindRosterCount(frame, host) is { } count) return count;
+                if (FindJoinRequest(frame) is not null || !opening && IsMain(frame)) return null;
+                int? count = FindRosterCount(frame, host);
+                if (count.HasValue && count == previous) return count;
+                previous = count;
             }
-            if (exitWatch is not null) await Task.Delay(400, ct).ConfigureAwait(false);
+            else previous = null;
+            await Task.Delay(350, ct).ConfigureAwait(false);
         }
-        while (exitWatch?.Elapsed < CoopExitWait);
-        if (exitWatch is not null) throw new NavigationFailure("等待联机名单画面超时，未退出队伍");
         return null;
     }
 
@@ -324,7 +412,7 @@ internal sealed partial class PotParty : IDisposable
         // A join request can appear while the roster is opening, and is handled by the host loop.
         using var frame = GameVision.CaptureIfAvailable(_game);
         if (frame is null || !IsMain(frame) && FindJoinRequest(frame) is null)
-            await _game.ReturnMainAsync(ct).ConfigureAwait(false);
+            await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
     }
 
     private int? FindRosterCount(Mat frame, bool isHost)
@@ -350,18 +438,20 @@ internal sealed partial class PotParty : IDisposable
     }
 
     private async Task<string?> ReadProfileUidAsync(Point avatar, CancellationToken ct, bool allowDirectProfile = false,
-        Stopwatch? exitWatch = null)
+        Stopwatch? exitWatch = null, TimeSpan? wait = null)
     {
+        var clock = exitWatch ?? Stopwatch.StartNew();
+        TimeSpan limit = wait ?? (exitWatch is not null ? CoopExitWait : PartyUiWait);
         ct.ThrowIfCancellationRequested();
-        if (exitWatch?.Elapsed >= CoopExitWait) return null;
+        if (clock.Elapsed >= limit) return null;
         _game.Click(avatar.X, avatar.Y);
         await Task.Delay(300, ct).ConfigureAwait(false);
         var menuArea = new Rect(285, Math.Max(90, avatar.Y - 95), 670, 315);
         Point? optionCenter = null;
         string? uid = null;
-        do
+        while (clock.Elapsed < limit)
         {
-            using var menu = exitWatch is null ? _game.Capture() : GameVision.CaptureIfAvailable(_game);
+            using var menu = GameVision.CaptureIfAvailable(_game);
             if (menu is not null)
             {
                 if (allowDirectProfile && ProfileUid(menu) is { } directUid)
@@ -380,24 +470,22 @@ internal sealed partial class PotParty : IDisposable
                     break;
                 }
             }
-            if (exitWatch is not null) await Task.Delay(400, ct).ConfigureAwait(false);
+            await Task.Delay(350, ct).ConfigureAwait(false);
         }
-        while (exitWatch?.Elapsed < CoopExitWait);
 
-        if (optionCenter is Point center && (exitWatch is null || exitWatch.Elapsed < CoopExitWait))
+        if (optionCenter is Point center && clock.Elapsed < limit)
         {
             ct.ThrowIfCancellationRequested();
             _game.Click(center.X, center.Y);
             await Task.Delay(450, ct).ConfigureAwait(false);
-            do
+            while (clock.Elapsed < limit)
             {
-                using var profile = exitWatch is null ? _game.Capture() : GameVision.CaptureIfAvailable(_game);
+                using var profile = GameVision.CaptureIfAvailable(_game);
                 if (profile is not null && (uid = ProfileUid(profile)) is not null) break;
-                if (exitWatch is not null) await Task.Delay(400, ct).ConfigureAwait(false);
+                await Task.Delay(350, ct).ConfigureAwait(false);
             }
-            while (exitWatch?.Elapsed < CoopExitWait);
         }
-        if (uid is null || exitWatch?.Elapsed >= CoopExitWait) return null;
+        if (uid is null || clock.Elapsed >= limit) return null;
         ct.ThrowIfCancellationRequested();
         _game.Press("Escape");
         await Task.Delay(400, ct).ConfigureAwait(false);

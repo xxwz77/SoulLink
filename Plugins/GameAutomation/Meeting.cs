@@ -18,6 +18,9 @@ internal sealed class Meeting(IEnumerable<string> roster)
     private TaskCompletionSource gate = NewGate();
     private static TaskCompletionSource NewGate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
+    // Both local and cross-device barriers must allow cold starts and map loading.
+    internal static TimeSpan Budget(string point) => TimeSpan.FromSeconds(point == "ready" ? 660 : 360);
+
     internal Task Arrive(string id, string point, CancellationToken token)
     {
         lock (present)
@@ -36,8 +39,7 @@ internal sealed class Meeting(IEnumerable<string> roster)
                 gate = NewGate();
                 round.TrySetResult();
             }
-            // Allow the initial login plus one dispatch interval per member.
-            return round.Task.WaitAsync(TimeSpan.FromSeconds(point == "ready" ? 225 + 30 * members.Count : 150), token);
+            return round.Task.WaitAsync(Budget(point), token);
         }
     }
 }

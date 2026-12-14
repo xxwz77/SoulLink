@@ -22,6 +22,7 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
     private readonly CancellationToken _ct;
     private readonly CancellationTokenRegistration _cancelInput;
     private WindowCapture? _capture;
+    internal DebugShots? Shots { get; set; }
 
     private readonly FocusWatcher _focus;
     private readonly object _inputGate = new();
@@ -60,11 +61,14 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
         lock (_ocrGate) _ocr = null;
     }
 
-    public Mat Capture()
+    public Mat Capture() => Capture(false);
+    public Mat CaptureFresh() => Capture(true);
+
+    private Mat Capture(bool fresh, bool saveDebugScreenshot = true)
     {
         RequireForeground();
         Mat frame;
-        try { frame = (_capture ??= new WindowCapture(_window)).Capture(ClientCrop, _ct); }
+        try { frame = (_capture ??= new WindowCapture(_window)).Capture(ClientCrop, _ct, fresh); }
         catch (TimeoutException)
         {
             RequireForeground();
@@ -73,6 +77,7 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
         try
         {
             RequireForeground();
+            if (saveDebugScreenshot) Shots?.Observe(frame);
             return frame;
         }
         catch

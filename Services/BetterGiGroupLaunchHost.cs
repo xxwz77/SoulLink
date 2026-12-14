@@ -10,6 +10,12 @@ using SoulLink.Models;
 
 namespace SoulLink.Services;
 
+#if COOP_DOGFOOD_MODULE
+// Share the exact session, installation and configuration guards with the installed
+// launcher. The module needs the authenticated process receipt before the gate opens.
+internal sealed class TrackedGroupLaunch(Action<int, string, DateTimeOffset, FlowBgiRunReceipt> record)
+{
+#else
 internal interface IBetterGiGroupLaunchHost
 {
     Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
@@ -31,6 +37,7 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
         Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
         Action<string, int> onProgress, Func<bool> authorized, CancellationToken ct) =>
         LaunchAsync(accountId, groupName, requiredScriptFolder, updateFields, waitForStart, onProgress, authorized, ct, false);
+#endif
 
     public async Task<BetterGiGroupLaunchResult> LaunchAsync(string accountId, string groupName, string requiredScriptFolder,
         Func<byte[], byte[]?> updateFields, Func<CancellationToken, Task<IDisposable>> waitForStart,
@@ -158,9 +165,22 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
 
                 phase = "launch_receipt";
                 began = elapsed.ElapsedMilliseconds;
+#if COOP_DOGFOOD_MODULE
+                var baseline = BgiDataCenter.ReadTaskLogBaseline(fullExe, DateTime.Now);
+                if (!CanWrite()) return Fail("发车前会话或配置已变化。");
+                var requestedAt = DateTimeOffset.UtcNow;
+#endif
                 onProgress("launch_requested", session.Id);
                 string arguments = "--startGroups " + BgiTaskArguments.QuoteName(groupName);
-#if COOP_STANDALONE_CLIENT
+#if COOP_DOGFOOD_MODULE
+                var launched = App.IsCoopClient
+                    ? await SystemLauncher.LaunchRoleBgiAsync(session.Id, sid, fullExe, arguments, root, false, 0, owns, ct)
+                        .ConfigureAwait(false)
+                    : await SystemLauncher.LaunchQuickActionAsync(session.Id, sid, false, fullExe, arguments, root, ct, owns)
+                        .ConfigureAwait(false);
+                if (launched.Ok && launched.BgiForegroundConfirmed != true)
+                    return Fail("BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。");
+#elif COOP_STANDALONE_CLIENT
                 var launched = await Task.Run(() =>
                     SystemLauncher.LaunchCurrentSessionBgi(session.Id, sid, fullExe, arguments, root, owns, ct), ct);
 #else
@@ -178,12 +198,28 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                         "未收到角色代理的 BetterGI 前台确认，请查看目标会话。" => "未收到角色代理的 BetterGI 前台确认。",
                         _ => "启动请求未收到成功回执，请核对该会话同时间段的代理日志。"
                     });
+#if COOP_DOGFOOD_MODULE
+                phase = "process_receipt";
+                using var process = Process.GetProcessById(launched.Pid);
+                var identity = BrokerSecurity.InspectProcess(launched.Pid);
+                var started = process.StartTime.ToUniversalTime();
+                if (identity.SessionId != session.Id || identity.Sid != sid || started < requestedAt.UtcDateTime ||
+                    !string.Equals(process.MainModule?.FileName, fullExe, StringComparison.OrdinalIgnoreCase) || process.HasExited)
+                    return Fail("无法核实本次启动的 BetterGI 进程，未登记后续任务。");
+                record(session.Id, sid, requestedAt, new(fullExe, groupName, false, launched.Pid, started,
+                    baseline.Day, baseline.Offset, baseline.Identity, baseline.Fingerprint));
+                phase = "launch_receipt";
+#endif
                 return Result(true);
             }
             finally { gate.Release(); }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException
-            or System.ComponentModel.Win32Exception or HttpRequestException || ex is OperationCanceledException && !ct.IsCancellationRequested)
+            or System.ComponentModel.Win32Exception or HttpRequestException
+#if COOP_DOGFOOD_MODULE
+            or ArgumentException
+#endif
+            || ex is OperationCanceledException && !ct.IsCancellationRequested)
         {
             return Fail($"配置组启动在 {phase} 阶段出现 {ex.GetType().Name}（0x{ex.HResult:X8}）。", ex);
         }

@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Text.Json;
@@ -7,9 +8,13 @@ using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 using SoulLink.CoopDogfood.Native;
+using SoulLink.Models;
 using SoulLink.Relay;
 using SoulLink.Services;
 using SoulLink.Views;
+#if COOP_DOGFOOD_MODULE
+using SoulLink.Services.CoopDispatch;
+#endif
 
 namespace SoulLink.Plugins.CoopDogfood;
 
@@ -27,13 +32,204 @@ internal sealed class CoopManualHostTasks
         public bool FailureArmed { get; init; }
         public Guid ClaimedFailedCommand { get; init; }
         public RideRecovery? Recovery { get; init; }
+        public HostedDispatch? Dispatch { get; init; }
     }
+
+    private sealed record HostedDispatch(CoopSelection Selection, Guid Ride, Guid Execution, Guid Lease, Guid OnlineCommand,
+        string LocalAccountId, string HostUid, DateTimeOffset DispatchedAt, Guid DailyCommand,
+        int SessionId, string OwnerSid, long LogonTime, FlowBgiRunReceipt Receipt)
+    {
+        internal bool Matches(CoopSelection selection, CoopPresenceRide ride) => Selection == selection &&
+            Ride == ride.Ride && Execution == ride.Execution && Lease == ride.Lease && OnlineCommand == ride.OnlineCommand &&
+            LocalAccountId == ride.LocalAccountId && HostUid == ride.HostUid && DispatchedAt == ride.DispatchedAt &&
+            Receipt.TaskName == ride.GroupName;
+    }
+
     private readonly Lock _gate = new();
     private readonly Dictionary<string, SeatPlan> _plans;
+    private readonly Dictionary<Guid, (CoopSelection Selection, CoopPresenceRide Ride, LocalGroup State)> _observed = [];
+    private readonly Dictionary<Guid, (Guid Execution, FlowActionResult Action)> _dailyHandoffs = [];
     private readonly string _path;
+    private readonly Func<string, int, string, long, FlowBgiRunReceipt, bool> _dispatchedSessionStillAvailable;
 
-    internal CoopManualHostTasks(string dataDirectory)
+    internal bool LocalGroupCompleted(CoopSelection selection, CoopPresenceRide ride)
     {
+        if (DispatchFor(selection, ride) is not { } dispatch || dispatch.DailyCommand == Guid.Empty ||
+            !CoopMainOnlineKey.TryFrom(selection, out var key) || CoopMainOnlineRuntime.FindFlow(key) is not { } flow ||
+            flow.AccountId != ride.LocalAccountId || flow.CoopOwnedOnlineCommand != dispatch.DailyCommand ||
+            !CoopMainOnlineRuntime.IsCurrentDailyHostedRun(flow)) return false;
+        flow.RunningActions.TryGetValue(CoopMainOnlinePlan.RunAfterHostedRide, out var action);
+        if (action != null)
+        {
+            bool authorized;
+            lock (_gate)
+                authorized = _dailyHandoffs.TryGetValue(selection.Seat, out var handoff) &&
+                    handoff.Execution == ride.Execution && ReferenceEquals(handoff.Action, action);
+            if (authorized)
+                return action.At <= DateTime.Now && DateTime.Now - action.At < TimeSpan.FromMinutes(2) &&
+                    DispatchSessionBindingCurrent(dispatch.LocalAccountId, dispatch.SessionId, dispatch.OwnerSid,
+                        dispatch.LogonTime, dispatch.Receipt.Exe);
+        }
+
+        if (LastObserved(selection, ride) != LocalGroup.Finished || !ContinuationAvailable(dispatch)) return false;
+        if (action != null)
+        {
+            if (ReadDispatchGroup(dispatch).EndedAt is not { } completed || action.At < completed ||
+                action.At > DateTime.Now || DateTime.Now - action.At >= TimeSpan.FromMinutes(2)) return false;
+            lock (_gate) _dailyHandoffs[selection.Seat] = (ride.Execution, action);
+        }
+        return true;
+    }
+
+    internal void RecordDispatch(CoopPresenceAccess? access, CoopRideRequest request, int sessionId, string ownerSid,
+        DateTimeOffset requestedAt, FlowBgiRunReceipt receipt)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (access == null || sessionId <= 0 || string.IsNullOrWhiteSpace(ownerSid) || request.Ride == Guid.Empty ||
+            receipt.Pid <= 0 || receipt.OneDragon || receipt.TaskName != request.Group || receipt.CompletionGroup != null ||
+            receipt.ProcessStartUtc.Kind != DateTimeKind.Utc || receipt.LogOffset < 0 ||
+            receipt.LogOffset > 0 && (string.IsNullOrEmpty(receipt.LogIdentity) || string.IsNullOrEmpty(receipt.LogFingerprint)) ||
+            !Path.IsPathFullyQualified(receipt.Exe) || requestedAt > now || now - requestedAt > CoopGameSeatLedger.OutcomeEvidenceWindow ||
+            WtsSessionQuery.ReadIdentity(sessionId) is not { LogonTime: > 0 } identity) return;
+
+        if (access.AuthorizedSeats().SingleOrDefault(seat => seat.Selection.Seat == request.Seat) is not { } seat ||
+            seat.Selection is not { Role: LocalRole.Main } selection || !access.HasUniqueSessionBinding(selection) ||
+            !CoopMainOnlineKey.TryFrom(selection, out var key) ||
+            access.Host.GameSeats.ReadPresenceRide(selection) is not { DispatchedAt: { } dispatched, HostUid: { } uid } ride ||
+            ride.Ride != request.Ride || ride.OnlineCommand == Guid.Empty || ride.GroupName != request.Group ||
+            ride.LocalAccountId != request.AccountId || dispatched < requestedAt || dispatched > receipt.ProcessStartUtc ||
+            receipt.ProcessStartUtc > now || receipt.ProcessStartUtc > dispatched.AddMinutes(2) ||
+            !request.Members.Any(member => member.Position == 1 && member.Seat == request.Seat && member.Uid == uid)) return;
+
+        var daily = DailyOwner(access, key, selection, ride.LocalAccountId, ride.OnlineCommand);
+        var evidence = new HostedDispatch(selection, ride.Ride, ride.Execution, ride.Lease, ride.OnlineCommand, ride.LocalAccountId,
+            uid, dispatched, daily?.CoopOwnedOnlineCommand ?? Guid.Empty, sessionId, ownerSid, identity.LogonTime, receipt);
+        var id = PlanId(key, ride.LocalAccountId);
+        lock (_gate)
+        {
+            var plan = _plans.GetValueOrDefault(id) ?? new SeatPlan(null, Guid.Empty, false);
+            if (plan.Dispatch is { } previous && (previous.Matches(selection, ride) || previous.DispatchedAt > dispatched)) return;
+            bool armed = plan.FailureAction is { IsValid: true, Kind: not CoopMainOnlineActionKind.None } &&
+                plan.FailureEnabledAt <= ride.StartedAt;
+            Write(id, plan.Ride == ride.Ride ? plan with { Dispatch = evidence } : plan with
+            {
+                Ride = ride.Ride, Dispatch = evidence, Claimed = false, ClaimedFailedCommand = Guid.Empty, FailureArmed = armed,
+            });
+        }
+        ApplicationLog.Write("app", $"feature=coop_manual_host_task ride={ride.Ride:N} phase=dispatch_receipt result=recorded session={sessionId}");
+    }
+
+    private HostedDispatch? DispatchFor(CoopSelection selection, CoopPresenceRide ride)
+    {
+        if (!CoopMainOnlineKey.TryFrom(selection, out var key)) return null;
+        lock (_gate)
+            return _plans.GetValueOrDefault(PlanId(key, ride.LocalAccountId))?.Dispatch is { } dispatch &&
+                dispatch.Matches(selection, ride) ? dispatch : null;
+    }
+
+    private LocalGroup? LastObserved(CoopSelection selection, CoopPresenceRide ride)
+    {
+        lock (_gate)
+            return _observed.TryGetValue(selection.Seat, out var match) && match.Selection == selection &&
+                match.Ride.Ride == ride.Ride && match.Ride.Execution == ride.Execution &&
+                match.Ride.Lease == ride.Lease && match.Ride.OnlineCommand == ride.OnlineCommand &&
+                match.Ride.LocalAccountId == ride.LocalAccountId && match.Ride.HostUid == ride.HostUid &&
+                match.Ride.DispatchedAt == ride.DispatchedAt && match.Ride.GroupName == ride.GroupName ? match.State : null;
+    }
+
+    private enum LocalGroup { Pending, Finished, Failed, Stopped }
+
+    private async Task<LocalGroup> ReadLocalGroupAsync(CoopPresenceRide ride, HostedDispatch? dispatch, CancellationToken ct)
+    {
+        if (ride.DispatchedAt is not { } dispatched) return LocalGroup.Stopped;
+        var now = DateTimeOffset.UtcNow;
+        if (dispatch == null || dispatched > now || now - dispatched >= CoopGameSeatLedger.OutcomeEvidenceWindow ||
+            CoopRideLaunch.LocalAccounts().SingleOrDefault(a => a.Id == ride.LocalAccountId) is not { } account)
+            return LocalGroup.Stopped;
+
+        var group = ReadDispatchGroup(dispatch);
+        if (group.State is BgiDispatchedGroupState.Stopped or BgiDispatchedGroupState.Superseded) return LocalGroup.Stopped;
+        if (group.State == BgiDispatchedGroupState.AwaitingStart && now > dispatched.AddMinutes(2)) return LocalGroup.Stopped;
+        if (group.State is not (BgiDispatchedGroupState.Completed or BgiDispatchedGroupState.Failed) ||
+            group.StartedAt is not { } start || group.EndedAt is not { } end || end < start || end > now.LocalDateTime)
+            return LocalGroup.Pending;
+
+        string user = LanAgentLogs.RecordAccountFor(account);
+        var evidence = await RunRecordStore.ReadNativeCoopSeatAsync(user, ride.GroupName, dispatch.HostUid, dispatched, now, ct)
+            .ConfigureAwait(false);
+        if (evidence.GroupStartedAtMs == new DateTimeOffset(start).ToUnixTimeMilliseconds())
+        {
+            if (evidence.RosterCanceled || evidence.Prohibition != null) return LocalGroup.Stopped;
+            if (evidence.HostFailure != BgiCoopHostFailure.None) return LocalGroup.Failed;
+        }
+        if (group.State == BgiDispatchedGroupState.Failed) return LocalGroup.Failed;
+        return ContinuationAvailable(dispatch) ? LocalGroup.Finished : LocalGroup.Pending;
+    }
+
+    private static BgiDispatchedGroupStatus ReadDispatchGroup(HostedDispatch dispatch) =>
+#if COOP_DOGFOOD_MODULE
+        BgiDispatchedGroupEvidence.ReadHostedGroup(dispatch.Receipt, dispatch.DispatchedAt, dispatch.HostUid);
+#else
+        BgiDataCenter.ReadHostedGroup(dispatch.Receipt, dispatch.DispatchedAt, dispatch.HostUid);
+#endif
+
+    private bool ContinuationAvailable(HostedDispatch dispatch) =>
+        dispatch.DispatchedAt <= DateTimeOffset.UtcNow &&
+        DateTimeOffset.UtcNow - dispatch.DispatchedAt < CoopGameSeatLedger.OutcomeEvidenceWindow &&
+        ReadDispatchGroup(dispatch).State == BgiDispatchedGroupState.Completed && DispatchSessionStillAvailable(dispatch);
+
+    private bool DispatchSessionStillAvailable(HostedDispatch dispatch) =>
+        _dispatchedSessionStillAvailable(dispatch.LocalAccountId, dispatch.SessionId, dispatch.OwnerSid, dispatch.LogonTime, dispatch.Receipt);
+
+    private static bool DispatchSessionBindingCurrent(string accountId, int sessionId, string ownerSid, long logonTime, string receiptExe) =>
+        CurrentInstallation(accountId) is { } exe && string.Equals(exe, receiptExe, StringComparison.OrdinalIgnoreCase) &&
+        WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime == logonTime &&
+        FlowRunner.BindLocalSession(accountId, sessionId, App.Config, () => true, out var sid) is { } owns && sid == ownerSid && owns();
+
+    private static bool IsDispatchSessionAvailable(string accountId, int sessionId, string ownerSid, long logonTime, FlowBgiRunReceipt receipt)
+    {
+        try
+        {
+            if (!DispatchSessionBindingCurrent(accountId, sessionId, ownerSid, logonTime, receipt.Exe)) return false;
+            var candidates = Process.GetProcessesByName("BetterGI");
+            try
+            {
+                foreach (var candidate in candidates)
+                {
+                    if (BgiProcessProbe.ReadSessionId(candidate.Id) != sessionId) continue;
+                    bool observed = BgiProcessProbe.TryRead(candidate, process =>
+                    {
+                        return candidate.Id == receipt.Pid && BgiProcessProbe.ReadStartedTicks(process) == receipt.ProcessStartUtc.Ticks &&
+                            string.Equals(BgiProcessProbe.ReadImage(process), receipt.Exe, StringComparison.OrdinalIgnoreCase) &&
+                            BrokerSecurity.InspectProcess(candidate.Id) is var identity && identity.Sid == ownerSid && identity.SessionId == sessionId &&
+                            BgiProcessProbe.MatchesLiveSession(process, candidate.Id, sessionId, receipt.ProcessStartUtc.Ticks);
+                    }, out bool sameProcess);
+                    if (!observed || !sameProcess) return false;
+                }
+                return true;
+            }
+            finally { foreach (var candidate in candidates) candidate.Dispose(); }
+        }
+        catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) ||
+            ex is IOException or UnauthorizedAccessException or ArgumentException or System.Security.Cryptography.CryptographicException)
+        {
+            return false;
+        }
+    }
+
+    private static string? CurrentInstallation(string accountId)
+    {
+        if (CoopRideLaunch.LocalAccounts().SingleOrDefault(account => account.Id == accountId) is not { } account) return null;
+        string path = !App.IsCoopClient && AccountScope.IsPrimaryUser(account, App.Config)
+            ? BgiPathResolver.GetBoundPath(account.UserName) : BgiPathResolver.GetPath(account.UserName);
+        return BgiSessionLaunch.TryExecutable(path, out var exe) && !BgiPathResolver.HasSharedBoundDirectory(account.UserName, exe)
+            ? exe : null;
+    }
+
+    internal CoopManualHostTasks(string dataDirectory,
+        Func<string, int, string, long, FlowBgiRunReceipt, bool>? dispatchedSessionStillAvailable = null)
+    {
+        _dispatchedSessionStillAvailable = dispatchedSessionStillAvailable ?? IsDispatchSessionAvailable;
         _path = Path.Combine(dataDirectory, "coop-wait-room", "manual-host-tasks.json");
         try
         {
@@ -176,7 +372,7 @@ internal sealed class CoopManualHostTasks
             access.ReadRoleSettings(selection)?.LocalAccountId != ride.LocalAccountId) return false;
         string id = PlanId(key, ride.LocalAccountId);
         return ReadRecovery(id, ride) != null ||
-            access.Host.GameSeats.ReadSettledHostedRide(selection, ride.OnlineCommand)?.Ride == ride.Ride &&
+            access.Host.GameSeats.ReadSettledHostedRide(selection, ride.OnlineCommand)?.Execution == ride.Execution &&
             access.ReadHostedRideSettlement(selection, ride.LocalAccountId, ride.OnlineCommand, refresh: true) != CoopHostedRideFailure.None;
     }
 
@@ -199,6 +395,11 @@ internal sealed class CoopManualHostTasks
                 bool successEnabled = ride.DispatchedAt.HasValue && action.IsValid && action.Kind != CoopMainOnlineActionKind.None;
                 if (status.RideIsCurrent)
                 {
+                    lock (_gate)
+                    {
+                        _observed.Remove(selection.Seat);
+                        _dailyHandoffs.Remove(selection.Seat);
+                    }
                     var failure = FailureAction(key, accountId);
                     bool failureEnabled = failure.IsValid && failure.Kind != CoopMainOnlineActionKind.None;
                     if (daily == null && (successEnabled || failureEnabled)) Arm(id, ride.Ride, failureEnabled);
@@ -207,7 +408,8 @@ internal sealed class CoopManualHostTasks
                 bool Current() => !ct.IsCancellationRequested && CoopMainOnlineRuntime.Available &&
                     (!App.IsCoopClient || App.CoopClientAuthorized) && access.IsAuthorized(selection) &&
                     access.HasUniqueSessionBinding(selection) && access.ReadRoleSettings(selection)?.LocalAccountId == accountId;
-                bool CompletionEligible() => Current() && access.HasCompletedHostedRide(selection, ride.CompletedOnlineCommand) &&
+                bool CompletionEligible() => Current() && ride.CompletedOnlineCommand != Guid.Empty &&
+                    access.HasCompletedHostedRide(selection, ride.CompletedOnlineCommand) &&
                     DailyOwner(access, key, selection, accountId, ride.CompletedOnlineCommand) == null && ActionFor(key, accountId) == action;
                 if (successEnabled && Pending(id, ride.Ride) && CompletionEligible())
                 {
@@ -231,22 +433,83 @@ internal sealed class CoopManualHostTasks
         CoopPresenceRide ride, string id, Func<bool> current, CancellationToken ct)
     {
         if (ride.OnlineCommand == Guid.Empty || ride.CompletedOnlineCommand == ride.OnlineCommand) return;
+        var dispatch = DispatchFor(selection, ride);
         var daily = DailyOwner(access, key, selection, ride.LocalAccountId, ride.OnlineCommand);
         bool Current() => current() && ReferenceEquals(daily, DailyOwner(access, key, selection, ride.LocalAccountId, ride.OnlineCommand)) &&
-            (daily == null || CoopMainOnlineRuntime.IsCurrentDailyHostedRun(daily));
+            (daily == null || CoopMainOnlineRuntime.IsCurrentDailyHostedRun(daily)) &&
+            (dispatch == null || dispatch.DailyCommand == (daily?.CoopOwnedOnlineCommand ?? Guid.Empty));
+        bool CanRecoverFailure() => Current() && access.ReadModerationReason(selection) != "frozen";
         if (!Current()) return;
         var recovery = ReadRecovery(id, ride);
         if (recovery is { Finished: true }) return;
+        if (recovery != null && (dispatch == null ||
+            await ReadLocalGroupAsync(ride, dispatch, ct).ConfigureAwait(false) != LocalGroup.Failed ||
+            !DispatchSessionStillAvailable(dispatch) || !CanRecoverFailure())) return;
         if (recovery == null)
         {
-            if (access.ReadHostedRideSettlement(selection, ride.LocalAccountId, ride.OnlineCommand, refresh: true) is not
-                (CoopHostedRideFailure.Failed or CoopHostedRideFailure.Frozen)) return;
+            var last = LastObserved(selection, ride);
+            if (last == LocalGroup.Stopped) return;
+            // A verified lease ending closes online admission only. A delayed
+            // history response must not gate local BGI completion or its continuation.
+            bool SameRide() => Current() && !access.HasHostedAssignment(selection) &&
+                access.Host.GameSeats.ReadSettledHostedRide(selection, ride.OnlineCommand) is { } latest &&
+                latest.Execution == ride.Execution && latest.Ride == ride.Ride && latest.Lease == ride.Lease &&
+                latest.LocalAccountId == ride.LocalAccountId && latest.DispatchedAt == ride.DispatchedAt &&
+                latest.HostUid == ride.HostUid && latest.GroupName == ride.GroupName &&
+                access.ReadHostedRideRecovery(selection, ride, Guid.Empty).State != CoopHostedRideRecovery.Stopped;
+            if (!SameRide()) return;
+            var group = await ReadLocalGroupAsync(ride, dispatch, ct).ConfigureAwait(false);
+            if (!SameRide()) return;
+            if (group is LocalGroup.Pending or LocalGroup.Stopped)
+            {
+                if (last != group)
+                {
+                    lock (_gate) _observed[selection.Seat] = (selection, ride, group);
+                    CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "大号联机后续任务",
+                        group == LocalGroup.Pending ? "等待本车配置组结束" : "未确认本车正常完成，跳过后续",
+                        $"车次标识 {ride.Ride:N} · 本地配置组");
+                }
+                return;
+            }
+            if (group == LocalGroup.Finished)
+            {
+                if (last != LocalGroup.Finished && access.ReadModerationReason(selection) == "frozen")
+                {
+                    var terminal = await access.ReadOnlineAsync(selection, new(selection.Room, ride.OnlineCommand), SameRide, ct)
+                        .ConfigureAwait(false);
+                    if (terminal is not { Verdict: OnlineVerdict.LeaseNoLongerCurrent, TerminalReason: "frozen" } ||
+                        terminal.LeaseId != ride.Lease || terminal.FrozenByRideId != ride.Ride || !SameRide()) return;
+                }
+                if (daily != null)
+                {
+                    // Let the original automation consume this signal, including its own persistence and deduplication.
+                    lock (_gate) _observed[selection.Seat] = (selection, ride, group);
+                    if (last != group)
+                        CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "大号联机后续任务",
+                            "本地配置组已完成，交回每日安排", $"车次标识 {ride.Ride:N}");
+                }
+                else if (dispatch != null && Pending(id, ride.Ride) && ActionFor(key, ride.LocalAccountId) is { IsValid: true } continuation &&
+                    continuation.Kind != CoopMainOnlineActionKind.None)
+                {
+                    await LaunchAsync(selection, ride, continuation, "本地配置组已完成", () => TryClaim(id, ride.Ride, Guid.Empty),
+                        () => SameRide() && ActionFor(key, ride.LocalAccountId) == continuation,
+                        ct, dispatch: dispatch).ConfigureAwait(false);
+                }
+                if (daily == null && !Pending(id, ride.Ride))
+                    lock (_gate) _observed[selection.Seat] = (selection, ride, LocalGroup.Stopped);
+                return;
+            }
+            if (group != LocalGroup.Failed || !CanRecoverFailure() ||
+                (dispatch != null && !DispatchSessionStillAvailable(dispatch)) ||
+                access.ReadHostedRideSettlement(selection, ride.LocalAccountId, ride.OnlineCommand, refresh: true) !=
+                    CoopHostedRideFailure.Failed || !SameRide()) return;
             recovery = BeginRecovery(id, ride);
         }
 
-        var (state, until) = await access.RecoverHostedRideAsync(selection, ride, recovery.RejoinCommand, Current, ct).ConfigureAwait(false);
-        if (state == CoopHostedRideRecovery.Pending || !Current()) return;
-        if (state is CoopHostedRideRecovery.Stopped or CoopHostedRideRecovery.Assigned)
+        var (state, _) = await access.RecoverHostedRideAsync(selection, ride, recovery.RejoinCommand, CanRecoverFailure, ct)
+            .ConfigureAwait(false);
+        if (!Current() || state == CoopHostedRideRecovery.Pending) return;
+        if (state != CoopHostedRideRecovery.Waiting || !CanRecoverFailure())
         {
             FinishRecovery(id, recovery);
             return;
@@ -265,24 +528,24 @@ internal sealed class CoopManualHostTasks
             FinishRecovery(id, recovery);
             return;
         }
-        if (state == CoopHostedRideRecovery.Waiting &&
-            !await access.ConfirmHostedRideWaitingAsync(selection, ride, recovery.RejoinCommand, ct).ConfigureAwait(false)) return;
-        bool Eligible() => Current() && SelectedAction() == action &&
-            access.ReadHostedRideRecovery(selection, ride, recovery.RejoinCommand, until).State == state;
-        string phase = state == CoopHostedRideRecovery.Frozen ? "已确认本车冻结，离线运行" : "已确认补上线，等待发车";
-        await LaunchAsync(selection, ride, action, phase, () => FinishRecovery(id, recovery), Eligible, ct, recovery: true)
+        if (!await access.ConfirmHostedRideWaitingAsync(selection, ride, recovery.RejoinCommand, ct).ConfigureAwait(false)) return;
+        bool Eligible() => CanRecoverFailure() && SelectedAction() == action &&
+            access.ReadHostedRideRecovery(selection, ride, recovery.RejoinCommand).State == CoopHostedRideRecovery.Waiting;
+        await LaunchAsync(selection, ride, action, "已确认补上线，等待发车", () => FinishRecovery(id, recovery), Eligible, ct,
+            recovery: true, dispatch: dispatch)
             .ConfigureAwait(false);
     }
 
-    private static async Task LaunchAsync(CoopSelection selection, CoopPresenceRide ride, CoopMainOnlineAction action, string phase,
-        Func<bool> claim, Func<bool> eligible, CancellationToken ct, bool recovery = false)
+    private async Task LaunchAsync(CoopSelection selection, CoopPresenceRide ride, CoopMainOnlineAction action, string phase,
+        Func<bool> claim, Func<bool> eligible, CancellationToken ct, bool recovery = false, HostedDispatch? dispatch = null)
     {
         int? sessionId = null;
+        bool CanBegin() => eligible() && (dispatch == null || (recovery ? DispatchSessionStillAvailable(dispatch) : ContinuationAvailable(dispatch)));
         void Log(string result, string reason) => CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat,
             "大号联机后续任务", result, $"车次标识 {ride.Ride:N} · {reason}", sessionId);
         void Skip(string reason)
         {
-            if (eligible() && claim()) Log("跳过", reason);
+            if (CanBegin() && claim()) Log("跳过", reason);
         }
         var config = App.Config;
         var account = CoopRideLaunch.LocalAccounts().SingleOrDefault(candidate => candidate.Id == ride.LocalAccountId);
@@ -291,28 +554,32 @@ internal sealed class CoopManualHostTasks
             Skip("当前角色未绑定本机 Windows 会话。");
             return;
         }
-        string exe = BgiPathResolver.GetPath(account.UserName);
-        if (!BgiSessionLaunch.TryExecutable(exe, out var fullExe) || !File.Exists(fullExe) ||
-            BgiPathResolver.HasSharedBoundDirectory(account.UserName, fullExe))
+        if (CurrentInstallation(account.Id) is not { } fullExe || !File.Exists(fullExe) ||
+            dispatch != null && !string.Equals(fullExe, dispatch.Receipt.Exe, StringComparison.OrdinalIgnoreCase))
         {
             Skip("找不到本会话专用的 BetterGI。");
             return;
         }
         var session = SessionService.Find(await SessionService.QueryAsync().ConfigureAwait(false), account.UserName);
-        if (session == null || App.IsCoopClient && session.Id != SessionService.CurrentSessionId)
+        if (session == null || App.IsCoopClient && session.Id != SessionService.CurrentSessionId ||
+            dispatch != null && session.Id != dispatch.SessionId)
         {
             Skip("无法确认目标 Windows 登录会话。");
             return;
         }
         sessionId = session.Id;
         bool Current() => eligible() && ReferenceEquals(App.Config, config) &&
-            string.Equals(BgiPathResolver.GetPath(account.UserName), exe, StringComparison.OrdinalIgnoreCase);
+            string.Equals(CurrentInstallation(account.Id), fullExe, StringComparison.OrdinalIgnoreCase);
         var owns = FlowRunner.BindLocalSession(account.Id, session.Id, config, Current, out string ownerSid);
         var gate = CoopRideLaunch.InstallationGate(fullExe);
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            if (owns == null || !owns()) { Skip("无法核实目标会话的 Windows 用户或当前控制权。"); return; }
+            if (owns == null || !owns() || (dispatch != null && ownerSid != dispatch.OwnerSid))
+            {
+                Skip("无法核实目标会话的 Windows 用户或当前控制权。");
+                return;
+            }
             bool dragon = action.Kind == CoopMainOnlineActionKind.OneDragon;
             if (!BgiDataCenter.ListConfigs(account.UserName, dragon ? "OneDragon" : "ScriptGroup").Contains(action.Name, StringComparer.Ordinal))
             {
@@ -329,12 +596,23 @@ internal sealed class CoopManualHostTasks
                 using var previous = BgiProcessProbe.TryOpenLive(previousPid);
                 if (previous == null || !MatchesProcess(previous, previousPid)) return;
             }
-            if (!owns() || !claim()) return;
+            if (!owns() || !CanBegin() || !claim()) return;
+            bool prepared = false;
+            bool CanContinue()
+            {
+                if (!owns()) return false;
+                if (dispatch == null || prepared) return true;
+                var evidence = ReadDispatchGroup(dispatch);
+                return evidence.State != BgiDispatchedGroupState.Superseded &&
+                    (recovery || evidence.WasCompleted) && DispatchSessionStillAvailable(dispatch);
+            }
+            bool PrepareAfterStop(Func<bool> authorized) => prepared = authorized() &&
+                !BgiTaskPreparer.HasRunningProcess(session.Id, fullExe);
             Log(phase, $"请求启动「{action.Name}」");
             string args = (dragon ? "--startOneDragon " : "--startGroups ") + BgiTaskArguments.QuoteName(action.Name);
             var launched = await SystemLauncher.LaunchRoleBgiAsync(session.Id, ownerSid, fullExe, args,
-                Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, owns, ct,
-                prepareAfterStop: recovery ? authorized => authorized() && !BgiTaskPreparer.HasRunningProcess(session.Id, fullExe) : null)
+                Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, CanContinue, ct,
+                prepareAfterStop: recovery || dispatch != null ? PrepareAfterStop : null)
                 .ConfigureAwait(false);
             if (!owns()) return;
             using var process = recovery && launched.Pid > 0 ? BgiProcessProbe.TryOpenLive(launched.Pid) : null;

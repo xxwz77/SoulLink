@@ -16,6 +16,11 @@ internal static class NativeRdpViewportCheck
     [STAThread]
     private static void Main(string[] args)
     {
+        if (args is ["--startup-ready"])
+        {
+            NativeRdpReadyCheckTest.Run();
+            return;
+        }
         NativeCpuTransportHealthCheck.Run();
         if (args is ["--cpu-health"]) return;
         if (args is ["--pointer"])

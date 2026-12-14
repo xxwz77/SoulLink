@@ -20,16 +20,62 @@ namespace SoulLink.CoopSeat;
 
 internal sealed record Job(string Root, int Seat, string Settings, string Self, string Host, string[] Members,
     string Avatar, string[] Routes, string? GamePath, bool Solo = false, bool NotifyLaunch = false, bool TestGuest = false,
-    bool ExitOnly = false, bool Watch = false, string TeamName = "", bool Rotation = false)
+    bool ExitOnly = false, bool Watch = false, string TeamName = "", bool Rotation = false, bool SaveScreenshots = false)
 {
+    internal const string DebugScreenshots = "debug-screenshots";
+    internal const string DebugScreenshotPaths = "debug-screenshot-paths";
     internal const string DiagnosticSignal = "diagnostic-v1";
     public bool Diagnostics { get; init; }
+    public bool RideEvents { get; init; }
+    public bool ReloginUsed { get; init; }
 
     internal bool IsGuestRelease => Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
         Host is { Length: 9 or 10 } && Host[0] != '0' && Host.All(char.IsAsciiDigit) &&
         Root == "" && Settings == "" && Self == "" && Members is [] && Routes is [] && GamePath == null;
 }
 internal sealed record Signal(string Kind, string Value = "");
+
+internal static class DebugScreenshotPath
+{
+    internal const string PreferredRoot = @"D:\SoulLink\DebugShots";
+    internal const string TempRoot = @"%TEMP%\SoulLink\DebugShots";
+    internal const string SharedNotice = "调试截图 · D 盘 · ";
+    internal const string TempNotice = "调试截图 · 会话临时目录 · ";
+
+    internal static string? ForAccount(string? account)
+    {
+        if (string.IsNullOrEmpty(account)) return null;
+        var user = account[(account.LastIndexOf('\\') + 1)..];
+        if (user.Length is 0 or > 256 || user.EndsWith('.') || user.EndsWith(' ') ||
+            user.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0) return null;
+        return Path.Combine(PreferredRoot, user);
+    }
+
+    internal static string? PreferredFor(string? account)
+    {
+        if (ForAccount(account) is not { } candidate) return null;
+        try
+        {
+            if (new DriveInfo(PreferredRoot[..3]).DriveType == DriveType.Network) return null;
+            for (DirectoryInfo? part = new(candidate); part != null; part = part.Parent)
+                if (!part.Exists || (part.Attributes & FileAttributes.ReparsePoint) != 0) return null;
+            return candidate;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or ArgumentException)
+        {
+            return null;
+        }
+    }
+
+    internal static (bool Shared, string Run)? FromNotice(string text)
+    {
+        bool shared = text.StartsWith(SharedNotice, StringComparison.Ordinal);
+        if (!shared && !text.StartsWith(TempNotice, StringComparison.Ordinal)) return null;
+        var run = text[(shared ? SharedNotice : TempNotice).Length..];
+        return run.Length is > 0 and <= 80 && run.All(c => char.IsAsciiLetterOrDigit(c) || c == '-')
+            ? (shared, run) : null;
+    }
+}
 
 internal static class ExecutionDiagnostics
 {
@@ -43,6 +89,7 @@ internal static class ExecutionDiagnostics
     internal static string? Phase(string code) => code switch
     {
         "dispatch" => "正在请求目标会话执行",
+        "session-wait" => "目标账号会话尚未就绪，正在重试连接",
         "worker" => "已核验并连接目标会话工作进程",
         "assets" => "正在校验执行资源",
         "game-check" => "正在检查本会话的游戏和 BetterGI",
@@ -51,12 +98,26 @@ internal static class ExecutionDiagnostics
         "game-launch" => "正在启动原神",
         "game-dispatched" => "已确认原神进程可用",
         "capture" => "等待原神前台窗口和画面",
+        "window" => "等待本会话唯一可验证的原神窗口",
+        "foreground" => "请保持原神窗口在前台",
+        "geometry" => "等待原神窗口尺寸稳定（16:9）",
+        "frame-wait" => "窗口已绑定，等待新画面",
+        "frame" => "已收到原神窗口画面",
+        "screen-unknown" => "已有画面，等待识别游戏界面",
+        "door" => "已识别开门提示",
+        "door-click" => "已点击进入，等待世界加载",
+        "loading" => "游戏加载中",
+        _ when code.StartsWith("retry-", StringComparison.Ordinal) && code.Length == 14 && code[6..].All(char.IsAsciiHexDigit)
+            => $"正在重建窗口采集 · 0x{code[6..]}",
         "login" => "等待用户完成原神登录或选服",
         "verification" => "等待用户完成原神安全验证",
         "updating" => "等待原神资源更新",
         "world" => "已确认进入世界",
         "prepare-world" => "正在核对单人世界和权限",
         "solo-world" => "已复核单人世界和加入权限",
+        "shots-start" => @"调试截图已开启，保存在目标会话的 %TEMP%\SoulLink\DebugShots",
+        "shots-start-path" => "调试截图已开启，目录见保存截图说明",
+        "shots-failed" => "调试截图写入失败，请检查截图目录权限和剩余空间",
         "guest-script" => "正在准备团购占位脚本",
         "guest-ready" => "团购小号脚本已启动",
         "guest-positioned" => "已确认小号到达占位点",
@@ -65,13 +126,37 @@ internal static class ExecutionDiagnostics
         "guest-route-2P" => "正在验证 2P 占位路线",
         "guest-route-3P" => "正在验证 3P 占位路线",
         "guest-route-4P" => "正在验证 4P 占位路线",
+        "map-open" => "等待大地图稳定",
+        "map-region" => "核对地图区域",
+        "fly-detach" => "起飞时误攀墙，脱离后重新对准路线",
+        "map-region-pan" => "未找到目标区域入口，从当前地图定位并拖动",
+        "map-pan" => "拖动并重新定位地图",
+        "map-zoom" => "校准地图缩放",
+        "map-target" => "定位并核对目标锚点",
+        "map-detail" => "核对选中位置和传送选项",
+        "map-layer-ground" => "切回地表地图定位",
+        "teleport-loading" => "已点击传送，等待游戏画面返回",
+        "teleport-position" => "等待落点坐标稳定",
+        "seat-position-retry" => "小地图坐标暂时丢失，已松键，等待重新定位",
+        "seat-heading-retry" => "已定位，等待连续画面确认角色三角箭头",
+        "seat-resume-straight" => "回正后连续两帧箭头与原移动方向、路线一致，恢复直行",
+        "seat-fix-restored" => "小地图定位已恢复，继续当前节点",
+        "solo-retry-1" => "单人移动受阻，重新定位并调整朝向（1/2）",
+        "solo-retry-2" => "单人移动仍受阻，重新定位并调整按键（2/2）",
+        _ when code.StartsWith("node-", StringComparison.Ordinal) && code.Length is >= 6 and <= 10 &&
+            code[5..].All(char.IsAsciiDigit) => $"执行路线节点 {code[5..]}",
         "route-07" => "正在执行 07 线",
         "route-08" => "正在执行 08 线",
         "route-09" => "正在执行 09 线",
         "route-10" => "正在执行 10 线",
-        "route-99" => "正在执行 99 线",
         "pots-account" => "正在核对盗罐游戏账号",
-        "pots-team" => "正在选择队伍和出战角色",
+        "pots-team" => "正在核对单人世界并打开队伍配置",
+        "pots-team-list" => "正在队伍列表中查找指定队伍",
+        "pots-team-select" => "正在确认预设队伍",
+        "pots-team-deploy" => "正在确认指定队伍出战",
+        "pots-team-return" => "正在核对切队后返回单人世界",
+        "pots-avatar" => "正在核对指定出战角色",
+        "pots-avatar-activate" => "正在确认指定角色已出战",
         "pots-wait" => "等待联机队员就绪",
         "pots-party" => "正在核对房主并组队",
         "pots-party-ready" => "已确认联机队伍",
@@ -81,7 +166,17 @@ internal static class ExecutionDiagnostics
 
     internal static string? EntryPhase(string value) => value switch
     {
-        "请保持原神窗口在前台" or "等待原神前台窗口" or "等待原神窗口画面" => "capture",
+        "等待原神前台窗口" => "capture",
+        "等待本会话唯一可验证的原神窗口" => "window",
+        "请保持原神窗口在前台" => "foreground",
+        "等待原神窗口尺寸稳定（16:9）" => "geometry",
+        "等待原神窗口画面" => "frame-wait",
+        "已收到原神窗口画面" => "frame",
+        "尚未识别当前界面，等待画面稳定" => "screen-unknown",
+        "已识别开门提示" => "door",
+        "已点击进入，等待世界加载" => "door-click",
+        "游戏加载中" => "loading",
+        _ when value.StartsWith("正在重建窗口采集 · 0x", StringComparison.Ordinal) => "retry-" + value[^8..],
         "登录界面，请完成登录" or "选服界面，请确认服务器" => "login",
         "安全验证，请手动完成" => "verification",
         "游戏资源更新提示，核对确认按钮" or "正在更新游戏资源，等待更新完成" or "游戏更新需要手动确认，请检查提示" => "updating",
@@ -118,9 +213,46 @@ internal static class ExecutionDiagnostics
         "game-path-invalid" => "已绑定的原神位置不可用",
         "busy" => "执行器不可用或本会话已有任务",
         "capture-failed" => "原神前台窗口画面采集失败",
+        "session-unavailable" => "目标账号的登录会话不可用，请核对当前账号与会话连接",
+        "worker-exited" => "目标会话工作进程在连接前已退出",
+        "worker-not-started" => "目标会话未确认工作进程启动",
+        "party-page-stuck" => "管理队伍列表未翻页，请检查游戏窗口和输入",
         "teleport-locked" => "路线传送锚点未解锁",
+        "arrival-unverified" => "已回到主界面，未核实预期落点",
+        "arrival-loading" => "触发传送后未等到游戏主界面",
+        "transform-not-ready" => "落地后未等到稳定位置和可用的 T 提示",
+        "transform-unconfirmed" => "按 T 后未到达附身起跳位置，已停止起跳",
+        "heading-missing" => "已定位，无法确认小地图角色三角箭头",
+        "position-lost" => "小地图定位失败或坐标跳变",
+        "motion-stall" => "移动期间定位超时，已松开按键",
+        "hall-landing" => "权杖厅落点未稳定，已停止前进",
+        "hall-platform" => "权杖厅偏离平台路线，已停止前进",
+        "motion-blocked" => "移动后与目标的距离未缩短",
+        "fly-blocked" => "起飞时连续攀墙，未能脱离障碍",
+        "map-menu-missing" => "无法确认大地图区域菜单或目标入口",
+        "map-region-stalled" => "地图拖动未响应，区域列表也没有目标入口",
+        "map-region-unknown" => "区域列表没有目标入口，重新定位当前地图失败",
+        "pan-stalled" => "连续两次拖动后地图中心没有移动",
+        "pan-input" => "重拖时鼠标未到达指定位置",
+        "pan-unsafe" => "没有找到能避开图标的地图拖动位置",
+        "solo-blocked" => "单人移动重试两次后仍未接近目标",
+        "solo-node-limit" => "单人调试未在本节点时限内到达",
+        "camera-stall" => "镜头未响应或未对准路线",
+        "world-missing" => "未确认返回原神主界面",
+        "stopped-auth" => "当前任务授权复核未通过",
+        "stopped-module" => "执行器正在停止",
+        "stopped-request" => "调用方取消了任务",
+        "meeting-timeout" => "等待队员到达集合点超时",
         "navigation" => "未能核实地图、路线位置或队伍状态",
         "game-account-mismatch" => "当前原神账号与派单账号不符",
+        "party-editor-missing" => "未识别原神队伍配置界面",
+        "party-list-missing" => "未识别原神队伍列表",
+        "party-name-missing" => "未在队伍列表中识别到指定队伍名",
+        "party-name-ambiguous" => "队伍列表存在同名队伍",
+        "party-selection-unverified" => "未确认选择了指定队伍",
+        "party-deploy-unverified" => "未确认指定队伍已出战",
+        "party-avatar-missing" => "未在本机队伍栏识别到指定角色",
+        "party-avatar-unverified" => "未确认指定角色已出战",
         "disconnected" => "目标会话工作进程已断开",
         "timeout" => "等待超时",
         "stopped" => "任务取消或会话授权撤销",
@@ -166,7 +298,6 @@ internal static class PotRoutes
         ["08"] = "B56F5BA063A299478E2D04CB931697EDC8BCC824E75B99815DC4879A1A6AD767",
         ["09"] = "394FAF7E3406DDE371F25EC50654E02FA33C292B33EA14B4DE632A038BD1EE84",
         ["10"] = "8D01C97AA9A15DC1D93E7803A000F9D2657341AEE4FC7A8E62FF5A59DBDD2578",
-        ["99"] = "8434E1B2D8D14109074535E7AEF589E4BC2BD67B2CBB43280C3014A36C620DF0"
     };
 
     public static string Resolve(string folder, string id)
@@ -179,19 +310,21 @@ internal static class PotRoutes
         return path;
     }
 
-    public static bool Valid(string[] routes, bool solo = false) => routes.Length > 0 && (solo || routes[0] != "99") &&
+    public static bool Valid(string[] routes) => routes.Length > 0 &&
         Hashes.Keys.Where(routes.Contains).SequenceEqual(routes);
 
     internal static bool ValidJob(Job job)
     {
+        if ((job.RideEvents && (!job.Rotation || job.Solo)) || (job.ReloginUsed && !job.RideEvents)) return false;
+        if (job.SaveScreenshots && !job.Solo) return false;
         static bool Uid(string uid) => uid is { Length: 9 or 10 } && uid[0] != '0' && uid.All(char.IsAsciiDigit);
         if (job.Seat != 0 || !Uid(job.Self) || job.Root != "" || job.Settings != "" || job.NotifyLaunch) return false;
         if (job.ExitOnly && !job.TestGuest || job.TestGuest && job.Rotation) return false;
         if (job.TestGuest) return job.Solo && (job.ExitOnly ? job.Routes.Length == 0 :
             job.Routes.Length > 0 && GuestGroups.Where(job.Routes.Contains).SequenceEqual(job.Routes)) &&
             job.Members.Length == 0 && job.Host == "" && job.Avatar == "";
-        if (!Valid(job.Routes, job.Solo) || !ValidName(job.Avatar) ||
-            ((job.Rotation || job.TeamName != "") && !ValidName(job.TeamName))) return false;
+        if (!Valid(job.Routes) || (job.Avatar != "" && !ValidName(job.Avatar)) ||
+            (job.TeamName != "" && !ValidName(job.TeamName))) return false;
         if (job.Solo) return job.Members.Length == 0 && job.Host == "";
         return (job.Rotation ? job.Members.Length is >= 2 and <= 4 : job.Members.Length == 4) && job.Members.All(Uid) &&
             job.Members.Contains(job.Host) && job.Members.Contains(job.Self) &&
@@ -209,7 +342,7 @@ internal static class PotRoutes
         if (jobs.Count is < 1 or > 4 || jobs.Any(p => string.IsNullOrWhiteSpace(p.Key) || !ValidJob(p.Value))) return false;
         var first = jobs.Values.First();
         if (jobs.Values.Any(j => j.Rotation)) return false;
-        if (first.Routes.Contains("07") && !jobs.Values.Any(j => j.Avatar == "万叶")) return false;
+        if (first.Routes.Contains("07") && !jobs.Values.Any(j => AvatarKey(j.Avatar) == "万叶")) return false;
         if (first.Solo) return jobs.Count == 1;
         var ids = jobs.Values.Select(j => j.Self).ToHashSet();
         return ids.Count == jobs.Count && jobs.Values.All(j => !j.Solo && j.Host == first.Host &&

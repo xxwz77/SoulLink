@@ -1,3 +1,4 @@
+using System.Text.RegularExpressions;
 using OpenCvSharp;
 
 namespace SoulLink.CoopSeat;
@@ -17,6 +18,47 @@ internal sealed class GameScreens : IDisposable
             _images[name] = image = GameVision.Load("RecognitionObject", name + ".png");
         return GameVision.Match(frame, image, area, threshold) is not null;
     }
+
+    private static readonly Regex RemoteLoginMessage = new(
+        @"(?:账号|帐号|账户|您|你)(?:已经|已)?(?:在(?:其他|其它|另一台)(?:设备|终端|客户端|电脑|手机|地点|地方)上?|在别处|在异地|异地)(?:已经|已)?登[录陆入](?:了)?(?=$|[，。！,.!（(]|请|被迫|已下线)",
+        RegexOptions.CultureInvariant);
+    private static readonly string[] RemoteLoginExclusions =
+        ["未登录", "没有登录", "登录失败", "尝试登录", "疑似", "可能", "是否", "如果", "如若", "避免", "请勿", "验证码", "安全验证", "完成验证", "扫码", "输入密码", "资源更新"];
+
+    internal bool ReadRemoteLoginPrompt(IGameFrame game, Mat frame, out Point? confirmation)
+    {
+        confirmation = null;
+        if (!Has(frame, "prompt_dialog_left_bottom_star", new Rect(0, 540, 960, 540), 0.84))
+            return false;
+        string message = CompactText(game.ReadText(frame, new Rect(430, 205, 1060, 385)));
+        if (!RemoteLoginMessage.IsMatch(message) || RemoteLoginExclusions.Any(message.Contains)) return false;
+
+        var buttons = new Rect(460, 590, 1000, 335);
+        if (Has(frame, "btn_white_cancel", buttons) || Has(frame, "btn_black_cancel", buttons)) return true;
+
+        var words = game.ReadText(frame, buttons).OrderBy(word => word.X).ToArray();
+        if (CompactText(words) is not ("确定" or "确认" or "重新登录" or "重新登陆")) return true;
+
+        int x = (words[0].X + words[^1].X + words[^1].Width) / 2;
+        int y = words[0].Y + words[0].Height / 2;
+        if (Math.Abs(x - 960) > 45 || y is < 610 or > 895 ||
+            words.Any(word => Math.Abs(word.Y - words[0].Y) > 12)) return true;
+
+        var confirmArea = new Rect(x - 150, y - 42, 300, 84);
+        if (Has(frame, "btn_white_confirm", confirmArea) || Has(frame, "btn_black_confirm", confirmArea))
+            confirmation = new Point(x, y);
+        return true;
+    }
+
+    internal static bool RequiresManualRelogin(IGameFrame game, Mat frame)
+    {
+        string text = CompactText(game.ReadText(frame, new Rect(500, 155, 920, 740)));
+        return text.Contains("验证码") || text.Contains("安全验证") || text.Contains("完成验证") ||
+            text.Contains("短信验证") || text.Contains("输入密码") || text.Contains("密码登录") || text.Contains("扫码");
+    }
+
+    private static string CompactText(IEnumerable<OcrWord> words) =>
+        string.Concat(words.Select(word => word.Text)).Replace(" ", "").Replace("　", "");
 
     internal Point? ReviveButton { get; private set; }
 
@@ -51,7 +93,7 @@ internal sealed class GameScreens : IDisposable
         GameScreen? reported = null;
         long started = Environment.TickCount64;
         long? hudMissingSince = null;
-        double budget = limit?.TotalMilliseconds ?? 18_000;
+        double budget = limit?.TotalMilliseconds ?? 90_000;
         while (Environment.TickCount64 - started < budget)
         {
             ct.ThrowIfCancellationRequested();
@@ -83,6 +125,8 @@ internal sealed class GameScreens : IDisposable
             }
 
             var screen = Detect(game, frame, knownHud: hud);
+            if (limit == null && screen is GameScreen.Loading or GameScreen.Unknown)
+                budget = 150_000;
             if (updates.Hold(screen, now))
             {
                 Status(GameScreen.Updating);

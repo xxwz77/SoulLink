@@ -6,9 +6,9 @@ internal static class GameVision
 {
     internal static readonly string Assets = Path.Combine(AppContext.BaseDirectory, "Assets");
 
-    internal static Mat? CaptureIfAvailable(IGameFrame game)
+    internal static Mat? CaptureIfAvailable(IGameFrame game, bool fresh = false)
     {
-        try { return game.Capture(); }
+        try { return fresh && game is IGameWindow window ? window.CaptureFresh() : game.Capture(); }
         catch (TimeoutException) { return null; }
     }
 

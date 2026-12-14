@@ -690,7 +690,7 @@ namespace SoulLink.Services
             command.CommandText = """
                 SELECT ts_ms, src_file, raw_text, raw_id, anchor FROM raw_event
                 WHERE account=$account AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
-                  AND (anchor IN ($anchor,$prohibition,'run_start','run_finish','run_fail','run_cancel','run_interrupt',
+                  AND (anchor IN ($anchor,$prohibition,'route_coop_context','run_start','run_finish','run_fail','run_cancel','run_interrupt',
                                   'run_interrupt_request','script_start','script_end')
                        OR (anchor LIKE 'script_end,%' OR anchor LIKE 'script_start,%'))
                 ORDER BY ts_ms, src_file, chunk_offset, line_offset, raw_id LIMIT 20001;

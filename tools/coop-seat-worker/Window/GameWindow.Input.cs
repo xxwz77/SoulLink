@@ -5,6 +5,8 @@ namespace SoulLink.CoopSeat;
 
 internal sealed partial class GameWindow : IGameWindow
 {
+    internal bool NeedsStatue { get; set; }
+    internal bool RevivedNearby { get; set; }
     internal Action<string>? ReportScreen { get; set; }
     internal Func<GameScreen, OpenCvSharp.Mat, string>? Consult { get; set; }
     public async Task ReturnMainAsync(CancellationToken ct, TimeSpan? limit = null)

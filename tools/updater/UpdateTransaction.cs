@@ -221,9 +221,7 @@ internal sealed class UpdateTransaction(string root, string executable)
         foreach (string name in new[] { "data", "config.json", "config.portable.json", "LOG",
             InstallLayout.TransactionDirectory, InstallLayout.LockName })
             paths.Add(Path.Combine(root, name));
-        foreach (string variable in new[] { "SOULLINK_DATA_DIR", "SOULLINK_CONFIG" })
-            if (Environment.GetEnvironmentVariable(variable) is { } value && !string.IsNullOrWhiteSpace(value))
-                paths.Add(Path.GetFullPath(value));
+        paths.AddRange(UpdateRestartContext.ProtectedPaths());
         return paths.ToArray();
     }
 

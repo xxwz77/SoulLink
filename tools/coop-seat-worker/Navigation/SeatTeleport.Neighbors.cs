@@ -1,0 +1,71 @@
+using OpenCvSharp;
+
+namespace SoulLink.CoopSeat;
+
+internal sealed partial class SeatTeleport
+{
+    private SeatTeleportCatalog? _neighbors;
+
+    private IEnumerable<Point> NeighborPixels(SeatTeleportPoint target, MapTransform map)
+    {
+        _neighbors ??= new SeatTeleportCatalog(bgiRoot);
+        foreach (var point in _neighbors.Nearby(target))
+            yield return map.ToScreen(SeatMapFeatures.ImagePoint(point, 256));
+    }
+
+    // Separate the icons before clicking. Reacquire the map after zooming.
+    private bool Crowded(SeatTeleportPoint target, MapTransform map, Point at) =>
+        NeighborPixels(target, map).Any(p => p.DistanceTo(at) < 38);
+
+    // Limit corrections to a small translation of an already verified terrain fit.
+    // Two independent icons must agree. A player arrow alone never enables F.
+    private Point? FromNeighbors(Mat frame, SeatTeleportPoint target, MapTransform map, Point at)
+    {
+        var offsets = new List<Point>();
+        var seen = new List<Point>();
+        foreach (var p in NeighborPixels(target, map))
+        {
+            if (!Safe(p.X, p.Y, 25) || p.DistanceTo(at) < 48) continue;
+            var box = new Rect(p.X - 28, p.Y - 36, 56, 72);
+            if (vision.MapMarker(frame, box, false, false) is not { } hit ||
+                hit.DistanceTo(p) > 12 || seen.Any(prior => prior.DistanceTo(hit) < 50)) continue;
+            seen.Add(hit);
+            offsets.Add(hit - p);
+        }
+        if (offsets.Count < 2) return null;
+        var cluster = offsets.Select(o => offsets.Where(other => other.DistanceTo(o) <= 4).ToArray())
+            .MaxBy(group => group.Length)!;
+        if (cluster.Length < 2 || cluster.Length * 2 <= offsets.Count) return null;
+        var corrected = new Point(at.X + (int)Math.Round(cluster.Average(p => p.X)),
+            at.Y + (int)Math.Round(cluster.Average(p => p.Y)));
+        return Safe(corrected.X, corrected.Y) ? corrected : null;
+    }
+
+    private Marker? RefineMarker(Mat frame, SeatTeleportPoint target, MapTransform map, Point projected, Marker? hit)
+    {
+        if (hit is { Locked: false } known && known.Center.DistanceTo(projected) < 9) return known;
+        var center = FromNeighbors(frame, target, map, projected);
+        if (center is not { } p) return hit is { } h && h.Center.DistanceTo(projected) < 9 ? h : null;
+        if (vision.WaypointBesidePlayer(frame, p) is { } beside) return new(beside, false);
+        // Search only the inferred icon, excluding the nearby second waypoint.
+        var area = new Rect(p.X - 22, p.Y - 29, 44, 58);
+        if (vision.MapMarker(frame, area, false, false) is { } icon && icon.DistanceTo(p) <= 7 &&
+            BlueCore(frame, icon)) return new(icon, false);
+        if (hit is { } found && found.Center.DistanceTo(p) < 9) return found;
+        // An opaque arrow may hide the entire icon. A click can only open details;
+        // a new projection, selected ring, region and action are checked afterwards.
+        using var crop = new Mat(frame, new Rect(p.X - 16, p.Y - 16, 32, 32));
+        using var arrow = new Mat();
+        Cv2.InRange(crop, new Scalar(190, 168, 0), new Scalar(255, 255, 75), arrow);
+        return Cv2.CountNonZero(arrow) >= 150 ? new Marker(p, false) : null;
+    }
+
+    private static bool BlueCore(Mat frame, Point hit)
+    {
+        using var core = new Mat(frame, new Rect(hit.X - 7, hit.Y - 14, 16, 20));
+        using var blue = new Mat();
+        Cv2.CvtColor(core, blue, ColorConversionCodes.BGR2HSV);
+        Cv2.InRange(blue, new Scalar(85, 60, 70), new Scalar(122, 255, 255), blue);
+        return Cv2.CountNonZero(blue) >= 32;
+    }
+}

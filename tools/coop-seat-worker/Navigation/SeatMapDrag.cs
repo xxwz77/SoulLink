@@ -21,6 +21,8 @@ internal sealed class SeatMapDrag(WorldPoint center)
     private int _noMovement;
     private double _motion = 1;
     private WorldPoint? _beforeDrag;
+    private WorldPoint _blindOrigin;
+    private double _blindDistance;
 
     internal static double PixelsPerUnit(int sliderY)
     {
@@ -41,7 +43,7 @@ internal sealed class SeatMapDrag(WorldPoint center)
         var observed = Position(map);
         var scale = 0.25 / map.Scale;
         // Accept a return to the last true center (drag missed), but reject an unrelated match.
-        if (_beforeDrag is { } before && observed.DistanceTo(before) * scale < 25)
+        if (BlindSteps == 1 && _beforeDrag is { } before && observed.DistanceTo(before) * scale < 25)
         {
             _noMovement++;
             if (Stalled)
@@ -56,48 +58,74 @@ internal sealed class SeatMapDrag(WorldPoint center)
                 var actual = from.DistanceTo(observed);
                 var ratio = actual / predicted;
                 double dot = (Center.X - from.X) * (observed.X - from.X) + (Center.Y - from.Y) * (observed.Y - from.Y);
-                aligned = dot > 0.97 * actual * predicted && ratio is > 0.55 and < 1.65;
-                // Reacquire a genuine overshoot, but never train on its inertia.
-                if (aligned && ratio is > 0.78 and < 1.22)
-                    _motion = Math.Clamp(_motion * (1 + 0.35 * (ratio - 1)), 0.88, 1.12);
+                aligned = dot > 0.97 * actual * predicted && ratio is > 0.55 and < 1.8;
+                // Use measured canvas gain, including a moderate, consistently directed overshoot.
+                if (aligned && ratio is > 0.68 and < 1.4)
+                    _motion = Math.Clamp(_motion * (1 + 0.42 * (ratio - 1)), 0.82, 1.32);
             }
             if (!aligned && observed.DistanceTo(Center) * scale > 220 + 130 * BlindSteps &&
                 observed.DistanceTo(target) * scale > 210) return false;
             _noMovement = 0;
         }
 
+        Adopt(observed, scale, sliderY);
+        return true;
+    }
+
+    internal bool ConfirmReacquisition(MapTransform first, MapTransform second, int sliderY)
+    {
+        if (BlindSteps == 0 || !ScaleMatches(first, sliderY) || !ScaleMatches(second, sliderY))
+            return false;
+        var candidate = Position(first);
+        var observed = Position(second);
+        double scale = 0.25 / second.Scale;
+        if (candidate.DistanceTo(observed) * scale > 16 ||
+            _blindOrigin.DistanceTo(observed) > _blindDistance * 2.0 + 160 / scale)
+            return false;
+        double predictedX = Center.X - _blindOrigin.X, predictedY = Center.Y - _blindOrigin.Y;
+        double actualX = observed.X - _blindOrigin.X, actualY = observed.Y - _blindOrigin.Y;
+        double predicted = double.Hypot(predictedX, predictedY);
+        if (predicted * scale > 100 &&
+            (actualX * predictedX + actualY * predictedY) / predicted * scale < -115)
+            return false;
+        _noMovement = 0;
+        Adopt(observed, scale, sliderY);
+        return true;
+    }
+
+    private void Adopt(WorldPoint observed, double scale, int sliderY)
+    {
         Center = observed;
         _calibration = scale / PixelsPerUnit(sliderY);
         BlindSteps = 0;
         _beforeDrag = null;
-        return true;
     }
 
     internal const int MaxX = 1180, MaxY = 680;
-    internal readonly record struct Pan(int X, int Y, int Count);
 
     // Stop inside the clickable viewport, accounting for the final zoom-in. When
     // estimating through unrevealed terrain keep aiming at the centre instead.
-    internal static Pan Estimate(double x, double y, int slider, bool measured)
+    internal static (int X, int Y) Estimate(double x, double y, int slider, bool measured)
     {
         double fullX = x, fullY = y;
         if (measured)
         {
             double ratio = slider <= 545 ? 1 : PixelsPerUnit(slider) / PixelsPerUnit(532);
-            // Leave room for lost motion and keep clear of the left task list.
-            x -= Math.Clamp(x * 0.50, -300 * ratio, 420 * ratio);
-            y -= Math.Clamp(y * 0.50, -300 * ratio, 300 * ratio);
+            // Only move axes outside the clear part of the final viewport.
+            // Positive world X projects left, where the task list limits travel.
+            x -= Math.Clamp(x, -320 * ratio, 440 * ratio);
+            y -= Math.Clamp(y, -300 * ratio, 300 * ratio);
         }
-        // A capped pointer stroke cannot move the map by the entire runway.
-        double available = measured ? BaseGain(slider) * 0.92 : 1;
-        double width = measured ? (MaxX - Lead) * available : MaxX;
-        double height = measured ? (MaxY - Lead) * available : MaxY;
-        int count = Math.Max(1, (int)Math.Ceiling(Math.Max(Math.Abs(x) / width, Math.Abs(y) / height)));
-        // Use spare travel in each gesture to absorb up to 8% lost motion, never
-        // beyond the true centre. Correct again from the next measured view.
-        double Fraction(double shortened, double full, int limit) =>
-            Math.Clamp(Math.CopySign(Math.Min(Math.Abs(full), Math.Abs(shortened) / 0.92), full) / count, -limit, limit);
-        return new((int)Math.Round(Fraction(x, fullX, MaxX)), (int)Math.Round(Fraction(y, fullY, MaxY)), count);
+        int count = Math.Max(1, (int)Math.Ceiling(Math.Max(Math.Abs(x) / MaxX, Math.Abs(y) / MaxY)));
+        // Allow for lost motion once. Keep a fifth of the remaining distance
+        // in reserve even on the final measured stroke (up to 25% excess travel).
+        double Fraction(double shortened, double full, int limit)
+        {
+            double distance = measured ? Math.Min(Math.Abs(full) * 0.8, Math.Abs(shortened) / 0.92)
+                                       : Math.Abs(full) / count;
+            return Math.CopySign(Math.Min(distance, limit), full);
+        }
+        return ((int)Math.Round(Fraction(x, fullX, MaxX)), (int)Math.Round(Fraction(y, fullY, MaxY)));
     }
 
     internal (int X, int Y)? Next(WorldPoint target, int sliderY, bool measured = false)
@@ -135,6 +163,12 @@ internal sealed class SeatMapDrag(WorldPoint center)
     {
         if (BlindSteps >= 8) throw new InvalidOperationException("连续推算已达上限，无法确认地图位置。");
         var scale = PixelsPerUnit(sliderY) * _calibration;
+        if (BlindSteps == 0)
+        {
+            _blindOrigin = Center;
+            _blindDistance = 0;
+        }
+        _blindDistance += double.Hypot(dx, dy) / scale;
         _beforeDrag = Center;
         Center = new(Center.X + dx / scale, Center.Y + dy / scale);
         BlindSteps++;

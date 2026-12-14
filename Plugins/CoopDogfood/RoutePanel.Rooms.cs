@@ -11,10 +11,13 @@ using SoulLink.Services;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-internal sealed record PotParticipant(string Uid, string Avatar);
+internal sealed record PotParticipant(string Uid, string? Avatar, bool Self = false)
+{
+    internal string DisplayAvatar => string.IsNullOrWhiteSpace(Avatar) ? "未知角色" : Avatar;
+}
 internal sealed record PotRoom(string? Id, string[]? MainUids, string[]? AltUids, string[] Routes,
     string State, int Count, int Capacity, bool NeedKazuha, bool CanClose, int ActiveTeams,
-    int Round, string? Host, Dictionary<string,string>? Invites, PotParticipant[]? Participants)
+    int Round, string? Host, Dictionary<string,string>? Invites, PotParticipant[]? Participants, int? WaitingCount = null)
 {
     internal string[] Roster => [.. MainUids ?? [], .. AltUids ?? []];
     internal string[] Hosts => AltUids is { Length: > 0 } ? AltUids : MainUids ?? [];
@@ -26,15 +29,22 @@ internal sealed partial class RoutePanel
 {
     internal Func<object, CancellationToken, Task<PotRoom[]>>? Rooms { get; set; }
     internal Action<Dictionary<string, Job>, string>? SavePlan { get; set; }
-    internal PotRoom? SelectedRoom => rooms.SelectedItem is PotRoom { Id: not null } room ? room : null;
+    private PotRoom? CurrentRoom => rooms.SelectedIndex >= 0 && rooms.SelectedIndex < roomSnapshots.Length
+        ? roomSnapshots[rooms.SelectedIndex] : null;
+    internal PotRoom? SelectedRoom => CurrentRoom is { Id: not null } room ? room : null;
     private readonly StackPanel roomPanel = new(), details = new(), members = new(), roomActions = new();
-    private Action? refreshRooms;
-    private bool requestedRooms;
+    private readonly TextBlock roomFeedback = Label("");
+    private Func<CancellationToken, Task>? readRooms;
+    private CancellationTokenSource? roomReadCancellation;
+    internal Task RoomRead { get; private set; } = Task.CompletedTask;
+    private PotRoom[] roomSnapshots = [];
+    private int roomRevision;
+    private bool roomCommand;
     private readonly Button hall = ButtonFor("返回公共厅");
     private readonly TextBox invite = Field("", "本 UID 专属房号", 310),
         mains = Field("", "大号 UID", 320), alts = Field("", "小号 UID", 320);
     private bool lockedPlan;
-    private readonly ComboBox rooms = new() { MinWidth = 196, Margin = new(0,4,12,4) };
+    private readonly ListBox rooms = new() { IsTabStop = true, MaxHeight = 140, Margin = new(0,4,0,6) };
     private readonly Button save = ButtonFor("保存角色配置");
     private WrapPanel routeChoices = null!;
     private string? wantedRoom;
@@ -49,9 +59,10 @@ internal sealed partial class RoutePanel
 
     private void ResetRooms(RouteRole? role)
     {
-        requestedRooms = false;
+        roomRevision++;
+        roomSnapshots = [];
         wantedRoom = role?.Room ?? "";
-        publicPlan = role?.Routes is { } plan && PotRoutes.Valid(plan) ? plan : PotRoutes.Hashes.Keys.ToArray();
+        publicPlan = role?.Routes ?? PotRoutes.Hashes.Keys.ToArray();
         teamPlan = publicPlan;
         lockedPlan = false;
         if (!Single) SelectRoutes(teamPlan);
@@ -62,34 +73,47 @@ internal sealed partial class RoutePanel
         details.Children.Clear();
         members.Children.Clear();
         roomActions.Children.Clear();
+        roomFeedback.Text = "";
         invite.Clear();
         mains.Clear();
         alts.Clear();
         hall.Visibility = wantedRoom.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
-        details.Children.Add(Label(wantedRoom.Length > 0 ? "请刷新房间，核对已保存的私人房或固定车队。" : "4 人满员自动发车，每人轮流当一次房主。"));
+        details.Children.Add(Label("等待刷新房间信息。"));
     }
 
-    internal void LoadRoomsOnce()
+    internal void RefreshVisibleRooms(CancellationToken ct)
     {
-        if (requestedRooms || Busy || role == null || Rooms == null || page is not (Page.Match or Page.Rooms)) return;
-        requestedRooms = true;
-        refreshRooms?.Invoke();
+        if (!RoomRead.IsCompleted || roomCommand || role == null || readRooms == null ||
+            page is not (Page.Match or Page.Rooms) || ct.IsCancellationRequested) return;
+        RoomRead = ReadAsync(readRooms);
+        async Task ReadAsync(Func<CancellationToken, Task> read)
+        {
+            using var source = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            roomReadCancellation = source;
+            try { await read(source.Token); }
+            finally { roomReadCancellation = null; }
+        }
     }
 
+    internal void CancelRoomRead() => roomReadCancellation?.Cancel();
 
     private Dictionary<string, Job> Jobs(RouteRole selected, string[] plan, bool single, bool exitOnly) =>
         new() { [selected.Id] = new Job("", 0, "", selected.Uid, "", [],
             guest ? "" : PotRoutes.AvatarKey(avatar.Text), plan, null, single, TestGuest: guest,
-            ExitOnly: exitOnly, TeamName: guest ? "" : team.Text.Trim(), Rotation: !single) };
+            ExitOnly: exitOnly, TeamName: guest ? "" : team.Text.Trim(), Rotation: !single,
+            SaveScreenshots: single && saveScreenshots.IsChecked == true) };
 
     private bool CheckPlan(Dictionary<string, Job> jobs)
     {
-        if (jobs.Values.Any(j => !PotRoutes.ValidName(j.TeamName) || !PotRoutes.ValidName(j.Avatar)))
-            status.Text = "请在「角色配置」填写队伍名和出战角色名。";
+        if (jobs.Values.Any(j => j.TeamName.Length != 0 && !PotRoutes.ValidName(j.TeamName) ||
+                                 j.Avatar.Length != 0 && !PotRoutes.ValidName(j.Avatar)))
+            status.Text = "请核对「角色配置」中的队伍名和出战角色名，均可留空。";
         else if (!PotRoutes.ValidQueue(jobs))
             status.Text = "请在「角色配置」核对 UID 并选择至少一条 07 至 10 路线。";
         else if (!string.IsNullOrEmpty(wantedRoom) && SelectedRoom == null)
             status.Text = "上次的房间尚未载入，请在「房间与匹配」刷新或选择公共厅。";
+        else if (SelectedRoom?.Routes.Contains("99") == true)
+            status.Text = "房间包含已移除的 99 路线，请房主重建房间。";
         else if (SelectedRoom is { } room && (!room.Routes.SequenceEqual(Plan()) ||
                  jobs.Values.Any(j => !room.Roster.Contains(j.Self))))
             status.Text = "当前 UID 或路线不在所选房间，请核对名单。";
@@ -141,10 +165,16 @@ internal sealed partial class RoutePanel
     private void BuildRooms()
     {
         form.Children.Add(roomPanel);
-        AutomationProperties.SetName(rooms, "盗罐房间");
+        rooms.SetResourceReference(StyleProperty, "GlassListBox");
+        AutomationProperties.SetName(rooms, "盗罐房间列表");
+        System.Windows.Input.KeyboardNavigation.SetTabNavigation(rooms, System.Windows.Input.KeyboardNavigationMode.Once);
         var refresh = ButtonFor("刷新房间");
-        roomPanel.Children.Add(new WrapPanel { Children = { rooms, refresh, hall } });
+        roomPanel.Children.Add(Heading("房间列表"));
+        roomPanel.Children.Add(rooms);
+        roomPanel.Children.Add(new WrapPanel { Children = { refresh, hall } });
+        roomPanel.Children.Add(roomFeedback);
         roomPanel.Children.Add(details);
+        roomPanel.Children.Add(Heading("房间在线角色"));
         roomPanel.Children.Add(members);
         var lookup = ButtonFor("绑定房号");
         mains.MaxLength = alts.MaxLength = 60;
@@ -164,8 +194,8 @@ internal sealed partial class RoutePanel
             ShowRoom();
         };
         hall.Click += (_, _) => { wantedRoom = ""; rooms.SelectedIndex = 0; ShowRoom(); };
-        refreshRooms = () => Query("rooms");
-        refresh.Click += (_, _) => refreshRooms();
+        readRooms = ReadRoomsAsync;
+        refresh.Click += (_, _) => RefreshVisibleRooms(CancellationToken.None);
         lookup.Click += (_, _) => Query("rooms", invite.Text.Trim());
         create.Click += (_, _) => Query("create");
         save.Click += (_, _) =>
@@ -181,6 +211,63 @@ internal sealed partial class RoutePanel
             catch { status.Text = "无法保存，请核对登录状态与角色绑定。"; }
         };
         static string[] Uids(string text) => text.Split([',','，',' ','、','\r','\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        string[] LobbyRoutes()
+        {
+            var plan = SelectedRoom != null ? publicPlan : Single ? teamPlan : Plan();
+            return plan != null && PotRoutes.Valid(plan) ? plan : PotRoutes.Hashes.Keys.ToArray();
+        }
+        static void CheckRooms(PotRoom[] list)
+        {
+            // Keep old rooms visible so their owners can close them. Never change a
+            // shared route plan locally, as that would desynchronise the party.
+            static bool KnownPlan(string[] ids) => PotRoutes.Valid(ids) ||
+                ids is [.., "99"] && (ids.Length == 1 || PotRoutes.Valid(ids[..^1]));
+            if (list.Length == 0 || list[0].Id != null || list.Skip(1).Any(r =>
+                !Guid.TryParseExact(r.Id, "N", out _) || r.Roster.Length != r.Capacity || !KnownPlan(r.Routes)))
+                throw new InvalidOperationException();
+        }
+        void LoadRooms(PotRoom[] list, bool background)
+        {
+            bool changed = !roomSnapshots.Select(r => r.Id).SequenceEqual(list.Select(r => r.Id));
+            var previous = CurrentRoom;
+            roomSnapshots = list;
+            changingRooms = true;
+            if (changed) rooms.ItemsSource = list.Select(r => r.ToString()).ToArray();
+            rooms.SelectedIndex = string.IsNullOrEmpty(wantedRoom) ? 0 : Array.FindIndex(list, r => r.Id == wantedRoom);
+            changingRooms = false;
+            var current = CurrentRoom;
+            bool roomChanged = previous?.Id != current?.Id;
+            bool rosterChanged = roomChanged || previous == null || current == null ||
+                !previous.Roster.SequenceEqual(current.Roster) || !previous.Hosts.SequenceEqual(current.Hosts) ||
+                (previous.Participants == null) != (current.Participants == null) ||
+                !(previous.Participants ?? []).SequenceEqual(current.Participants ?? []) ||
+                (previous.Invites?.Count ?? 0) != (current.Invites?.Count ?? 0) ||
+                previous.Invites?.Any(invite => current.Invites?.GetValueOrDefault(invite.Key) != invite.Value) == true;
+            ShowRoom(background, roomChanged, rosterChanged);
+        }
+        async Task ReadRoomsAsync(CancellationToken ct)
+        {
+            if (Rooms is not { } query || role is not { } current) return;
+            int revision = roomRevision;
+            var plan = LobbyRoutes();
+            bool Current() => !ct.IsCancellationRequested && revision == roomRevision && role?.Uid == current.Uid &&
+                plan.SequenceEqual(LobbyRoutes()) && page is (Page.Match or Page.Rooms);
+            if (roomSnapshots.Length == 0) roomFeedback.Text = "正在读取房间…";
+            try
+            {
+                var list = await query(new { version = 2, op = "rooms", uid = current.Uid, routes = plan }, ct);
+                if (!Current()) return;
+                CheckRooms(list);
+                LoadRooms(list, background: true);
+                roomFeedback.Text = SelectedRoom == null && !string.IsNullOrEmpty(wantedRoom)
+                    ? "未找到已保存的房间，请核对房号或返回公共厅。" : "";
+            }
+            catch (Exception error)
+            {
+                if (Current()) roomFeedback.Text = UserMessage(error) ??
+                    (roomSnapshots.Length > 0 ? "房间刷新失败，暂显示上次的结果。" : "暂无法读取房间，请检查联机服务。");
+            }
+        }
         void Query(string op, string? ticket = null)
         {
             if (Busy || Rooms == null) return;
@@ -198,6 +285,9 @@ internal sealed partial class RoutePanel
                 !all.Contains(uid) || all.Distinct().Count() != all.Length || altUids.Length == 0 && all.Length != 4 ||
                 all.Any(x => x.Length is not (9 or 10) || x[0] == '0' || !x.All(char.IsAsciiDigit))))
             { status.Text = "请核对 UID，创建者须在名单内，固定车队须填四个不同的大号。"; return; }
+            roomRevision++;
+            roomCommand = true;
+            CancelRoomRead();
             Pending = LoadAsync();
             async Task LoadAsync()
             {
@@ -221,10 +311,8 @@ internal sealed partial class RoutePanel
                         await Rooms(new { version, op, id = SelectedRoom!.Id }, source.Token);
                         wantedRoom = "";
                     }
-                    var list = await Rooms(new { version, op = "rooms", uid, invite = ticket, bind = ticket != null, routes = plan }, source.Token);
-                    if (list.Length == 0 || list[0].Id != null || list.Skip(1).Any(r =>
-                        !Guid.TryParseExact(r.Id, "N", out _) || r.Roster.Length != r.Capacity || !PotRoutes.Valid(r.Routes)))
-                        throw new InvalidOperationException();
+                    var list = await Rooms(new { version, op = "rooms", uid, invite = ticket, bind = ticket != null, routes = LobbyRoutes() }, source.Token);
+                    CheckRooms(list);
                     if (ticket != null)
                     {
                         var found = list.Last();
@@ -232,11 +320,8 @@ internal sealed partial class RoutePanel
                         wantedRoom = found.Id;
                         invite.Clear();
                     }
-                    changingRooms = true;
-                    rooms.ItemsSource = list;
-                    rooms.SelectedIndex = string.IsNullOrEmpty(wantedRoom) ? 0 : Array.FindIndex(list, r => r.Id == wantedRoom);
-                    changingRooms = false;
-                    ShowRoom();
+                    LoadRooms(list, background: false);
+                    roomFeedback.Text = "";
                     status.Text = SelectedRoom == null && !string.IsNullOrEmpty(wantedRoom)
                         ? "未找到已保存的房间，请核对房号或选择返回公共厅。" : "";
                 }
@@ -249,6 +334,7 @@ internal sealed partial class RoutePanel
                 finally
                 {
                     changingRooms = false;
+                    roomCommand = false;
                     form.IsEnabled = true;
                     cancellation = null;
                     stop.IsEnabled = false;
@@ -257,13 +343,13 @@ internal sealed partial class RoutePanel
                 }
             }
         }
-        void ShowRoom()
+        void ShowRoom(bool background = false, bool changed = true, bool rosterChanged = true)
         {
-            status.Text = "";
+            if (!background) status.Text = "";
             details.Children.Clear();
-            var room = rooms.SelectedItem as PotRoom;
-            members.Children.Clear();
-            roomActions.Children.Clear();
+            var room = CurrentRoom;
+            if (rosterChanged || !background) members.Children.Clear();
+            if (changed || !background || room?.CanClose != true) roomActions.Children.Clear();
             hall.Visibility = string.IsNullOrEmpty(wantedRoom) ? Visibility.Collapsed : Visibility.Visible;
             if (!lockedPlan) publicPlan = Single ? teamPlan : Plan();
             lockedPlan = SelectedRoom != null;
@@ -272,24 +358,39 @@ internal sealed partial class RoutePanel
             Render();
             if (room == null)
             {
-                if (string.IsNullOrEmpty(wantedRoom)) details.Children.Add(Label("4 人满员自动发车，每人轮流当一次房主。"));
+                members.Children.Add(Label("等待读取所选房间。"));
                 return;
             }
-            details.Children.Add(Label($"{room.Count}/{room.Capacity} 人" + (room.NeedKazuha ? " · 缺万叶" : "") +
-                (room.Id == null ? $" · 进行中 {room.ActiveTeams} 队" : "") +
-                (room.Round > 0 ? $" · 第 {room.Round} 轮 · 房主 {room.Host}" : "") +
-                " · 路线 " + string.Join("、", room.Routes)));
+            bool matched = room.State == "matched";
+            string summary = matched ? $"本队已发车 · {room.Count}/{room.Capacity} 人" : $"匹配进度 {room.Count}/{room.Capacity} 人";
+            if (!matched && room.NeedKazuha) summary += " · 还需万叶";
+            if (room.Id == null && room.WaitingCount is { } waiting && (matched || waiting != room.Count))
+                summary += $" · 公共厅候车 {waiting} 人";
+            if (room.Round > 0) summary += $" · 第 {room.Round} 轮 · 房主 {room.Host}";
+            details.Children.Add(Label(summary));
+            details.Children.Add(Label("路线 " + string.Join("、", room.Routes)));
+            if (room.Routes.Contains("99")) details.Children.Add(Label("99 路线已移除，请房主重建房间。"));
             if (room.Id == null)
             {
-                details.Children.Add(Label("4 人满员自动发车，每人轮流当一次房主。"));
-                foreach (var participant in room.Participants ?? [])
-                    members.Children.Add(Label($"{participant.Uid} · {participant.Avatar}"));
+                details.Children.Add(Label("4 人满员且至少一名万叶时自动发车，每人轮流当一次房主。"));
+                if (background && !rosterChanged) return;
+                if (room.Participants is not { } participants)
+                    members.Children.Add(Label("当前服务未提供公共厅成员明细。"));
+                else if (participants.Length == 0)
+                    members.Children.Add(Label("暂无在线角色。"));
+                else
+                    foreach (var participant in participants)
+                        members.Children.Add(Label($"{participant.Uid}{(participant.Self ? "（自己）" : "")} · {participant.DisplayAvatar}"));
                 return;
             }
-            foreach (var uid in room.Roster)
+            if ((!background || rosterChanged) && room.Participants == null)
+                members.Children.Add(Label("当前服务未提供房间在线状态。"));
+            foreach (var uid in background && !rosterChanged ? [] : room.Roster)
             {
-                var avatar = room.Participants?.FirstOrDefault(p => p.Uid == uid)?.Avatar ?? "未上线";
-                var row = new WrapPanel { Children = { Label($"{(room.Hosts.Contains(uid) ? "轮值" : "随队")} · {uid} · {avatar}") } };
+                var participant = room.Participants?.FirstOrDefault(p => p.Uid == uid);
+                var avatar = participant == null ? room.Participants == null ? "状态未知" : "未上线" : participant.DisplayAvatar;
+                string self = participant?.Self == true ? "（自己）" : "";
+                var row = new WrapPanel { Children = { Label($"{(room.Hosts.Contains(uid) ? "轮值" : "随队")} · {uid}{self} · {avatar}") } };
                 if (room.Invites?.GetValueOrDefault(uid) is { } number)
                 {
                     var copy = ButtonFor("复制专属房号");
@@ -304,7 +405,7 @@ internal sealed partial class RoutePanel
                 }
                 members.Children.Add(row);
             }
-            if (room.CanClose)
+            if (room.CanClose && (changed || !background || roomActions.Children.Count == 0))
             {
                 var close = ButtonFor("解散房间");
                 close.Click += (_, _) =>

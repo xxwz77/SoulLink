@@ -131,7 +131,7 @@ public partial class ConsolePage
             (_supportsConfiguredRdpTargets || target != null && ExactNativeTabTarget(target) != null));
         SoulLinkRdpBackendOption.ToolTip = !show || SoulLinkRdpBackendOption.IsEnabled ? null :
             _normalDevRdpEnrollment == null ? NativeRdpUnavailableReason() :
-            "请更新 SoulLink RDP 模块以连接自己的 Windows 账号。";
+            "请更新 SoulLink 桌面程序以连接自己的 Windows 账号。";
     }
 
     private void RdpBackend_DropDownOpened(object? sender, EventArgs e)

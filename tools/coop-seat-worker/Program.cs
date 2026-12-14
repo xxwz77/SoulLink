@@ -15,7 +15,33 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
-        if (args.Length > 0 && args[0] is "--verify" or "--verify-map") Cv2.SetNumThreads(2);
+#if SOLO_MAP_REPLAY
+        if (args is ["--verify-pot-teleport", var route07, var route09])
+        {
+            try
+            {
+                Cv2.SetNumThreads(2);
+                await SeatTeleport.VerifySoloWaypointAsync(route07, route09);
+                return 0;
+            }
+            catch (Exception error)
+            {
+                Console.Error.WriteLine($"07 线地图回放失败 · {error.Message}");
+                return 1;
+            }
+        }
+#endif
+        if (args.Length > 0 && args[0] is "--verify" or "--verify-map" or "--verify-layered-map") Cv2.SetNumThreads(2);
+        if (args is ["--convert-route", var source, var destination])
+            return SoulRoute.ConvertFile(source, destination);
+        if (args is ["--verify-navigation"])
+        {
+            Cv2.SetNumThreads(2);
+            SeatNavigation.Verify(null);
+            return 0;
+        }
+        if (args is ["--verify-layered-map", var ground, var details, var underground])
+            return SeatNavigation.VerifyLayeredMapFrames(ground, details, underground) ? 0 : 1;
         if (args is ["--verify-map", var seat, .. var frames] && seat is "2" or "3" or "4" && frames.Length > 0)
             return SeatNavigation.VerifyMapFrames(int.Parse(seat), frames) ? 0 : 1;
         if (args.Length is 1 or 2 && args[0] == "--verify")
@@ -132,7 +158,37 @@ internal static class Program
     {
         NavigationFailure { Message: "当前原神 UID 与本轮派单账号不符" } => "game-account-mismatch",
         NavigationFailure { Message: "目标锚点显示为灰色，详情中没有传送选项，请检查是否已解锁" } => "teleport-locked",
-        NavigationFailure failure when failure.Message.StartsWith("窗口采集失败 0x", StringComparison.Ordinal) => "capture-failed",
+        NavigationFailure { Message: "未识别原神队伍配置界面" } => "party-editor-missing",
+        NavigationFailure { Message: "未识别原神队伍列表" } => "party-list-missing",
+        NavigationFailure { Message: "管理队伍列表未翻页" } => "party-page-stuck",
+        NavigationFailure { Message: "未在原神队伍列表中识别到指定队伍名" } => "party-name-missing",
+        NavigationFailure { Message: "队伍列表存在同名队伍" } => "party-name-ambiguous",
+        NavigationFailure { Message: "未核实选择队伍按钮" or "选中后未核实队伍名称" } => "party-selection-unverified",
+        NavigationFailure { Message: "未确认指定队伍已出战" } => "party-deploy-unverified",
+        NavigationFailure { Message: "未在本机队伍栏识别到指定角色" } => "party-avatar-missing",
+        NavigationFailure { Message: "未确认指定角色已出战" } => "party-avatar-unverified",
+        NavigationFailure failure when failure.Message.StartsWith("窗口采集失败 · ", StringComparison.Ordinal) => "capture-failed",
+        NavigationFailure { Message: "传送后主界面已出现，但未能核实预期落点" } => "arrival-unverified",
+        NavigationFailure { Message: "触发传送后未等到游戏主界面" } => "arrival-loading",
+        NavigationFailure { Message: "落地后未等到稳定位置和可用的 T 提示" } => "transform-not-ready",
+        NavigationFailure { Message: "按 T 后未到达附身起跳位置，已停止起跳" } => "transform-unconfirmed",
+        NavigationFailure { Message: "已定位，无法确认小地图角色三角箭头" } => "heading-missing",
+        NavigationFailure { Message: "小地图定位失败或坐标跳变" } => "position-lost",
+        NavigationFailure { Message: "移动期间定位超时，已松开按键" } => "motion-stall",
+        NavigationFailure { Message: "未能确认返回原神主界面" } => "world-missing",
+        NavigationFailure { Message: "路线节点移动时间已用完" } => "solo-node-limit",
+        NavigationFailure { Message: "起飞时连续攀墙，未能脱离障碍" } => "fly-blocked",
+        NavigationFailure { Message: "未能确认大地图区域菜单或目标入口" } => "map-menu-missing",
+        NavigationFailure { Message: "地图拖动未响应且未找到目标区域入口" } => "map-region-stalled",
+        NavigationFailure { Message: "缺少区域入口且无法确认当前地图位置" } => "map-region-unknown",
+        NavigationFailure { Message: "连续两次拖动后地图未移动" } => "pan-stalled",
+        NavigationFailure { Message: "重拖时鼠标未到达指定位置" } => "pan-input",
+        NavigationFailure { Message: "未找到避开图标的地图拖动位置" } => "pan-unsafe",
+        NavigationFailure { Message: "权杖厅落点未稳定，已停止前进" } => "hall-landing",
+        NavigationFailure { Message: "权杖厅偏离平台路线，已停止前进" } => "hall-platform",
+        NavigationFailure failure when failure.Message.StartsWith("移动无进展，两次", StringComparison.Ordinal) => "solo-blocked",
+        NavigationFailure failure when failure.Message.StartsWith("移动无进展", StringComparison.Ordinal) => "motion-blocked",
+        NavigationFailure failure when failure.Message.StartsWith("镜头", StringComparison.Ordinal) => "camera-stall",
         NavigationFailure => "navigation",
         _ => ExecutionDiagnostics.ErrorCode(error)
     };
@@ -207,6 +263,7 @@ internal static class Program
         var paths = guest || job.TestGuest ? [] : job.Routes.Select(id => PotRoutes.Resolve(Path.Combine(root, "Assets/routes"), id)).ToArray();
         foreach (var path in paths) SeatRoute.Read(path, job.Avatar);
         if (guest) new GuestScriptAssets(root).ReadSource();
+        if (job.Solo) DebugShots.CleanPreviousRuns();
         stage("请先关闭 BetterGI · ");
         diagnostic("game-check");
         if (Running("BetterGI"))
@@ -260,12 +317,43 @@ internal static class Program
         Cv2.SetNumThreads(2);
         stage("原神前台窗口 · ");
         diagnostic("capture");
+        async Task RemoteLogin(GameWindow window)
+        {
+            window.ReleaseAll();
+            if (job.ReloginUsed)
+            {
+                report("ride:login-repeat");
+                throw new NavigationFailure("本车再次出现异地登录，已放弃");
+            }
+            report("ride:login-start");
+            if (!await window.TryReloginAfterRemoteLoginAsync(ct))
+            {
+                report(window.RepeatedLoginPrompt ? "ride:login-repeat" : "ride:login-failed");
+                throw new NavigationFailure("未能安全返回原账号，已放弃");
+            }
+            using var verified = new PotParty(window);
+            await verified.VerifyRoundAccountAsync(job.Self, ct);
+            await meet("ride:recovered");
+        }
         using var game = await WorldEntry.WaitAsync(launching, value =>
         {
             stage(value + " · ");
             entry(value);
-        }, ct, consult);
-        using var nav = new SeatNavigation(root, game, ct);
+        }, ct, consult, soloRecovery: job.Solo && !job.ExitOnly,
+           remoteLogin: job.RideEvents ? RemoteLogin : null);
+        // Only capture the verified game window after login, never the desktop or credentials.
+        using var shots = job.Solo && job.SaveScreenshots ? new DebugShots() : null;
+        if (shots is { Folder: { } screenshotFolder })
+        {
+            game.Shots = shots;
+            diagnostic("shots-start-path");
+            report(DebugScreenshotPath.SharedNotice + Path.GetFileName(screenshotFolder));
+            var notify = diagnostic;
+            diagnostic = code => { shots.Stage(code); notify(code); };
+        }
+        using var overlay = job.Solo && Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase)
+            ? new GameWindow.PotOverlay(game) : null;
+        using var nav = new SeatNavigation(root, game, ct) { Diagnostic = diagnostic, Shots = shots, Overlay = overlay };
         try
         {
             using var party = new PotParty(game);
@@ -283,6 +371,26 @@ internal static class Program
                 if (probe || exited) entry("已确认单人世界，世界权限为确认后可加入");
                 if (job.ExitOnly || exited) entry(exited ? PotRoutes.Exited : PotRoutes.AlreadySolo);
             }
+            void PartyProgress(string code)
+            {
+                diagnostic(code);
+                if (ExecutionDiagnostics.Phase(code) is not { } description) return;
+                stage(description + " · ");
+                report(description);
+            }
+            async Task RestoreAtStatueAsync()
+            {
+                overlay?.Begin("99");
+                report("99 · 前往明蕴镇神像复苏");
+                diagnostic("route-99");
+                await nav.RecoverAtMingyunAsync();
+                game.NeedsStatue = false;
+            }
+            if (job.Solo && !job.ExitOnly && game.NeedsStatue)
+            {
+                await PrepareAsync("复苏", true);
+                await RestoreAtStatueAsync();
+            }
             if (job.ExitOnly)
             {
                 await PrepareAsync("验证退出联机", true);
@@ -295,7 +403,7 @@ internal static class Program
                 diagnostic("guest-script");
                 using var js = new GuestScript(root, game, nav, party, ct);
                 report("ready");
-                await js.RunAsync(job.Settings, job.Seat, report, job.Watch);
+                await js.RunAsync(job.Settings, job.Seat, report, diagnostic, job.Watch);
                 return;
             }
             nav.Avatar = job.Avatar;
@@ -314,6 +422,7 @@ internal static class Program
                         stage(prefix + point + " · ");
                         report(prefix + point);
                     };
+                    nav.MoreSoloRoutes = i + 1 < testRoutes.Length || id != testGroups[^1].Id;
                     await nav.RunAsync(testRoutes[i].Path);
                 }
                 stage(id + " 占位终点核对 · ");
@@ -321,9 +430,12 @@ internal static class Program
                 var (x, y) = await nav.PositionAsync();
                 if (!double.IsFinite(x) || !double.IsFinite(y) || double.Hypot(x - end.X, y - end.Y) > 25)
                     throw new InvalidOperationException();
+                diagnostic("guest-route-end-" + id);
                 report($"{id} · 已确认占位终点");
             }
             if (job.TestGuest) return;
+            nav.IsPotRoute = true;
+            nav.InspectBundledPots = job.Solo;
             if (!job.Solo)
             {
                 await PrepareAsync("联机盗罐", true);
@@ -332,10 +444,13 @@ internal static class Program
                     stage("核对盗罐账号 · ");
                     diagnostic("pots-account");
                     await party.VerifyRoundAccountAsync(job.Self, ct);
-                    stage("选择队伍和角色 · ");
-                    diagnostic("pots-team");
-                    await party.SelectTeamAsync(job.TeamName, job.Avatar, ct);
+                    await party.PreparePartyAsync(job.TeamName, job.Avatar, PartyProgress, ct);
                 }
+                stage("单人世界前往 99 · ");
+                report("99 · 单人世界前往明蕴镇神像");
+                diagnostic("route-99");
+                await nav.RecoverAtMingyunAsync();
+                game.NeedsStatue = false;
                 stage("等待队员 · ");
                 diagnostic("pots-wait");
                 game.SuspendCapture();
@@ -343,23 +458,64 @@ internal static class Program
                 stage("核对目标房主与队伍 · ");
                 diagnostic("pots-party");
                 await party.AssembleAsync(job.Self, job.Host, job.Members, ct);
-                if (job.Rotation) await party.SelectActiveAvatarAsync(job.Avatar, ct);
+                if (job.Rotation) await party.SelectActiveAvatarAsync(job.Avatar, PartyProgress, ct);
                 game.SuspendCapture();
                 await meet("party");
                 diagnostic("pots-party-ready");
             }
+            string? inspectionAvatar = null;
             for (int i = 0; i < paths.Length; ++i)
             {
                 string route = job.Routes[i];
                 stage(route + " 线传送 · ");
                 if (job.Solo)
                 {
+                    overlay?.Begin(route);
                     await PrepareAsync(route, i == 0);
-                    if (i == 0) await party.SelectTeamAsync(job.TeamName, job.Avatar, ct);
+                    // Solo route debugging uses the deployed character. Keep matched party checks independent.
+                    if (game.NeedsStatue) await RestoreAtStatueAsync();
+                    nav.Avatar = await party.DeployedAvatarAsync(ct);
+                    if (inspectionAvatar != null && inspectionAvatar != nav.Avatar)
+                    {
+                        await RestoreAtStatueAsync();
+                        throw new NavigationFailure("出战角色已变化，已前往 99 明蕴镇神像，本轮未完成");
+                    }
+                    if (SeatNavigation.PreservesPotsFor(nav.Avatar)) inspectionAvatar = nav.Avatar;
+                    bool preserving = nav.GuardedSolo;
+                    nav.GuardedSolo |= SeatNavigation.PreservesPotsFor(nav.Avatar);
+                    // This DEV trial is confined to the A3 solo runner. Never change
+                    // the host, matched sessions, team preset or account binding.
+                    if (nav.Avatar == "尼可" && Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase))
+                    {
+                        nav.ChangeSoloAvatar = async (target, token) =>
+                        {
+                            await party.SelectActiveAvatarAsync(target, step =>
+                            {
+                                if (step != "pots-avatar-retry") return;
+                                overlay?.Log("动作中，重试切换" + target);
+                                shots?.Stage("swap-retry");
+                                report($"{route} · 动作中切换未生效，已复核后重试 {target}");
+                            }, token, retryBlocked: true);
+                            if (PotRoutes.AvatarKey(await party.DeployedAvatarAsync(token)) != PotRoutes.AvatarKey(target))
+                                throw new NavigationFailure("未确认策略角色，停止操作");
+                        };
+                        report("单人实跑 · 尼可跑图补盾，万叶聚怪，拾取圣遗物");
+                    }
+                    else if (nav.GuardedSolo && !preserving)
+                    {
+                        diagnostic("pots-preserved");
+                        report(Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase)
+                            ? "单人验点 · 到罐点拾取，怪区补盾，雪地定点下落"
+                            : "单人验点 · 不拾取，怪物区域允许罐边补盾，雪地指定位置允许下落攻击");
+                    }
+                    nav.VerifyStrategyAvatar = party.VerifyStrategyAvatarAsync;
+                    overlay?.Begin(route, nav.Avatar);
+                    report(route + " · 出战角色 " + nav.Avatar);
                     nav.SoloProgress = point =>
                     {
+                        overlay?.Log(point);
                         stage(route + " · " + point + " · ");
-                        report(route + " · " + point);
+                        report(route + " · " + nav.Avatar + " · " + point);
                     };
                 }
                 else nav.Rendezvous = point =>
@@ -367,13 +523,53 @@ internal static class Program
                     stage(route + "/" + point + " · ");
                     return meet(route + "/" + point);
                 };
+                nav.MoreSoloRoutes = job.Solo && i + 1 < paths.Length;
                 diagnostic("route-" + route);
-                nav.CollectArtifacts = route == "99" ? null : async token =>
+                nav.CollectArtifacts = async (token, returnToPot) =>
                 {
                     stage(route + " 线拾取圣遗物 · ");
-                    await party.PickupAsync(token);
+                    await party.PickupAsync(token, returnToPot, job.RideEvents ?
+                        name => report("ride:item:" + name) : null);
                 };
-                await nav.RunAsync(paths[i]);
+                if (!job.Solo || Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase))
+                    nav.BeginLiftPickup = () => new PotParty.LiftPickup(party, shots, (name, stars) =>
+                    {
+                        string color = stars switch { 1 => "白色一星", 2 => "绿色二星", _ => "颜色待核" };
+                        if (job.RideEvents) report("ride:item:" + name);
+                        overlay?.Log($"获得 {name} · {color}");
+                        report($"{route} · 获得 {name} · {color}");
+                        shots?.MarkLoot($"got-{name}-{stars}");
+                    });
+                try { await nav.RunAsync(paths[i]); }
+                catch (InvalidOperationException) when (job.Solo && nav.GuardedSolo &&
+                    (nav.InspectionAvatarChanged || game.RevivedNearby) && !ct.IsCancellationRequested)
+                {
+                    game.RevivedNearby = false;
+                    await RestoreAtStatueAsync();
+                    throw new NavigationFailure("出战角色变化，已前往 99 明蕴镇神像，本轮未完成");
+                }
+                catch (InvalidOperationException ex) when (job.Solo && nav.ShelterOnFailure &&
+                    !ct.IsCancellationRequested && ex.InnerException is NavigationFailure or TimeoutException)
+                {
+                    // A failed east approach leaves the party exposed to pursuers.
+                    // User cancellation never starts another teleport.
+                    await RestoreAtStatueAsync();
+                    throw new NavigationFailure(ex.Message + " · 已回 99 神像，本轮未完成");
+                }
+                catch (InvalidOperationException) when (job.Solo && game.RevivedNearby && !ct.IsCancellationRequested)
+                {
+                    game.RevivedNearby = false;
+                    nav.Avatar = await party.DeployedAvatarAsync(ct);
+                    nav.GuardedSolo |= SeatNavigation.PreservesPotsFor(nav.Avatar);
+                    if (inspectionAvatar != null && inspectionAvatar != nav.Avatar)
+                        throw new NavigationFailure("复苏后出战角色变化，停止本轮保罐验点");
+                    report(route + " · 已就近复苏，重试当前路线");
+                    overlay?.Begin(route, nav.Avatar);
+                    diagnostic("route-" + route);
+                    await nav.RunAsync(paths[i]);
+                }
+                ct.ThrowIfCancellationRequested();
+                diagnostic("route-end-" + route);
                 if (job.Solo) report(route + " · 已完成");
                 else
                 {
@@ -389,6 +585,24 @@ internal static class Program
                 await party.EndRoundAsync(ct);
             }
         }
-        finally { game.ReleaseAll(); }
+        catch
+        {
+            if (job.RideEvents && !ct.IsCancellationRequested && game.IsRemoteLoginPrompt())
+            {
+                await RemoteLogin(game);
+                return;
+            }
+            shots?.Failed = true;
+            throw;
+        }
+        finally
+        {
+            game.ReleaseAll();
+            if (shots != null)
+            {
+                shots.Dispose();
+                if (shots.WriteFailed && !ct.IsCancellationRequested) diagnostic("shots-failed");
+            }
+        }
     }
 }

@@ -1,0 +1,492 @@
+{
+  "format": "SoulLink.Route",
+  "version": 2,
+  "name": "10\u3010额外\u3011至冬-旧基捷城西南盗罐者5",
+  "map": {
+    "name": "Teyvat",
+    "min": {
+      "x": 2861.6689,
+      "y": 9310.4785
+    },
+    "max": {
+      "x": 3127.3545,
+      "y": 9480.4795
+    }
+  },
+  "source": {
+    "sha256": "8D01C97AA9A15DC1D93E7803A000F9D2657341AEE4FC7A8E62FF5A59DBDD2578",
+    "info": {
+      "authors": [
+        {
+          "links": "",
+          "name": "汐"
+        }
+      ],
+      "bgi_version": "0.45.0",
+      "description": "",
+      "enable_monster_loot_split": false,
+      "last_modified_time": 1794141096530,
+      "map_match_method": "SIFT",
+      "map_name": "Teyvat",
+      "name": "10\u3010额外\u3011至冬-旧基捷城西南盗罐者5",
+      "tags": [],
+      "type": "collect",
+      "version": "1.0"
+    }
+  },
+  "steps": [
+    {
+      "id": 1,
+      "at": {
+        "x": 2925.6689,
+        "y": 9412.8691
+      },
+      "kind": "teleport",
+      "move": "walk",
+      "action": "force_tp",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 2,
+      "at": {
+        "x": 2945.9385,
+        "y": 9402.6602
+      },
+      "kind": "path",
+      "move": "dash",
+      "action": "",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 3,
+      "at": {
+        "x": 2964.7383,
+        "y": 9392.9795
+      },
+      "kind": "target",
+      "move": "dash",
+      "action": "combat_script",
+      "arguments": ";万叶 attack(0.02),keydown(E),keydown(S),wait(0.47),keyup(E),attack(0.2),keyup(S);迪希雅 attack(0.05),keypress(E),wait(0.1),keypress(E);阿贝多 attack(0.05),keypress(E),wait(0.1),keypress(E);菈乌玛 attack(0.05),keypress(E),wait(0.1),keypress(E);少女 attack(0.05),keypress(E),wait(0.1),keypress(E);伊涅芙 attack(0.05),keypress(E),wait(0.1),keypress(E);茜特菈莉 attack(0.05),keypress(E),wait(0.1),keypress(E);凝光 attack(0.05),keypress(E),wait(0.1),keypress(E);云堇 attack(0.05),keypress(E),wait(0.1),keypress(E);久岐忍 attack(0.05),keypress(E),wait(0.1),keypress(E);五郎 attack(0.05),keypress(E),wait(0.1),keypress(E);北斗 attack(0.05),keypress(E),wait(0.1),keypress(E);砂糖 attack(0.05),keypress(E),wait(0.1),keypress(E);雷泽 attack(0.05),e(hold);琴 wait(0.2),keydown(E),wait(0.4),moveby(1000,0),wait(0.2),moveby(1000,0),wait(0.2),moveby(1000,0),wait(0.2),moveby(1000,-3500),wait(1),keyup(E),wait(0.3),click(middle);wait(0.5)",
+      "sync": "fight_1"
+    },
+    {
+      "id": 4,
+      "at": {
+        "x": 2964.7383,
+        "y": 9392.9795
+      },
+      "kind": "target",
+      "move": "dash",
+      "action": "combat_script",
+      "arguments": "wait(0.5)",
+      "sync": "fight_2"
+    },
+    {
+      "id": 5,
+      "at": {
+        "x": 2962.6543,
+        "y": 9403.5518
+      },
+      "kind": "path",
+      "move": "dash",
+      "action": "",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 6,
+      "at": {
+        "x": 2966.9385,
+        "y": 9402.7295
+      },
+      "kind": "target",
+      "move": "walk",
+      "action": "",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 7,
+      "at": {
+        "x": 2972.5918,
+        "y": 9400.1436
+      },
+      "kind": "path",
+      "move": "jump",
+      "action": "",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 8,
+      "at": {
+        "x": 2990.7197,
+        "y": 9377.0635
+      },
+      "kind": "path",
+      "move": "dash",
+      "action": "",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 9,
+      "at": {
+        "x": 3048.7305,
+        "y": 9374.4785
+      },
+      "kind": "target",
+      "move": "dash",
+      "action": "combat_script",
+      "arguments": ";万叶 attack(0.02),keydown(E),keydown(S),wait(0.47),keyup(E),attack(0.2),keyup(S);迪希雅 attack(0.05),keypress(E),wait(0.1),keypress(E);阿贝多 attack(0.05),keypress(E),wait(0.1),keypress(E);菈乌玛 attack(0.05),keypress(E),wait(0.1),keypress(E);少女 attack(0.05),keypress(E),wait(0.1),keypress(E);伊涅芙 attack(0.05),keypress(E),wait(0.1),keypress(E);茜特菈莉 attack(0.05),keypress(E),wait(0.1),keypress(E);凝光 attack(0.05),keypress(E),wait(0.1),keypress(E);云堇 attack(0.05),keypress(E),wait(0.1),keypress(E);久岐忍 attack(0.05),keypress(E),wait(0.1),keypress(E);五郎 attack(0.05),keypress(E),wait(0.1),keypress(E);北斗 attack(0.05),keypress(E),wait(0.1),keypress(E);砂糖 attack(0.05),keypress(E),wait(0.1),keypress(E);雷泽 attack(0.05),e(hold);琴 wait(0.2),keydown(E),wait(0.4),moveby(1000,0),wait(0.2),moveby(1000,0),wait(0.2),moveby(1000,0),wait(0.2),moveby(1000,-3500),wait(1),keyup(E),wait(0.3),click(middle);wait(0.5)",
+      "sync": "fight_3"
+    },
+    {
+      "id": 10,
+      "at": {
+        "x": 3048.7305,
+        "y": 9374.4785
+      },
+      "kind": "target",
+      "move": "dash",
+      "action": "combat_script",
+      "arguments": "wait(0.5)",
+      "sync": "fight_4"
+    },
+    {
+      "id": 11,
+      "at": {
+        "x": 3056.4473,
+        "y": 9414.4922
+      },
+      "kind": "teleport",
+      "move": "walk",
+      "action": "force_tp",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 12,
+      "at": {
+        "x": 3059.3115,
+        "y": 9416.4795
+      },
+      "kind": "path",
+      "move": "dash",
+      "action": "",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 13,
+      "at": {
+        "x": 3063.3545,
+        "y": 9397.876
+      },
+      "kind": "orientation",
+      "move": "walk",
+      "action": "combat_script",
+      "arguments": "keydown(w),wait(0.3),dash,wait(0.4),dash,wait(1),dash,keyup(w),wait(0.7)",
+      "sync": ""
+    },
+    {
+      "id": 14,
+      "at": {
+        "x": 3041.1113,
+        "y": 9391.1825
+      },
+      "kind": "path",
+      "move": "fly",
+      "action": "combat_script",
+      "arguments": "wait(0.4),j,wait(1.2),j",
+      "sync": ""
+    },
+    {
+      "id": 15,
+      "at": {
+        "x": 3025.7451,
+        "y": 9384.5029
+      },
+      "kind": "path",
+      "move": "fly",
+      "action": "stop_flying",
+      "arguments": "",
+      "sync": ""
+    },
+    {
+      "id": 16,
+      "at": {
+        "x": 3028.2432,
+        "y": 9377.1172
+      },
+      "kind": "target",
+      "move": "walk",
+      "action": "combat_script",
+      "arguments": ";万叶 attack(0.02),keydown(E),keydown(S),wait(0.47),keyup(E),attack(0.2),keyup(S);迪希雅 attack(0.05),keypress(E),wait(0.1),keypress(E);阿贝多 attack(0.05),keypress(E),wait(0.1),keypress(E);菈乌玛 attack(0.05),keypress(E),wait(0.1),keypress(E);少女 attack(0.05),keypress(E),wait(0.1),keypress(E);伊涅芙 attack(0.05),keypress(E),wait(0.1),keypress(E);茜特菈莉 attack(0.05),keypress(E),wait(0.1),keypress(E);凝光 attack(0.05),keypress(E),wait(0.1),keypress(E);云堇 attack(0.05),keypress(E),wait(0.1),keypress(E);久岐忍 attack(0.05),keypress(E),wait(0.1),keypress(E);五郎 attack(0.05),keypress(E),wait(0.1),keypress(E);北斗 attack(0.05),keypress(E),wait(0.1),keypress(E);砂糖 attack(0.05),keypress(E),wait(0.1),keypress(E);雷泽 attack(0.05),e(hold);琴 wait(0.2),keydown(E),wait(0.4),moveby(1000,0),wait(0.2),moveby(1000,0),wait(0.2),moveby(1000,0),wait(0.2),moveby(1000,-3500),wait(1),keyup(E),wait(0.3),click(middle);wait(0.5)",
+      "sync": "fight_5"
+    },
+    {
+      "id": 17,
+      "at": {
+        "x": 3028.2432,
+        "y": 9377.1172
+      },
+      "kind": "target",
+      "move": "walk",
+      "action": "combat_script",
+      "arguments": "wait(0.5)",
+      "sync": "fight_6"
+    }
+  ],
+  "legs": [
+    {
+      "teleportId": 1,
+      "line": [
+        {
+          "stepId": 2,
+          "at": {
+            "x": 2945.9385,
+            "y": 9402.6602
+          },
+          "marker": "none",
+          "pace": "sprint",
+          "runAt": 17.5,
+          "preciseAt": 0,
+          "steering": "straight",
+          "sprintMode": "tap"
+        },
+        {
+          "stepId": 3,
+          "at": {
+            "x": 2964.7383,
+            "y": 9392.9795
+          },
+          "marker": "pickup",
+          "pace": "sprint",
+          "runAt": 17.5,
+          "preciseAt": 4,
+          "steering": "straight",
+          "sprintMode": "tap"
+        },
+        {
+          "stepId": 5,
+          "at": {
+            "x": 2962.6543,
+            "y": 9403.5518
+          },
+          "marker": "turn",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 0,
+          "steering": "guided"
+        },
+        {
+          "stepId": 6,
+          "at": {
+            "x": 2966.9385,
+            "y": 9402.7295
+          },
+          "marker": "none",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 0,
+          "steering": "guided"
+        },
+        {
+          "stepId": 7,
+          "at": {
+            "x": 2971.2,
+            "y": 9402.55
+          },
+          "marker": "strategy",
+          "pace": "precise",
+          "runAt": 0,
+          "preciseAt": 0,
+          "steering": "strategy"
+        },
+        {
+          "stepId": 7,
+          "at": {
+            "x": 2972.5918,
+            "y": 9400.1436
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy"
+        },
+        {
+          "stepId": 8,
+          "at": {
+            "x": 2989.1,
+            "y": 9382.14
+          },
+          "marker": "turn",
+          "pace": "sprint",
+          "runAt": 0,
+          "preciseAt": 0,
+          "steering": "guided",
+          "sprintMode": "tap"
+        },
+        {
+          "stepId": 8,
+          "at": {
+            "x": 2990.7197,
+            "y": 9377.0635
+          },
+          "marker": "turn",
+          "pace": "sprint",
+          "runAt": 8,
+          "preciseAt": 0,
+          "steering": "guided",
+          "sprintMode": "tap"
+        },
+        {
+          "stepId": 9,
+          "at": {
+            "x": 3048.7305,
+            "y": 9374.4785
+          },
+          "marker": "pickup",
+          "pace": "sprint",
+          "runAt": 12,
+          "preciseAt": 4,
+          "steering": "straight",
+          "sprintMode": "tap"
+        }
+      ],
+      "corridors": [
+        {
+          "path": [
+            {
+              "x": 2925.6689,
+              "y": 9412.8691
+            },
+            {
+              "x": 2945.9385,
+              "y": 9402.6602
+            }
+          ],
+          "tolerance": 1.6,
+          "limit": 5.5,
+          "ahead": 9
+        },
+        {
+          "path": [
+            {
+              "x": 2945.9385,
+              "y": 9402.6602
+            },
+            {
+              "x": 2964.7383,
+              "y": 9392.9795
+            }
+          ],
+          "tolerance": 1.6,
+          "limit": 5.5,
+          "ahead": 9
+        },
+        {
+          "path": [
+            {
+              "x": 2990.7197,
+              "y": 9377.0635
+            },
+            {
+              "x": 3048.7305,
+              "y": 9374.4785
+            }
+          ],
+          "tolerance": 1.6,
+          "limit": 5.5,
+          "ahead": 9
+        }
+      ]
+    },
+    {
+      "teleportId": 11,
+      "line": [
+        {
+          "stepId": 12,
+          "at": {
+            "x": 3061,
+            "y": 9402
+          },
+          "marker": "strategy",
+          "pace": "sprint",
+          "runAt": 14,
+          "preciseAt": 4,
+          "steering": "strategy",
+          "sprintMode": "tap"
+        },
+        {
+          "stepId": 14,
+          "at": {
+            "x": 3041.1113,
+            "y": 9391.1825
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy"
+        },
+        {
+          "stepId": 15,
+          "at": {
+            "x": 3029,
+            "y": 9386.2
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy",
+          "plunge": {
+            "center": {
+              "x": 3028.6,
+              "y": 9385.2
+            },
+            "radius": 2.3,
+            "avoid": {
+              "x": 3028.24,
+              "y": 9377.12
+            },
+            "clearance": 8.5,
+            "minY": 9385.5,
+            "windowMs": 2400,
+            "maxDrift": 1
+          }
+        },
+        {
+          "stepId": 16,
+          "at": {
+            "x": 3027.35,
+            "y": 9383.2
+          },
+          "marker": "strategy",
+          "pace": "precise",
+          "runAt": 0,
+          "preciseAt": 0,
+          "steering": "strategy"
+        },
+        {
+          "stepId": 16,
+          "at": {
+            "x": 3028.2432,
+            "y": 9377.1172
+          },
+          "marker": "pickup",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "guided"
+        }
+      ],
+      "corridors": []
+    }
+  ]
+}

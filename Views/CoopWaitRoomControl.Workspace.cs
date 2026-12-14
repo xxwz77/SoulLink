@@ -51,7 +51,7 @@ internal sealed partial class CoopWaitRoomControl
     private readonly CheckBox _closeGameBeforeDeparture = new() { Content = "发车前关闭原神", Margin = new(0, 6, 0, 4) };
     private readonly TextBlock _closeGameSettingStatus = Text("", "TextSecondary");
     private readonly Plugins.CoopDogfood.CoopAlternateScheduleControl _alternateSchedule;
-    private readonly ComboBox _logFilter = new() { ItemsSource = new[] { "全部日志", "只看发车日志", "只看轻量执行器" }, SelectedIndex = 0, Margin = new(10,0,0,8) };
+    private readonly ComboBox _logFilter = new() { ItemsSource = new[] { "全部日志", "只看发车日志", "只看轻量执行器", "旧版单人调试（类型未记录）" }, SelectedIndex = 0, Margin = new(10,0,0,8) };
     private bool PotLogSelected => _showPots && _potSections.SelectedIndex == 4;
     private bool ViewingLog => _showPots ? PotLogSelected : _sections.SelectedIndex == LogPage;
     private readonly TextBlock _activityItems = Text("", "TextSecondary");
@@ -765,10 +765,8 @@ internal sealed partial class CoopWaitRoomControl
             var events = await Task.Run(() => CoopModuleActivity.Read(account, ct), ct);
             if (ct.IsCancellationRequested || SelectedAccountId != account || !ViewingLog) return;
             _logFilter.Visibility = PotLogSelected ? Visibility.Collapsed : Visibility.Visible;
-            if (PotLogSelected) events = events.Where(item => item.Action == CoopExecutorActivity.PotsAction).ToArray();
-            else if (_logFilter.SelectedIndex == 1) events = events.Where(item => item.Action.StartsWith("发车", StringComparison.Ordinal)).ToArray();
-            else if (_logFilter.SelectedIndex == 2) events = events.Where(item => item.Action is
-                CoopExecutorActivity.SoloAction or CoopExecutorActivity.GuestAction or CoopExecutorActivity.PotsAction).ToArray();
+            events = events.Where(item => CoopExecutorActivity.MatchesLog(item.Action, PotLogSelected,
+                _logFilter.SelectedIndex)).ToArray();
             _activityItems.Text = events.Length == 0
                 ? "本会话近七天没有符合条件的日志。"
                 : string.Join("\n", events.Select(item => $"{Local(item.At)} · {item.Action} · {item.Result}" +

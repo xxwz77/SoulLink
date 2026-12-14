@@ -25,7 +25,8 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
     };
     public void SetLobbyViewActive(FrameworkElement view, bool active) { }
     public object? GetService(Type serviceType) =>
-        serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature => feature is PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
+        serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature =>
+            feature is Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
         serviceType == typeof(RunMatchedV1) ? (RunMatchedV1)ExecuteMatchedAsync :
         serviceType == typeof(RunRoutesV1) ? (RunRoutesV1)ExecuteRoutesAsync :
         serviceType == typeof(ObserveExecutionV1) ? (ObserveExecutionV1)ObserveActivity :
@@ -158,6 +159,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
         var activity = CreateActivity(id, job);
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         IDisposable? turn = null;
+        int authorizationLost = 0;
         bool accepted;
         lock (gate) accepted = !suspended && active.TryAdd(id, finished);
         if (!accepted)
@@ -169,15 +171,25 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
         {
             activity.Stage("dispatch");
             using var life = CancellationTokenSource.CreateLinkedTokenSource(ct, shutdown.Token);
-            bool Current() => !life.IsCancellationRequested && authorized();
+            bool Current()
+            {
+                if (life.IsCancellationRequested) return false;
+                if (authorized()) return true;
+                Interlocked.Exchange(ref authorizationLost, 1);
+                return false;
+            }
             if (!Current()) throw new OperationCanceledException();
-            await worker.RunAsync(id, Current, async (pipe, token) =>
+            async Task Communicate(Stream pipe, CancellationToken token)
             {
                 activity.Stage("worker");
                 var resolved = job.IsGuestRelease ? null :
                     readLegacyGamePath ? GameSettings.ResolveGamePath(id, job.GamePath) : job.GamePath;
                 if (!Current()) throw new OperationCanceledException();
+                // The host invokes this callback only for the worker verified against the bound account.
+                string? verifiedUser = App.Config.Accounts.SingleOrDefault(account => account.Id == id)?.UserName;
+                using var stopRegistration = token.Register(() => Interlocked.Exchange(ref authorizationLost, 1));
                 await Wire.Write(pipe, job with { GamePath = resolved, Diagnostics = true }, token).ConfigureAwait(false);
+                activity.Dispatched(verifiedUser);
                 while (true)
                 {
                     var signal = await Wire.Read<Signal>(pipe, token).ConfigureAwait(false);
@@ -211,15 +223,25 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                             report(signal.Value);
                             using (var timeout = CancellationTokenSource.CreateLinkedTokenSource(token))
                             {
-                                timeout.CancelAfter(TimeSpan.FromSeconds(signal.Value == "ready" ? 345 : 150));
-                                await rendezvous(signal.Value, timeout.Token).ConfigureAwait(false);
+                                timeout.CancelAfter(Meeting.Budget(signal.Value));
+                                try { await rendezvous(signal.Value, timeout.Token).ConfigureAwait(false); }
+                                catch (OperationCanceledException) when (timeout.IsCancellationRequested && !token.IsCancellationRequested)
+                                {
+                                    activity.WorkerDiagnostic("failure:meeting-timeout");
+                                    throw new TimeoutException("等待队员到达集合点超时。");
+                                }
                             }
                             if (!Current()) throw new OperationCanceledException();
                             await Wire.Write(pipe, new Signal("go", signal.Value), token).ConfigureAwait(false);
                             break;
                         case "meet" when meeting != null:
                             report(signal.Value);
-                            await meeting.Arrive(id, signal.Value, token).ConfigureAwait(false);
+                            try { await meeting.Arrive(id, signal.Value, token).ConfigureAwait(false); }
+                            catch (TimeoutException)
+                            {
+                                activity.WorkerDiagnostic("failure:meeting-timeout");
+                                throw;
+                            }
                             await Wire.Write(pipe, new Signal("go", signal.Value), token).ConfigureAwait(false);
                             break;
                         case "state" when meeting == null:
@@ -235,14 +257,40 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                         default: throw new InvalidDataException();
                     }
                 }
-            }, life.Token).ConfigureAwait(false);
+            }
+            // Only the host's pre-launch session check can be retried. Never replay a job
+            // once a worker might have received it, even if the connection is lost.
+            for (int attempt = 0; ; attempt++)
+            {
+                if (!Current()) throw new OperationCanceledException(life.Token);
+                try
+                {
+                    await worker.RunAsync(id, Current, Communicate, life.Token).ConfigureAwait(false);
+                    break;
+                }
+                catch (InvalidOperationException error) when (!activity.Connected && attempt < 3 &&
+                    error.Message == "目标账号的登录会话不可用。")
+                {
+                    activity.Stage("session-wait");
+                    await Task.Delay(1000 * (attempt + 1), life.Token).ConfigureAwait(false);
+                }
+            }
             activity.Complete();
         }
         catch (Exception error)
         {
-            string code = ct.IsCancellationRequested || shutdown.IsCancellationRequested
-                ? "stopped" : ExecutionDiagnostics.ErrorCode(error);
-            activity.Fail(!activity.Connected && code == "failed" ? "launch-worker" : code);
+            string code = shutdown.IsCancellationRequested ? "stopped-module" :
+                ct.IsCancellationRequested ? "stopped-request" :
+                Volatile.Read(ref authorizationLost) != 0 ? "stopped-auth" : ExecutionDiagnostics.ErrorCode(error);
+            if (!activity.Connected && code == "failed")
+                code = error.Message switch
+                {
+                    "目标账号的登录会话不可用。" => "session-unavailable",
+                    "工作进程已退出。" => "worker-exited",
+                    "目标会话未确认工作进程启动。" => "worker-not-started",
+                    _ => "launch-worker"
+                };
+            activity.Fail(code);
             throw;
         }
         finally

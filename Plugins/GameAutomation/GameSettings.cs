@@ -9,7 +9,7 @@ namespace SoulLink.CoopSeat;
 
 // Linked into both modules. Only UI actions write, and always merge the current snapshot.
 // Ignore any legacy UID. The linked co-op role is the only identity source.
-internal sealed record GameConfig(string Avatar = "万叶", string GamePath = "", string TeamName = "",
+internal sealed record GameConfig(string Avatar = "", string GamePath = "", string TeamName = "",
     string[]? Routes = null, string Room = "", bool SkipImport = false);
 internal static class GameSettings
 {
@@ -63,7 +63,11 @@ internal static class GameSettings
         var file = FileName(profile);
         if (!File.Exists(file)) return new();
         using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        return JsonSerializer.Deserialize<Dictionary<string, GameConfig>>(stream) ?? throw new InvalidDataException();
+        var settings = JsonSerializer.Deserialize<Dictionary<string, GameConfig>>(stream) ?? throw new InvalidDataException();
+        foreach (var (account, config) in settings)
+            if (config.Routes is { } routes && routes.Contains("99"))
+                settings[account] = config with { Routes = routes.Where(id => id != "99").ToArray() };
+        return settings;
     }
 
     internal static void Update(string profile, Action<Dictionary<string, GameConfig>> change)

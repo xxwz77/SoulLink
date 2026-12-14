@@ -139,6 +139,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
         private NativeGpuAdapter? _adapter;
         private nint _gpuSlot;
         private uint _offer;
+        private A3TabGraphicsDiagnostic.GpuChoice? _gpuChoice;
 #endif
         public NativePeerProof Proof=>_proof;
         internal bool Current()=>!lifetime.IsCancellationRequested && current();
@@ -185,6 +186,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=gpu-prepare error={error.GetType().Name}");
                     }
                     graphicsParent=_gpuSlot;
+                    _gpuChoice=gpu;
                     (adapterLow,adapterHigh,offer,_offer)=(adapter.Low,adapter.High,gpu.Offer,gpu.Offer);
                 }
                 else if(!automatic && owner._policy == null)
@@ -267,7 +269,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                     }
                     finally{CryptographicOperations.ZeroMemory(bytes);}
                 },ct).ConfigureAwait(false);
-                if(!sent || !Fresh())return default;
+                if(!sent || !await NativeRdpReadyCheck.IsCurrentAsync(mount.Dispatcher,Fresh,ct).ConfigureAwait(false))
+                    return default;
                 var result=NativeRdpWorkerWire.Require(await client.Channel.ReceiveAsync(ct).ConfigureAwait(false),
                     NativeRdpWorkerOperation.Started).ReadJson<NativeRdpWorkerStarted>();
                 if(result.Login!=NativeLoginOutcome.Authenticated)
@@ -278,15 +281,30 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         bool retryable = policy.IsGraphicsFailure(result.ModuleStatus);
                         ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=graphics-refused preferred={owner._preferred} selected={owner._renderer} status=0x{result.ModuleStatus:X} graphicsFailure={retryable} {FailureHint}");
                         if (retryable)
-                            return new(NativeLoginOutcome.GraphicsDecodeFailure);
+                        {
+#if NATIVE_A3_RETAINED_GPU
+                            // Reopening a tab must not select the same failed adapter again.
+                            // The fault is scoped to this account and choice, and cleared on settings change.
+                            if (result.ModuleStatus == 0x314 && _gpuChoice is { } failedGpu && _gpuSlot != 0)
+                                A3TabGraphicsDiagnostic.ReportRetainedGpuFault(approval.Target.AccountId,failedGpu);
+#endif
+                            return new(NativeLoginOutcome.GraphicsDecodeFailure, VerifiedGraphicsFailure: result.ModuleStatus == 0x314);
+                        }
                     }
                     return new(result.Login,Negotiated:result.Raster);
                 }
-                if(result.Peer!=NativePeerOutcome.Verified || result.Raster!=approval.Requested || !Fresh())
+                if(result.Peer!=NativePeerOutcome.Verified || result.Raster!=approval.Requested)
                 {
                     ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-ready rejected=peer-or-raster peer={result.Peer} size_matches={result.Raster==approval.Requested}");
                     return default;
                 }
+                long queued = Environment.TickCount64;
+                bool accepted = await NativeRdpReadyCheck.IsCurrentAsync(mount.Dispatcher,Fresh,ct).ConfigureAwait(false);
+                long waited = Environment.TickCount64 - queued;
+                if (!accepted || waited >= 650)
+                    ApplicationLog.Write("rdp-native-startup",
+                        $"worker attempt={Attempt:N} stage=parent-ready scope_current={accepted} ui_wait_ms={waited}");
+                if (!accepted) return default;
                 if(result.RasterSlots is not (1 or NativeRdpWorkerRaster.BufferedSlots) ||
                     result.RasterSlots>(_section?.Slots??1))return default;
                 if(result.CpuGfx && (!_tryCpuGfx || !result.Manual))return default;
@@ -329,7 +347,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 bool named = false;
                 try
                 {
-                    while(Fresh())
+                    while(await NativeRdpReadyCheck.IsCurrentAsync(mount.Dispatcher,Fresh,frameDeadline.Token)
+                        .ConfigureAwait(false))
                     {
                         var poll=await Task.Run(async ()=>await native!.ReadNextAsync(new(true,0),frameDeadline.Token)
                             .ConfigureAwait(false),frameDeadline.Token).ConfigureAwait(false);
@@ -347,17 +366,17 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         if(poll.Kind!=EndurancePollKind.NewFrame || !poll.NamedLogin || frame is not {IsBounded:true})continue;
                         if(frame.Width!=approval.Requested.Width || frame.Height!=approval.Requested.Height)
                             return new(NativeLoginOutcome.SizeMismatch,Negotiated:DevRdpRasterSize.Observed(frame.Width,frame.Height));
-                        if(!Fresh())return default;
                         var policy = ActivePolicy;
                         var pollTimeout = policy?.PollStallTimeout ?? default;
                         var paintWarning = policy?.PresentationWarningDelay ?? default;
                         var manualPollTimeout = policy?.ManualInputPollTimeout ?? default;
-                        var connection=await mount.Dispatcher.InvokeAsync(()=>new NativeDeferredFrameConnection(
+                        var connection=await mount.Dispatcher.InvokeAsync(()=>Fresh() ? new NativeDeferredFrameConnection(
                             mount,_proof,approval.Requested,native!,frame,cpuGfx:result.CpuGfx,
                             pollTimeout:pollTimeout, paintWarning:paintWarning,
                             retireWorker:client.RetireUnresponsiveAsync,expectedWindowsLogin:expectedLogin,
-                            manualPollTimeout:manualPollTimeout),DispatcherPriority.Background,
+                            manualPollTimeout:manualPollTimeout) : null,DispatcherPriority.Background,
                             frameDeadline.Token).Task.ConfigureAwait(false);
+                        if(connection==null)return default;
                         ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ready mode={cpuMode}");
                         native=null;
                         return Wrap(new(NativeLoginOutcome.Authenticated,connection),client);

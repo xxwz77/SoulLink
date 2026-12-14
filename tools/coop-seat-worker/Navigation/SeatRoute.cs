@@ -10,7 +10,10 @@ internal readonly record struct WorldPoint(double X, double Y)
 }
 
 internal sealed record SeatWaypoint(int Id, WorldPoint Point, string Type, string Mode,
-    string Action, string SyncPoint, int LandingDelay, IReadOnlyList<SeatCommand> Commands);
+    string Action, string SyncPoint, int LandingDelay, IReadOnlyList<SeatCommand> Commands, bool DirectGlide = false)
+{
+    internal string? Strategy { get; init; }
+}
 
 internal readonly record struct SeatCommand(string Name, string Key = "", int A = 0, int B = 0);
 
@@ -28,7 +31,14 @@ internal static partial class SeatRoute
 
         var bytes = File.ReadAllBytes(fullPath);
         using var json = JsonDocument.Parse(bytes);
-        var info = json.RootElement.GetProperty("info");
+        if (json.RootElement.TryGetProperty("format", out _))
+            return SoulRoute.Parse(bytes).Compile(avatar);
+        return ReadBgi(json.RootElement, avatar, bytes);
+    }
+
+    internal static SeatWaypoint[] ReadBgi(JsonElement root, string avatar, byte[] bytes)
+    {
+        var info = root.GetProperty("info");
         var method = GetString(info, "map_match_method");
         if (GetString(info, "map_name") != "Teyvat" || method is not ("" or "SIFT"))
             throw new NotSupportedException("仅支持提瓦特地表 SIFT 路线。");
@@ -39,7 +49,7 @@ internal static partial class SeatRoute
         var ids = new HashSet<int>();
         var syncIds = new HashSet<string>(StringComparer.Ordinal);
         var points = new List<SeatWaypoint>();
-        foreach (var item in json.RootElement.GetProperty("positions").EnumerateArray())
+        foreach (var item in root.GetProperty("positions").EnumerateArray())
         {
             var id = item.GetProperty("id").GetInt32();
             var point = new WorldPoint(item.GetProperty("x").GetDouble(), item.GetProperty("y").GetDouble());
@@ -71,7 +81,11 @@ internal static partial class SeatRoute
             }
 
             IReadOnlyList<SeatCommand> commands = action == "combat_script" ? Compile(parameters, avatar) : [];
-            points.Add(new SeatWaypoint(id, point, type, mode, action, sync, delay, commands));
+            points.Add(new SeatWaypoint(id, point, type, mode, action, sync, delay, commands)
+            {
+                Strategy = action == "combat_script" && sync.StartsWith("fight_", StringComparison.Ordinal) &&
+                    !parameters.StartsWith("wait(", StringComparison.Ordinal) ? parameters : null
+            });
         }
 
         if (points.Count == 0 || points[0].Type != "teleport")
@@ -81,6 +95,15 @@ internal static partial class SeatRoute
         if (points is [{ Id: 1, Type: "teleport", Action: "" }, { Id: 2, Type: "teleport" }, ..] &&
             GuestScriptAssets.IsResortIntro(bytes))
             points.RemoveAt(0);
+        // The route specifies the launch bearing and landing. Never substitute
+        // the following ground target for either of these coordinates.
+        if (points is [{ Type: "teleport" }, { Type: "orientation" },
+            { Type: "path", Mode: "fly", Action: "stop_flying", SyncPoint: "" },
+            { Type: "target", Mode: "dash", Action: "", SyncPoint: "" }, ..] &&
+            GuestScriptAssets.IsHallGlide(bytes))
+        {
+            points[2] = points[2] with { DirectGlide = true };
+        }
         return points.ToArray();
     }
 

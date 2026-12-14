@@ -12,6 +12,13 @@ internal static class Revival
 
     internal static readonly Rect ButtonArea = new(835, 950, 250, 108);
 
+    internal static bool ItemPrompt(IGameFrame game, Mat frame)
+    {
+        string Text(Rect area) => string.Concat(game.ReadText(frame, area).Select(w => w.Text)).Replace(" ", "");
+        return Text(new(752, 212, 416, 83)) == "使用道具复苏角色" &&
+            Text(new(570, 760, 320, 96)) == "取消" && Text(new(1042, 760, 320, 96)) == "确认";
+    }
+
     internal static Point? Find(IGameFrame game, Mat frame)
     {
         using var template = GameVision.Load("RecognitionObject", "revive.png");
@@ -43,7 +50,7 @@ internal static class Revival
         using var screens = new GameScreens();
         int stable = 0;
         long started = Environment.TickCount64;
-        while (Environment.TickCount64 - started < 35000)
+        while (Environment.TickCount64 - started < 150_000)
         {
             await Task.Delay(550, ct);
             using var frame = GameVision.CaptureIfAvailable(game);
@@ -51,6 +58,11 @@ internal static class Revival
             {
                 if (++stable == 2)
                 {
+                    if (game is GameWindow live)
+                    {
+                        live.NeedsStatue = false;
+                        live.RevivedNearby = true;
+                    }
                     report?.Invoke("已复苏，重新核对位置");
                     return true;
                 }

@@ -24,7 +24,7 @@ internal sealed class GuestScript : IDisposable
         _stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
     }
 
-    internal async Task RunAsync(string settingsJson, int seat, Action<string> report, bool watch)
+    internal async Task RunAsync(string settingsJson, int seat, Action<string> report, Action<string> diagnostic, bool watch)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_started) throw new InvalidOperationException("一个团购脚本实例只能运行一次。");
@@ -33,7 +33,7 @@ internal sealed class GuestScript : IDisposable
         var script = PrepareScript(_assets.ReadSource());
         var ct = _stop.Token;
         ct.ThrowIfCancellationRequested();
-        using var bridge = new GuestScriptBridge(_assets, _game, _navigation, _party, report, ct, watch);
+        using var bridge = new GuestScriptBridge(_assets, _game, _navigation, _party, report, diagnostic, ct, watch);
         try
         {
             await ExecuteAsync(script, settings, bridge.Sync, bridge.Async, ct).ConfigureAwait(false);

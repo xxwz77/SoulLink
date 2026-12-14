@@ -96,24 +96,37 @@ internal static class RdpReconnectSession
     }
 
     internal static async Task<Review> WaitAsync(Func<Review> inspect, Func<bool> stillAllowed,
-        string timeoutMessage, CancellationToken cancellationToken, TimeSpan? limit = null)
+        string timeoutMessage, CancellationToken cancellationToken, TimeSpan? limit = null,
+        Func<Func<bool>, CancellationToken, Task<bool>>? checkCurrentAsync = null)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        deadline.CancelAfter(limit ?? CheckTimeout);
+        // Time spent queued on the UI is not time spent waiting for Windows.
+        // The outer attempt/cancellation still bounds the entire operation.
+        Task<bool> AllowedAsync() => checkCurrentAsync == null ? Task.FromResult(stillAllowed()) :
+            checkCurrentAsync(stillAllowed, cancellationToken);
+        var remaining = limit ?? CheckTimeout;
         try
         {
-            while (stillAllowed())
+            while (await AllowedAsync())
             {
+                if (remaining <= TimeSpan.Zero) return new(null, timeoutMessage);
+                var started = System.Diagnostics.Stopwatch.GetTimestamp();
+                deadline.CancelAfter(remaining);
                 var result = await Task.Run(inspect, deadline.Token).WaitAsync(deadline.Token);
+                deadline.CancelAfter(Timeout.InfiniteTimeSpan);
                 deadline.Token.ThrowIfCancellationRequested();
-                if (!stillAllowed() || cancellationToken.IsCancellationRequested) break;
+                remaining -= System.Diagnostics.Stopwatch.GetElapsedTime(started);
+                if (!await AllowedAsync() || cancellationToken.IsCancellationRequested) break;
                 if (result.Session != null || result.Refusal != null || result.NoLogin) return result;
-                await Task.Delay(CheckInterval, deadline.Token);
+                if (remaining <= TimeSpan.Zero) return new(null, timeoutMessage);
+                started = System.Diagnostics.Stopwatch.GetTimestamp();
+                await Task.Delay(remaining < CheckInterval ? remaining : CheckInterval, deadline.Token);
+                remaining -= System.Diagnostics.Stopwatch.GetElapsedTime(started);
             }
         }
         catch (OperationCanceledException) when (deadline.IsCancellationRequested)
         {
-            if (!cancellationToken.IsCancellationRequested && stillAllowed())
+            if (!cancellationToken.IsCancellationRequested && await AllowedAsync())
                 return new(null, timeoutMessage);
         }
         return new(null, Cancelled);

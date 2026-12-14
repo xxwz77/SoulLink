@@ -4,12 +4,12 @@ using OpenCvSharp;
 
 namespace SoulLink.CoopSeat;
 
-internal sealed record SeatTeleportPoint(string Type, string Country, WorldPoint Marker, WorldPoint Arrival, string Area = "");
+internal sealed record SeatTeleportPoint(string Type, string Country, WorldPoint Marker, WorldPoint Arrival,
+    string Area = "", SeatMapLayer? Layer = null);
 
 internal sealed class SeatTeleportCatalog
 {
     // The guest JS explicitly tests distance to this Sumeru arrival after pathing.
-    // The Mingyun statue is selected by the separate 99 pot route.
     internal static readonly WorldPoint Statue = new(2297.3, -823.8);
     private readonly SeatTeleportPoint[] _points;
 
@@ -22,15 +22,24 @@ internal sealed class SeatTeleportCatalog
         var scene = json.RootElement.GetProperty("data").EnumerateArray()
             .Single(x => x.GetProperty("mapName").GetString() == "Teyvat");
         _points = scene.GetProperty("points").EnumerateArray().Select(x =>
-            new SeatTeleportPoint(x.GetProperty("type").GetString() ?? "", x.GetProperty("country").GetString() ?? "",
+        {
+            string[] areas = x.TryGetProperty("areas", out var values) && values.ValueKind == JsonValueKind.Array
+                ? values.EnumerateArray().Select(area => area.GetString() ?? "").ToArray() : [];
+            return new SeatTeleportPoint(x.GetProperty("type").GetString() ?? "", x.GetProperty("country").GetString() ?? "",
                 Point(x.GetProperty("position")), Point(x.GetProperty("tranPosition")),
-                x.TryGetProperty("areas", out var areas) && areas.ValueKind == JsonValueKind.Array && areas.GetArrayLength() > 0
-                    ? areas[0].GetString() ?? "" : "")).ToArray();
+                areas.FirstOrDefault() ?? "", x.TryGetProperty("id", out var id) && id.TryGetInt32(out int number) &&
+                    number == 549 && areas.Contains(SeatMapLayer.ScepterHall.Name, StringComparer.Ordinal)
+                        ? SeatMapLayer.ScepterHall : null);
+        }).ToArray();
         if (_points.Length == 0)
             throw new InvalidDataException("提瓦特传送点目录为空。");
 
         static WorldPoint Point(JsonElement values) => new(values[2].GetDouble(), values[0].GetDouble());
     }
+
+    internal IEnumerable<WorldPoint> Nearby(SeatTeleportPoint target) =>
+        _points.Where(p => p != target && p.Type == "TeleportWaypoint" && p.Country == target.Country &&
+            p.Layer == target.Layer && p.Marker.DistanceTo(target.Marker) <= 750).Select(p => p.Marker);
 
     public SeatTeleportPoint Resolve(WorldPoint request, bool force)
     {
@@ -43,14 +52,46 @@ internal sealed class SeatTeleportCatalog
     }
 }
 
-internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision vision, CancellationToken ct) : IDisposable
+internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision vision, CancellationToken lifetime) : IDisposable
 {
-    private SeatMapFeatures? _features;
+    private static readonly TimeSpan SelectionBudget = TimeSpan.FromMinutes(3);
+    private static readonly TimeSpan MapOpenBudget = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan MapRenderBudget = TimeSpan.FromSeconds(24);
+    private static readonly TimeSpan PanelBudget = TimeSpan.FromSeconds(14);
+    private static readonly TimeSpan InputResponseWindow = TimeSpan.FromMilliseconds(1400);
+    private Task<SeatMapFeatures>? _features;
+    private Task<SeatMapFeatures> MapIndex => _features ??= Task.Run(() => SeatMapFeatures.PrepareGlobal(bgiRoot));
+    private static int MapPoll(TimeSpan elapsed) => elapsed.TotalMilliseconds < 1200 ? 50 : PollInterval(elapsed);
     private readonly MapZoom _zoom = new();
+    private CancellationTokenSource? _selectionLimit;
+    private CancellationToken ct => _selectionLimit?.Token ?? lifetime;
+    internal Action<string>? Diagnostic { get; set; }
+    internal bool SoloPots { get; set; }
+    internal DebugShots? Shots { get; set; }
+
+    internal static int PollInterval(TimeSpan elapsed) =>
+        elapsed.TotalMilliseconds < 850 ? 100 : elapsed.TotalSeconds < 4 ? 190 : elapsed.TotalSeconds < 12 ? 400 : 650;
 
     public async Task SelectAsync(SeatTeleportPoint point, Action<string>? progress)
     {
+        if (_selectionLimit != null) throw new InvalidOperationException("大地图操作已在执行。");
+        using var limit = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        limit.CancelAfter(SelectionBudget);
+        _selectionLimit = limit;
+        try { await SelectCoreAsync(point, progress); }
+        catch (OperationCanceledException) when (limit.IsCancellationRequested && !lifetime.IsCancellationRequested)
+        {
+            throw new NavigationFailure("大地图定位超时，未能确认目标锚点并传送");
+        }
+        finally { _selectionLimit = null; }
+    }
+
+    private async Task SelectCoreAsync(SeatTeleportPoint point, Action<string>? progress)
+    {
+        // Build the immutable global index while the map is opening.
+        _ = MapIndex;
         int slider = await PrepareMapAsync(progress);
+        slider = await ReturnMapToSurfaceAsync(slider, progress);
         var view = await TryReadMapAsync(2, slider);
         if (view == null && Math.Abs(slider - 585) >= 8)
         {
@@ -61,40 +102,42 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
             throw new NotSupportedException($"区域 {point.Country} 的大地图入口不受支持。");
 
         var plan = Plan(view, point.Marker, region.Center, slider);
-        var start = plan.SwitchRegion ? region.Center : SeatMapDrag.Position(view!.Value);
-        progress?.Invoke($"估算距离 {start.DistanceTo(point.Marker):F0} · 滑块 {slider} → {plan.Travel}");
-        SeatMapDrag drag;
+        bool triedRegion = plan.SwitchRegion;
         if (plan.SwitchRegion)
         {
             progress?.Invoke($"切换至{point.Country}");
-            await SelectRegionAsync(point.Country, region.Template);
+            if (await SelectRegionAsync(point.Country, region.Template))
+                view = null;
+            else
+            {
+                // Closing the menu can shift the map. Discard the pre-menu
+                // transform and only drag from a newly measured canvas.
+                (view, slider) = await RecoverRegionAsync(progress);
+                plan = Plan(view, point.Marker, region.Center, slider, allowSwitch: false);
+            }
+        }
+        var start = plan.SwitchRegion ? region.Center : SeatMapDrag.Position(view!.Value);
+        progress?.Invoke($"估算距离 {start.DistanceTo(point.Marker):F0} · 滑块 {slider} → {plan.Travel}");
+        var drag = new SeatMapDrag(start);
+        if (plan.SwitchRegion || plan.Travel != slider)
+        {
             slider = await SetZoomAsync(plan.Travel);
             view = null;
-            drag = new(region.Center);
-        }
-        else
-        {
-            drag = new(start);
-            if (plan.Travel != slider)
-            {
-                progress?.Invoke($"先调整地图缩放 · 滑块 {plan.Travel}");
-                slider = await SetZoomAsync(plan.Travel);
-                view = null;
-            }
         }
 
         try
         {
             await SelectFromMapAsync(point, progress, drag, slider, view);
         }
-        catch (NavigationFailure) when (drag.Stalled && !plan.SwitchRegion)
+        catch (NavigationFailure) when (drag.Stalled && !triedRegion)
         {
             // A stalled gesture is detected before clicking. Never retry a confirmation
             // or reuse a projection from the old region.
             ct.ThrowIfCancellationRequested();
             progress?.Invoke($"地图连续两次未移动 · 切换至{point.Country}重新定位");
             await CloseSidePanelAsync();
-            await SelectRegionAsync(point.Country, region.Template);
+            if (!await SelectRegionAsync(point.Country, region.Template))
+                throw new NavigationFailure("地图拖动未响应且未找到目标区域入口");
             var zoom = Plan(null, point.Marker, region.Center, slider).Travel;
             slider = await SetZoomAsync(zoom);
             await SelectFromMapAsync(point, progress, new(region.Center), slider, null);
@@ -108,12 +151,13 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
         // dragging. Always reacquire a real transform after a zoom or drag.
         if (slider > 545)
         {
-            await ApproachAsync(drag, point.Marker, slider, progress, view);
+            await ApproachAsync(drag, point, slider, progress, view);
             view = null;
         }
         var tried = new List<int>();
         string? lastFailure = null;
-        foreach (var requested in new[] { slider, 532, 510, 490 })
+        int[] zooms = SoloPots && slider <= 545 ? [slider, 510, 490, 532] : [slider, 532, 510, 490];
+        foreach (var requested in zooms)
         {
             if (requested > 545 || tried.Any(previous => Math.Abs(requested - previous) < 8)) continue;
             if (Math.Abs(requested - slider) >= 8)
@@ -122,12 +166,18 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
                 slider = await SetZoomAsync(requested);
                 view = null;
             }
-            var measured = await ApproachAsync(drag, point.Marker, slider, progress, view);
+            var measured = await ApproachAsync(drag, point, slider, progress, view);
             view = null;
             if (measured is not { } map || !CanSelect(map, point.Marker, slider)) continue;
             var marker = map.ToScreen(SeatMapFeatures.ImagePoint(point.Marker, 256));
             tried.Add(slider);
-            var found = await MarkerReadyAsync(point, marker, slider);
+            if (SoloPots && point.Type == "TeleportWaypoint" && slider > 495 && Crowded(point, map, marker))
+            {
+                progress?.Invoke("邻近锚点过密，放大后重新定位");
+                continue;
+            }
+            Diagnostic?.Invoke("map-target");
+            var found = await MarkerReadyAsync(point, marker, slider, map);
             if (found is not { } detected)
             {
                 var name = point.Type == "Goddess" ? "神像" : "传送锚点";
@@ -139,32 +189,52 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
             progress?.Invoke($"模板定位 · 核对传送目标 ({click.X},{click.Y})");
             ct.ThrowIfCancellationRequested();
             game.Click(click.X, click.Y);
+            Diagnostic?.Invoke("map-detail");
             if (detected.Locked)
             {
                 // A grey marker may be inspected, but never trigger tracking.
-                for (int i = 0; i < 8; i++)
+                var watch = Stopwatch.StartNew();
+                int stableWithoutAction = 0;
+                int stableWithAction = 0;
+                while (watch.Elapsed < PanelBudget)
                 {
-                    await Task.Delay(110, ct);
-                    using var detail = game.Capture();
-                    if (PanelClose(detail) == null || !SelectionRing(detail, click)) continue;
-                    if (!vision.CanTeleport(game, detail) &&
-                        TargetIssue(detail, point, false) == null)
+                    await Task.Delay(PollInterval(watch.Elapsed), ct);
+                    using var detail = GameVision.CaptureIfAvailable(game);
+                    bool panel = detail != null && PanelClose(detail) != null;
+                    bool ring = panel && SelectionRing(detail!, click);
+                    bool canTeleport = (ring || SoloPots && panel) && vision.CanTeleport(game, detail!);
+                    stableWithAction = canTeleport ? stableWithAction + 1 : 0;
+                    if (SoloPots && stableWithAction >= 2)
+                    {
+                        // Never use the grey icon itself as proof. Recheck the complete
+                        // target on fresh frames when its action is in fact available.
+                        lastFailure = await TryConfirmAsync(point, map);
+                        if (lastFailure == null) return;
+                        break;
+                    }
+                    if (SoloPots && panel && watch.ElapsedMilliseconds >= 2800) break;
+                    bool locked = ring && !canTeleport &&
+                        TargetIssue(detail!, point, false, map) == null;
+                    stableWithoutAction = locked ? stableWithoutAction + 1 : 0;
+                    if (stableWithoutAction >= 2 && watch.Elapsed >= TimeSpan.FromSeconds(1))
                     {
                         await CloseSidePanelAsync();
                         throw new NavigationFailure("目标锚点显示为灰色，详情中没有传送选项，请检查是否已解锁");
                     }
                 }
                 await CloseSidePanelAsync();
+                slider = await ReturnMapToSurfaceAsync(slider, progress);
                 lastFailure = "灰色图标未能核对目标详情，未执行传送";
                 continue;
             }
-            lastFailure = await TryConfirmAsync(point);
+            lastFailure = await TryConfirmAsync(point, map);
             if (lastFailure == null)
             {
-                progress?.Invoke("目标核验通过 · 已按 F 传送");
+                progress?.Invoke("目标核验通过 · 已点击传送");
                 return;
             }
             progress?.Invoke(lastFailure + " · 重新定位");
+            slider = await ReturnMapToSurfaceAsync(slider, progress);
         }
         throw new NavigationFailure(lastFailure ?? "未能在目标区域确认地图位置");
     }
@@ -174,42 +244,52 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
     internal static Point? FindMarker(GameTemplates templates, Mat frame, Point projected, string type) =>
         ProbeMarker(templates, frame, projected, type) is { Locked: false } hit ? hit.Center : null;
 
-    internal static Marker? ProbeMarker(GameTemplates templates, Mat frame, Point projected, string type)
+    internal static Marker? ProbeMarker(GameTemplates templates, Mat frame, Point projected, string type, bool soloPots = false)
     {
         var area = new Rect(projected.X - 40, projected.Y - 62, 80, 104);
         bool Near(Point p) => Math.Abs(p.X - projected.X) <= 16 && Math.Abs(p.Y - projected.Y) <= 23;
         bool statue = type == "Goddess";
         if (templates.MapMarker(frame, area, statue, false) is { } hit && Near(hit))
         {
-            using var core = new Mat(frame, new Rect(hit.X - 7, hit.Y - 14, 16, 20));
-            using var blue = new Mat();
-            Cv2.CvtColor(core, blue, ColorConversionCodes.BGR2HSV);
-            Cv2.InRange(blue, new Scalar(85, 60, 70), new Scalar(122, 255, 255), blue);
-            if (Cv2.CountNonZero(blue) >= 32) return new Marker(hit, false);
+            if (BlueCore(frame, hit)) return new Marker(hit, false);
         }
+        if (soloPots && type == "TeleportWaypoint" && templates is SeatVision seatVision &&
+            seatVision.WaypointBesidePlayer(frame, projected) is { } besidePlayer)
+            return new Marker(besidePlayer, false);
         return templates.MapMarker(frame, area, statue, true) is { } gray && Near(gray) ? new Marker(gray, true) : null;
     }
 
-    private async Task<Marker?> MarkerReadyAsync(SeatTeleportPoint target, Point projected, int slider)
+    private async Task<Marker?> MarkerReadyAsync(SeatTeleportPoint target, Point projected, int slider, MapTransform? measured = null)
     {
         Marker? previous = null;
-        for (int i = 0; i < 7; i++)
+        var watch = Stopwatch.StartNew();
+        bool moved = false;
+        int missing = 0;
+        long? missingSince = null;
+        while (watch.Elapsed < PanelBudget)
         {
-            if (i > 0) await Task.Delay(75, ct);
             ct.ThrowIfCancellationRequested();
-            using var frame = game.Capture();
-            if (PanelClose(frame) != null || vision.Slider(frame, canvasOnly: true) is not { } actual || Math.Abs(actual.Y - slider) > 2)
-                throw new NavigationFailure("点选前地图面板或缩放发生变化");
-            var marker = ProbeMarker(vision, frame, projected, target.Type);
+            using var frame = GameVision.CaptureIfAvailable(game);
+            bool canvas = frame != null && CanvasSlider(frame) is { } actual && Math.Abs(actual.Y - slider) <= 2;
+            var marker = canvas ? ProbeMarker(vision, frame!, projected, target.Type, SoloPots) : null;
+            if (canvas && SoloPots && target.Type == "TeleportWaypoint" && measured is { } map)
+                marker = RefineMarker(frame!, target, map, projected, marker);
             if (marker is { } now && previous is { } before &&
                 now.Locked == before.Locked && now.Center.DistanceTo(before.Center) <= 2) return now;
-            if (i == 1 && marker == null)
+            if (!moved && canvas && marker == null && ++missing >= 2)
             {
                 // The pointer can mask the icon after a drag. Move it off the target once.
                 ct.ThrowIfCancellationRequested();
                 game.MoveTo(1510, 720);
+                moved = true;
             }
+            if (canvas && marker == null)
+                missingSince ??= watch.ElapsedMilliseconds;
+            else
+                missingSince = null;
+            if (SoloPots && moved && watch.ElapsedMilliseconds - missingSince >= 2500) break;
             previous = marker;
+            await Task.Delay(PollInterval(watch.Elapsed), ct);
         }
         return null;
     }
@@ -236,7 +316,7 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
 
     internal readonly record struct MapPlan(bool SwitchRegion, int Travel);
 
-    internal static MapPlan Plan(MapTransform? view, WorldPoint target, WorldPoint region, int slider)
+    internal static MapPlan Plan(MapTransform? view, WorldPoint target, WorldPoint region, int slider, bool allowSwitch = true)
     {
         // Estimate input + settling time. Use the live map scale for the current
         // region. Only switch regions if even the extra menu time is worthwhile.
@@ -254,13 +334,20 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
                 double ratio = zoom > 545 ? SeatMapDrag.PixelsPerUnit(532) / SeatMapDrag.PixelsPerUnit(zoom) : 1;
                 if (!Safe(960 - x * ratio, 540 - y * ratio, 35))
                 {
-                    var pan = SeatMapDrag.Estimate(x, y, zoom, measured: true);
-                    cost += pan.Count * (475 + 5 * PanSteps(pan.X, pan.Y) +
-                        (double.Hypot(pan.X, pan.Y) > 750 ? 45 : 0));
-                    // A plan right at a viewport edge often needs another gesture.
-                    if (!Safe(960 - (x - pan.Count * pan.X * 0.92) * ratio,
-                        540 - (y - pan.Count * pan.Y * 0.92) * ratio, 40))
-                        cost += 450;
+                    // Compare actual bounded strokes at each zoom before touching
+                    // the map. Include pointer limits and 8% travel loss.
+                    var preview = new SeatMapDrag(start);
+                    for (int step = 0; step < 8; step++)
+                    {
+                        var pan = SeatMapDrag.Estimate(x, y, zoom, measured: true);
+                        var pointer = preview.Gesture(pan.X, pan.Y, zoom);
+                        var shift = preview.Expected(pointer.X, pointer.Y, zoom);
+                        cost += 475 + 5 * PanSteps(pointer.X, pointer.Y) +
+                            (double.Hypot(pointer.X, pointer.Y) > 750 ? 45 : 0);
+                        x -= shift.X * 0.92;
+                        y -= shift.Y * 0.92;
+                        if (Safe(960 - x * ratio, 540 - y * ratio, 35)) break;
+                    }
                     // Prefer the better detailed map when the widest view saves no gesture.
                     if (zoom > 590 && zoom != slider) cost += 90;
                 }
@@ -275,7 +362,8 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
             if (!ZoomReached(slider, 532) && FitsAfterZoom(map, target, slider)) return new(false, 532);
             Consider(SeatMapDrag.Position(map), false, 0.25 / map.Scale / SeatMapDrag.PixelsPerUnit(slider));
         }
-        Consider(region, true, 1);
+        if (allowSwitch) Consider(region, true, 1);
+        else if (!double.IsFinite(bestCost)) throw new NavigationFailure("缺少区域入口且无法确认当前地图位置");
         return best;
     }
 
@@ -293,97 +381,180 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
     private Point? PanelClose(Mat frame) =>
         vision.Find(frame, "MapCloseButtonWhite.png", SeatVision.MapClose, minimum: 0.85);
 
+    private Point? CanvasSlider(Mat frame) =>
+        PanelClose(frame) == null ? vision.Slider(frame, canvasOnly: true) : null;
+
     private async Task<int> PrepareMapAsync(Action<string>? progress)
     {
-        using var initial = game.Capture();
-        if (vision.Slider(initial) == null)
+        Diagnostic?.Invoke("map-open");
+        using var screens = new GameScreens();
+        var recovery = new ScreenRecovery(game is GameWindow window ? window.Consult : null);
+        var watch = Stopwatch.StartNew();
+        long nextRecovery = 1_200;
+        int worldFrames = 0;
+        while (watch.Elapsed < MapOpenBudget)
         {
-            await game.ReturnMainAsync(ct);
             ct.ThrowIfCancellationRequested();
-            game.Press("M");
+            using var frame = GameVision.CaptureIfAvailable(game);
+            if (frame != null && vision.Slider(frame) != null)
+            {
+                if (PanelClose(frame) is { } close)
+                    await CloseSidePanelAsync(close);
+                return await ConfirmCanvasAsync();
+            }
+            if (frame != null && vision.IsMain(frame))
+            {
+                recovery.InterruptObservation();
+                if (++worldFrames >= 2)
+                {
+                    ct.ThrowIfCancellationRequested();
+                    game.Press("M");
+                    return await ConfirmCanvasAsync();
+                }
+            }
+            else
+            {
+                worldFrames = 0;
+                // A blank or incomplete transition never justifies blind Escape/M input.
+                if (frame == null)
+                    recovery.InterruptObservation();
+                else if (watch.ElapsedMilliseconds >= nextRecovery &&
+                    recovery.ReturnIfStable(game, screens.Detect(game, frame, knownHud: false), ct, frame))
+                    nextRecovery = watch.ElapsedMilliseconds + 1_300;
+            }
+            await Task.Delay(PollInterval(watch.Elapsed), ct);
         }
-        else await CloseSidePanelAsync();
-        int y = await WaitForMapAsync(TimeSpan.FromSeconds(4));
-        progress?.Invoke($"核对当前地图位置 · 滑块 {y}");
-        return y;
+        throw new NavigationFailure("打开大地图前未确认主界面或地图");
+
+        async Task<int> ConfirmCanvasAsync()
+        {
+            int y = await WaitForMapAsync(MapOpenBudget);
+            progress?.Invoke($"核对当前地图位置 · 滑块 {y}");
+            return y;
+        }
     }
 
-    private async Task CloseSidePanelAsync()
+    private async Task CloseSidePanelAsync(Point? close = null)
     {
-        using var frame = game.Capture();
-        if (vision.Slider(frame) == null) throw new InvalidOperationException("未确认地图界面。");
-        if (PanelClose(frame) is not { } close) return;
-        ct.ThrowIfCancellationRequested();
-        game.Click(close.X, close.Y);
-        for (int i = 0; i < 8; i++)
+        bool clicked = false;
+        var watch = Stopwatch.StartNew();
+        while (watch.Elapsed < PanelBudget)
         {
-            await Task.Delay(120, ct);
-            using var next = game.Capture();
-            if (vision.Slider(next, canvasOnly: true) != null && PanelClose(next) == null &&
-                vision.Find(next, "GoTeleport.png", SeatVision.TeleportButton, minimum: 0.82) == null) return;
+            ct.ThrowIfCancellationRequested();
+            if (!clicked && close is { } button)
+            {
+                game.Click(button.X, button.Y);
+                clicked = true;
+                await Task.Delay(110, ct);
+            }
+            using var frame = GameVision.CaptureIfAvailable(game);
+            if (frame != null)
+            {
+                if (CanvasSlider(frame) != null && vision.Find(frame, "GoTeleport.png", SeatVision.TeleportButton, minimum: 0.82) == null)
+                    return;
+                if (!clicked && vision.Slider(frame) != null && PanelClose(frame) is { } found)
+                {
+                    close = found;
+                    continue;
+                }
+            }
+            await Task.Delay(PollInterval(watch.Elapsed), ct);
         }
         throw new NavigationFailure("无法确认地图侧栏已经关闭");
     }
 
-    private async Task<string?> TryConfirmAsync(SeatTeleportPoint target)
+    private async Task<string?> TryConfirmAsync(SeatTeleportPoint target, MapTransform selectionMap)
     {
         bool selected = false;
+        Point? lastChoice = null;
         using var verifiedHeader = new Mat();
-        bool verified = false;
+        Point? verifiedAction = null;
         string reason = "点选后未出现传送详情";
         var interval = Stopwatch.StartNew();
-        for (int retry = 0; retry < 13; retry++)
+        var watch = Stopwatch.StartNew();
+        string? lastRejection = null;
+        long rejectionSince = 0;
+        while (watch.Elapsed < PanelBudget)
         {
             // Time already spent locating the map or reading the header counts towards
             // the frame interval. Do not sleep a second time on slower sessions.
-            int gap = verified ? 75 : retry < 4 ? 95 : 120;
+            int gap = verifiedAction.HasValue ? 60 : MapPoll(watch.Elapsed);
             int delay = gap - (int)interval.ElapsedMilliseconds;
             if (delay > 0) await Task.Delay(delay, ct);
             ct.ThrowIfCancellationRequested();
-            using var frame = game.Capture();
+            using var frame = GameVision.CaptureIfAvailable(game, fresh: true);
             interval.Restart();
+            if (frame == null)
+            {
+                verifiedAction = null;
+                lastChoice = null;
+                lastRejection = null;
+                continue;
+            }
             if (PanelClose(frame) != null)
             {
-                if (!vision.CanTeleport(game, frame))
+                lastChoice = null;
+                if (vision.FindTeleportAction(game, frame) is not { } action)
                 {
-                    reason = "已打开详情，未识别到传送操作";
-                    verified = false;
+                    verifiedAction = null;
+                    if (PersistentRejection("已打开详情，未识别到传送操作")) break;
                     continue;
                 }
 
                 // Only reuse the text check for an unchanged title and location.
                 // Each frame still needs a fresh projection, selection ring and action.
                 using var header = new Mat(frame, new Rect(1430, 0, 435, 151));
-                bool unchanged = verified && SameHeader(verifiedHeader, header);
-                var issue = TargetIssue(frame, target, unchanged);
+                bool unchanged = verifiedAction is { } priorAction && priorAction.DistanceTo(action) <= 4 &&
+                    SameHeader(verifiedHeader, header);
+                var issue = TargetIssue(frame, target, unchanged, selectionMap);
                 if (issue != null)
                 {
-                    reason = issue;
-                    verified = false;
+                    verifiedAction = null;
+                    if (PersistentRejection(issue)) break;
                     continue;
                 }
+                lastRejection = null;
                 if (!unchanged)
                 {
                     reason = "传送详情未连续两帧通过核验";
                     header.CopyTo(verifiedHeader);
-                    verified = true;
+                    verifiedAction = action;
                     continue;
                 }
                 ct.ThrowIfCancellationRequested();
-                game.Press("F");
+                game.Click(action.X, action.Y);
                 return null;
             }
-            verified = false;
+            verifiedAction = null;
+            lastRejection = null;
             var iconName = target.Type == "Goddess" ? "StatueOfTheSeven.png" : "TeleportWaypoint.png";
-            if (!selected && vision.Find(frame, iconName, SeatVision.MapPointList, minimum: 0.83) is { } choice)
+            // An overlapping item chooser has no floor information. Zoom in on
+            // the layered target and make a new verified selection instead.
+            if (selected || target.Layer != null) continue;
+            var candidate = vision.Slider(frame) != null
+                ? vision.Find(frame, iconName, SeatVision.MapPointList, minimum: 0.83) : null;
+            if (candidate is { } choice && lastChoice is { } before && before.DistanceTo(choice) <= 3)
             {
                 ct.ThrowIfCancellationRequested();
                 game.Click(choice.X + 30, choice.Y);
                 selected = true;
             }
+            lastChoice = candidate;
         }
         await CloseSidePanelAsync();
         return reason;
+
+        bool PersistentRejection(string issue)
+        {
+            reason = issue;
+            if (issue != lastRejection)
+            {
+                lastRejection = issue;
+                rejectionSince = watch.ElapsedMilliseconds;
+            }
+            return SoloPots && watch.ElapsedMilliseconds >= 2200 &&
+                watch.ElapsedMilliseconds - rejectionSince >= 1000;
+        }
     }
 
     internal static bool SameHeader(Mat previous, Mat current)
@@ -396,13 +567,26 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
         return Cv2.CountNonZero(gray) < 40;
     }
 
-    private string? TargetIssue(Mat frame, SeatTeleportPoint target, bool verifiedHeader)
+    private string? TargetIssue(Mat frame, SeatTeleportPoint target, bool verifiedHeader, MapTransform selectionMap)
     {
         if (vision.Slider(frame) is not { } slider) return "点选后未读到地图缩放";
-        if (ReadMap(frame, slider.Y) is not { } map || !SeatMapDrag.ScaleMatches(map, slider.Y))
-            return "点选后无法复核地图位置";
-        var marker = map.ToScreen(SeatMapFeatures.ImagePoint(target.Marker, 256));
-        if (!SelectionRing(frame, marker)) return "目标点未检测到选中圆环";
+        Point? projected = null;
+        if (target.Layer != null)
+        {
+            if (!ReadLayerControls(vision, frame, details: true).Underground)
+                return "等待目标锚点的地下地图层级";
+            projected = LocateHall(vision, frame, target, slider.Y, details: true)?
+                .ToScreen(SeatMapFeatures.ImagePoint(target.Marker, 256));
+            if (projected is not { } onLayer) return "点选后无法复核地下地图位置";
+            var original = selectionMap.ToScreen(SeatMapFeatures.ImagePoint(target.Marker, 256));
+            if (original.DistanceTo(onLayer) > 80) return "点选后地下地图的位置变化超出复核范围";
+            if (!HallLayerBadge(frame, onLayer)) return "点选后所显示的地图层级与目标不符";
+        }
+        if (projected == null && ReadMap(frame, slider.Y) is { } map && SeatMapDrag.ScaleMatches(map, slider.Y))
+            projected = map.ToScreen(SeatMapFeatures.ImagePoint(target.Marker, 256));
+        if (projected is not { } marker) return "点选后无法复核地图位置";
+        if (!SelectionRing(frame, marker, SoloPots && target.Type == "TeleportWaypoint"))
+            return "目标点未检测到选中圆环";
         if (verifiedHeader) return null;
 
         string Read(Rect rect) => string.Concat(game.ReadText(frame, rect).Select(w => w.Text)).Replace(" ", "");
@@ -414,10 +598,11 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
         }
         var location = Read(new(1445, 86, 420, 65));
         return location.Contains(target.Country, StringComparison.Ordinal) ||
-            target.Area.Length > 0 && location.Contains(target.Area, StringComparison.Ordinal) ? null : "未能核实传送点所属区域";
+            target.Area.Length > 0 && location.Contains(target.Area, StringComparison.Ordinal) ||
+            target.Layer is { } layer && location.Contains(layer.Name, StringComparison.Ordinal) ? null : "未能核实传送点所属区域";
     }
 
-    internal static bool SelectionRing(Mat frame, Point marker)
+    internal static bool SelectionRing(Mat frame, Point marker, bool soloWaypoint = false)
     {
         if (marker.X is < 80 or > 1370 || marker.Y is < 100 or > 985) return false;
         // A2 normalized client captures show an annulus at radius 30–32. Allow for marker
@@ -439,50 +624,122 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
             }
             if (hits >= 26) return true;
         }
-        return false;
+        return soloWaypoint && SeatVision.WaypointSelectionRing(frame, marker);
     }
 
-    private async Task SelectRegionAsync(string country, string name)
+    private async Task<(MapTransform, int)> RecoverRegionAsync(Action<string>? progress)
+    {
+        Diagnostic?.Invoke("map-region-pan");
+        progress?.Invoke("未找到区域入口 · 从当前地图重新定位");
+        int slider = await WaitForMapAsync(MapRenderBudget);
+        var measured = await TryReadMapAsync(2, slider);
+        if (measured == null && !ZoomReached(slider, 585))
+        {
+            slider = await SetZoomAsync(585);
+            measured = await TryReadMapAsync(2, slider);
+        }
+        if (measured == null) throw new NavigationFailure("缺少区域入口且无法确认当前地图位置");
+        return (measured.Value, slider);
+    }
+
+    private async Task<bool> SelectRegionAsync(string country, string name)
     {
         // The same anchor opens the region menu in the 1920x1080 layout.
+        Diagnostic?.Invoke("map-region");
+        // The caller has already verified a stable map. Require a fresh
+        // unobstructed canvas here instead of waiting for three more samples.
+        using (await ReadCanvasFrameAsync()) { }
         ct.ThrowIfCancellationRequested();
         game.Click(1840, 1018);
         var menu = new Rect(1280, 75, 620, 930);
-        for (int attempt = 0; attempt < 6; attempt++)
+        var watch = Stopwatch.StartNew();
+        long nextRead = 400;
+        Point? previous = null, previousMenu = null;
+        while (watch.Elapsed < PanelBudget)
         {
-            await Task.Delay(160, ct);
-            using var frame = game.Capture();
-            if (vision.Find(frame, "MapCloseButtonWhite.png", SeatVision.MapClose, minimum: 0.78) is null)
+            await Task.Delay(MapPoll(watch.Elapsed), ct);
+            using var frame = GameVision.CaptureIfAvailable(game, fresh: true);
+            if (frame == null || vision.Slider(frame) == null ||
+                vision.Find(frame, "MapCloseButtonWhite.png", SeatVision.MapClose, minimum: 0.78) is not { } close)
+            {
+                previousMenu = null;
+                previous = null;
                 continue;
+            }
             var region = vision.Find(frame, Path.Combine("switch", name + ".png"), menu, green: true, minimum: 0.90)
                 ?? vision.Find(frame, Path.Combine("switch", name + "b.png"), menu, green: true, minimum: 0.90);
-            if (region is null && attempt >= 4)
+            bool read = false;
+            if (region == null && watch.ElapsedMilliseconds >= nextRead)
             {
+                read = true;
+                nextRead = watch.ElapsedMilliseconds + 240;
                 var word = game.ReadText(frame, menu).FirstOrDefault(x => x.Text.Trim() == country);
                 if (word is not null)
                     region = new Point(word.X + word.Width / 2, word.Y + word.Height / 2);
             }
-            if (region is { } select)
+            if (region is { } select && previous is { } prior && prior.DistanceTo(select) <= 4)
             {
                 ct.ThrowIfCancellationRequested();
                 game.Click(select.X, select.Y);
-                await Task.Delay(180, ct);
-                await WaitForMapAsync(TimeSpan.FromSeconds(3));
-                return;
+                await WaitForMapAsync(MapRenderBudget);
+                return true;
             }
+            if (region != null) previousMenu = null;
+            else if (read)
+            {
+                // Only leave a positively identified, stationary region list.
+                // An animating/obstructed panel is not proof of a missing entry.
+                var known = vision.Find(frame, "switch/xumi.png", menu, green: true, minimum: 0.90)
+                    ?? vision.Find(frame, "switch/liyue.png", menu, green: true, minimum: 0.90);
+                if (known is { } here && previousMenu is { } last && last.DistanceTo(here) <= 4 &&
+                    watch.ElapsedMilliseconds >= 850 && PanelClose(frame) != null)
+                {
+                    await CloseSidePanelAsync(close);
+                    return false;
+                }
+                previousMenu = known;
+            }
+            if (read || region != null) previous = region;
         }
-        throw new NavigationFailure($"无法确认大地图的{country}区域入口");
+        throw new NavigationFailure("未能确认大地图区域菜单或目标入口");
     }
 
-    private async Task<MapTransform?> ApproachAsync(SeatMapDrag drag, WorldPoint target, int slider,
+    private async Task<MapTransform?> ApproachAsync(SeatMapDrag drag, SeatTeleportPoint point, int slider,
         Action<string>? progress, MapTransform? initial)
     {
+        var target = point.Marker;
         for (int attempt = 0; attempt <= 12; attempt++)
         {
             // Only a measured transform can leave this method as a click candidate.
             var map = attempt == 0 && initial != null ? initial :
-                await TryReadMapAsync(drag.Next(target, slider) is null ? 3 : 1, slider);
+                await TryReadMapAsync(drag.Next(target, slider) is null ? 3 : 1, slider, point);
             var matched = map is { } fit && drag.Observe(fit, slider, target);
+            Shots?.Map(drag.Center, slider, matched);
+            if (!matched && map is { } unexpected && drag.BlindSteps > 0)
+            {
+                // The observed centre can be beyond the intended target after a long drag.
+                // Stabilize and remeasure before trusting it or sending another gesture.
+                await Task.Delay(160, ct);
+                if (await TryReadMapAsync(1, slider, point) is { } confirmed &&
+                    drag.ConfirmReacquisition(unexpected, confirmed, slider))
+                {
+                    map = confirmed;
+                    matched = true;
+                    progress?.Invoke("按实测地图中心修正拖动偏差");
+                }
+            }
+            // A single missing measurement after a zoom or pan must not turn
+            // a visible map into a full-length blind gesture.
+            if (!matched && map == null && drag.Next(target, slider) != null)
+            {
+                using var check = await ReadCanvasFrameAsync(slider);
+                using var patch = MapStability.Snapshot(check);
+                if (!MapStability.IsBlackTerrain(patch))
+                {
+                    map = ReadMap(check, slider, point) ?? await TryReadMapAsync(1, slider, point);
+                    matched = map is { } retry && drag.Observe(retry, slider, target);
+                }
+            }
             if (matched && map is { } measured &&
                 (slider > 545 ? FitsAfterZoom(measured, target, slider) : CanSelect(measured, target, slider)))
                 return measured;
@@ -494,23 +751,31 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
             }
             if (attempt == 12 || drag.BlindSteps >= 8)
                 throw new TimeoutException("大地图拖动超出定位上限。");
-            using var canvas = game.Capture();
-            if (PanelClose(canvas) != null || vision.Slider(canvas, canvasOnly: true) is not { } actual ||
-                Math.Abs(actual.Y - slider) > 2) throw new NavigationFailure("拖图前地图被遮挡或缩放改变");
+            using var canvas = await ReadCanvasFrameAsync(slider);
             move = drag.Gesture(move.X, move.Y, slider);
-            var start = vision.PanStart(canvas, move.X, move.Y, drag.RetryGesture);
-            if (start == null)
+            // Keep both ends clear of the floor selector and the offscreen player button.
+            // A missed gesture must not replay the same edge-to-edge sweep.
+            var start = SoloPots ? vision.InteriorPan(canvas, ref move, drag.RetryGesture) :
+                vision.PanStart(canvas, move.X, move.Y, drag.RetryGesture);
+            if (start == null && !SoloPots)
             {
                 move = (move.X * 3 / 4, move.Y * 3 / 4);
                 start = vision.PanStart(canvas, move.X, move.Y, drag.RetryGesture);
             }
             if (start == null) throw new NavigationFailure("未找到避开图标的地图拖动位置");
+            Diagnostic?.Invoke("map-pan");
+            Shots?.Pan(start.Value, move.X, move.Y, drag.RetryGesture);
             var gesture = drag.RetryGesture ? "地图未移动，换起点重拖" : matched ? "实测拖动" : "推算拖动";
             progress?.Invoke($"{gesture} · 滑块 {slider} · 位移 ({move.X},{move.Y})");
+            using var terrain = MapStability.Snapshot(canvas);
             await DragAsync(start.Value.X, start.Value.Y, move.X, move.Y, drag.RetryGesture);
             var expected = drag.Expected(move.X, move.Y, slider);
             drag.Advance(expected.X, expected.Y, slider);
-            await WaitForMapAsync(TimeSpan.FromSeconds(3), slider);
+            // A black area may have no distinguishable terrain. The prediction can
+            // advance another drag there, but still needs a real map fix to select.
+            var responseWindow = !matched && MapStability.IsBlackTerrain(terrain)
+                ? TimeSpan.FromMilliseconds(700) : InputResponseWindow;
+            await WaitForMapAsync(MapRenderBudget, slider, beforePan: terrain, responseWindow: responseWindow);
         }
         throw new TimeoutException("大地图拖动后仍无法定位目标区域。");
     }
@@ -522,10 +787,10 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
         while (drags < 2)
         {
             ct.ThrowIfCancellationRequested();
-            using var frame = game.Capture();
-            if (PanelClose(frame) != null || vision.Slider(frame, canvasOnly: true) is not { } slider)
-                throw new NavigationFailure("缩放前未确认无遮挡的大地图");
+            using var frame = await ReadCanvasFrameAsync();
+            var slider = CanvasSlider(frame)!.Value;
             if (ZoomReached(slider.Y, y)) return slider.Y;
+            Diagnostic?.Invoke("map-zoom");
             int ticks = wheelTried ? 0 : _zoom.WheelNotches(slider.Y, y);
             if (ticks != 0)
             {
@@ -545,7 +810,8 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
                 await DragAsync(slider.X, slider.Y, 0, y - slider.Y, retry: drags > 0, zoom: true);
                 drags++;
             }
-            int actual = await WaitForMapAsync(TimeSpan.FromSeconds(3));
+            int actual = await WaitForMapAsync(MapRenderBudget, beforeZoom: slider.Y,
+                responseWindow: InputResponseWindow);
             if (ticks != 0) _zoom.Observe(slider.Y, actual, ticks);
             if (ZoomReached(actual, y)) return actual;
         }
@@ -561,31 +827,34 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
         }
         ct.ThrowIfCancellationRequested();
         Move(x, y);
-        await Task.Delay(retry ? 90 : zoom ? 24 : 55, ct);
+        bool brisk = !retry && !zoom;
+        await Task.Delay(retry ? 90 : zoom ? 24 : brisk ? 20 : 55, ct);
         game.MouseDown("left");
         try
         {
-            await Task.Delay(retry ? 120 : zoom ? 32 : 40, ct);
+            await Task.Delay(retry ? 120 : zoom ? 32 : brisk ? 30 : 40, ct);
             double length = double.Hypot(dx, dy);
             double lead = zoom ? 0 : SeatMapDrag.Lead / Math.Max(length, SeatMapDrag.Lead);
             if (!zoom)
             {
                 Move(x + (int)Math.Round(dx * lead), y + (int)Math.Round(dy * lead));
-                await Task.Delay(80, ct);
+                await Task.Delay(brisk ? 36 : 80, ct);
             }
             int steps = retry ? Math.Clamp((int)Math.Ceiling(double.Hypot(dx, dy) / 42), 6, 30)
-                : zoom ? ZoomSteps(dy) : PanSteps(dx, dy);
+                : zoom ? ZoomSteps(dy) : Math.Clamp((int)Math.Ceiling(length / 120), 5, 10);
             for (int step = 1; step <= steps; step++)
             {
                 ct.ThrowIfCancellationRequested();
                 var t = step / (double)steps;
                 var eased = lead + (1 - lead) * t * t * (3 - 2 * t);
                 Move(x + (int)Math.Round(dx * eased), y + (int)Math.Round(dy * eased));
-                if (retry || zoom || step % 3 == 0 || step == steps)
+                if (brisk)
+                    await Task.Delay(16, ct);
+                else
                     await Task.Delay(retry ? 22 : zoom ? 12 : 1, ct);
             }
             // Hold the endpoint to let map velocity settle before releasing.
-            await Task.Delay(zoom ? (retry ? 65 : 40) : length > 750 ? 145 : 100, ct);
+            await Task.Delay(zoom ? (retry ? 65 : 40) : brisk ? 65 : length > 750 ? 145 : 100, ct);
         }
         finally
         {
@@ -593,50 +862,103 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
         }
     }
 
-    private async Task<int> WaitForMapAsync(TimeSpan timeout, int? expected = null)
+    internal static bool MapInputSettled(TimeSpan elapsed, TimeSpan responseWindow, int slider,
+        int? beforeZoom, bool beforePan, bool terrainChanged) =>
+        elapsed >= responseWindow ||
+        (beforeZoom is not { } initial || Math.Abs(slider - initial) > 1) && (!beforePan || terrainChanged);
+
+    private async Task<int> WaitForMapAsync(TimeSpan timeout, int? expected = null, int? beforeZoom = null,
+        Mat? beforePan = null, TimeSpan responseWindow = default)
     {
         using var stable = new MapStability();
         var watch = Stopwatch.StartNew();
         bool seen = false;
+        MapTransform? previous = null;
+        long checkAt = 550;
+        int previousSlider = 0;
         while (watch.Elapsed < timeout)
         {
             ct.ThrowIfCancellationRequested();
-            using var frame = game.Capture();
-            if (vision.Slider(frame, canvasOnly: true) is { } slider && PanelClose(frame) == null &&
+            using var frame = GameVision.CaptureIfAvailable(game, fresh: true);
+            long sampleAt = watch.ElapsedMilliseconds;
+            if (frame != null && CanvasSlider(frame) is { } slider &&
                 (expected == null || Math.Abs(slider.Y - expected.Value) <= 2))
             {
                 seen = true;
-                if (stable.Observe(frame, slider.Y)) return slider.Y;
+                bool settled = stable.Observe(frame, slider.Y);
+                // Snow can animate more than 1% of a still map indefinitely. Confirm
+                // the same real terrain at two scales/centres before accepting it.
+                if (!settled && SoloPots && watch.ElapsedMilliseconds >= checkAt)
+                {
+                    var current = ReadMap(frame, slider.Y);
+                    settled = slider.Y == previousSlider && previous is { } a && current is { } b &&
+                        SeatMapDrag.ScaleMatches(b, slider.Y) && Math.Abs(a.Scale / b.Scale - 1) < 0.008 &&
+                        SeatMapDrag.Position(a).DistanceTo(SeatMapDrag.Position(b)) * 0.25 / b.Scale < 1.5;
+                    previous = current;
+                    previousSlider = slider.Y;
+                    checkAt = watch.ElapsedMilliseconds + (current == null ? 1100 : 160);
+                }
+                if (settled && MapInputSettled(watch.Elapsed, responseWindow, slider.Y,
+                        beforeZoom, beforePan != null, beforePan != null && stable.TerrainChangedSince(beforePan)))
+                    return slider.Y;
             }
-            else stable.Reset();
-            await Task.Delay(85, ct);
+            else { stable.Reset(); previous = null; }
+            int wait = Math.Max(12, MapPoll(watch.Elapsed) - (int)(watch.ElapsedMilliseconds - sampleAt));
+            await Task.Delay(wait, ct);
         }
+        ct.ThrowIfCancellationRequested();
         throw new NavigationFailure(seen ? "地图缩放或地形持续变化，未能确认稳定画面" :
             "未识别到无遮挡且缩放正确的大地图");
     }
 
-    private async Task<MapTransform?> TryReadMapAsync(int attempts, int slider)
+    private async Task<MapTransform?> TryReadMapAsync(int attempts, int slider, SeatTeleportPoint? point = null)
     {
-        for (int retry = 0; ; retry++)
+        for (int retry = 0; retry < attempts; retry++)
         {
-            ct.ThrowIfCancellationRequested();
-            using var frame = game.Capture();
-            if (PanelClose(frame) != null || vision.Slider(frame, canvasOnly: true) is not { } actual || Math.Abs(actual.Y - slider) > 2)
-            {
-                if (retry >= 2) throw new NavigationFailure("拖动时大地图被遮挡或缩放发生变化");
-            }
-            else
-            {
-                if (ReadMap(frame, slider) is { } transform && SeatMapDrag.ScaleMatches(transform, slider))
-                    return transform;
-                if (retry + 1 >= attempts) return null;
-            }
-            await Task.Delay(145, ct);
+            if (retry > 0) await Task.Delay(145, ct);
+            using var frame = await ReadCanvasFrameAsync(slider);
+            if (ReadMap(frame, slider, point) is { } transform && SeatMapDrag.ScaleMatches(transform, slider))
+                return transform;
         }
+        return null;
     }
 
-    private MapTransform? ReadMap(Mat frame, int slider) =>
-        MapLandmarks.Locate(frame, slider) ?? LocateMap(_features ??= new SeatMapFeatures(bgiRoot, 256), frame);
+    private async Task<Mat> ReadCanvasFrameAsync(int? expected = null)
+    {
+        var watch = Stopwatch.StartNew();
+        while (watch.Elapsed < MapRenderBudget)
+        {
+            ct.ThrowIfCancellationRequested();
+            var frame = GameVision.CaptureIfAvailable(game);
+            if (frame != null)
+            {
+                bool usable = false;
+                try
+                {
+                    usable = CanvasSlider(frame) is { } slider &&
+                        (expected == null || Math.Abs(slider.Y - expected.Value) <= 2);
+                    if (usable) return frame;
+                }
+                finally
+                {
+                    if (!usable) frame.Dispose();
+                }
+            }
+            await Task.Delay(PollInterval(watch.Elapsed), ct);
+        }
+        throw new NavigationFailure("大地图被遮挡，或无法确认当前缩放");
+    }
+
+    private MapTransform? ReadMap(Mat frame, int slider, SeatTeleportPoint? point = null)
+    {
+        if (point?.Layer != null && ReadLayerControls(vision, frame).Underground)
+        {
+            if (LocateHall(vision, frame, point, slider) is { } hall &&
+                HallLayerBadge(frame, hall.ToScreen(SeatMapFeatures.ImagePoint(point.Marker, 256)))) return hall;
+            return null;
+        }
+        return MapLandmarks.Locate(frame, slider) ?? LocateMap(MapIndex.GetAwaiter().GetResult(), frame);
+    }
 
     internal static MapTransform? LocateMap(SeatMapFeatures features, Mat frame)
     {
@@ -655,7 +977,8 @@ internal sealed class SeatTeleport(string bgiRoot, IGameWindow game, SeatVision 
 
     internal void ReleaseMap()
     {
-        _features?.Dispose();
+        var index = _features;
         _features = null;
+        if (index != null) index.GetAwaiter().GetResult().Dispose();
     }
 }

@@ -40,19 +40,54 @@ internal sealed partial class SeatNavigation
 
     public static void Verify(string? referenceRoot)
     {
+        if (PotRouteMap.Project(new(100,100),new(95,100),.5,0) != new Point(178,125) ||
+            PotRouteMap.Project(new(100,100),new(95,100),.5,90) != new Point(168,115) ||
+            PotRouteMap.Foot(new(4,2),new(0,0),new(10,0)) != new WorldPoint(4,0) ||
+            PotRouteMap.Foot(new(4,2),new(5,5),new(5,5)) != new WorldPoint(5,5) ||
+            PotRouteMap.Aim(new(2700,9481.3),new(2703,9483.1),30,[GateGround,DoorFoot]) != null ||
+            PotRouteMap.Aim(new(2700,9484),new(2703,9485.8),30,[GateGround,DoorFoot]) == null ||
+            PotRouteMap.Aim(new(2700,9484),new(2703,9485.8),140,[GateGround,DoorFoot]) != null)
+            throw new InvalidDataException("导航线缩放、旋转或偏航校验失败");
+        if (!PotRouteMap.Turn(new(0,0),new(10,0),new(10,10)) ||
+            PotRouteMap.Turn(new(0,0),new(10,0),new(20,1)))
+            throw new InvalidDataException("直线和转向点未分开");
+        VerifyLayeredMaps(AppContext.BaseDirectory);
         var bundled = new GuestScriptAssets(AppContext.BaseDirectory);
         var potFolder = Path.Combine(AppContext.BaseDirectory, "Assets", "routes");
         var seats = Enumerable.Range(2, 3).SelectMany(n => bundled.TestRoutes(n)).Select(item => item.Path).ToArray();
         var pots = PotRoutes.Hashes.Keys.Select(id => PotRoutes.Resolve(potFolder, id)).ToArray();
-        if (seats.Length != 7 || pots.Length != 5)
-            throw new InvalidDataException("离线验证应覆盖 7 份占位路线与 5 份罐子路线。");
+        if (seats.Length != 7 || pots.Length != 4)
+            throw new InvalidDataException("离线验证应覆盖 7 份占位路线与 4 份罐子路线。");
         foreach (int seat in new[] { 2, 3, 4 })
         {
             var original = bundled.TestRoutes(seat);
             var solo = bundled.SoloRoutes(seat);
-            if (!solo.SequenceEqual(seat == 2 ? original : original[1..]) ||
-                solo[^1] != original[^1] || bundled.RouteCount(seat) != original.Length)
-                throw new InvalidDataException("单人调试只能略过 3P、4P 同锚点的联机准备段。");
+            if (solo.Length != 1 || solo[0] != original[^1] || bundled.RouteCount(seat) != original.Length)
+                throw new InvalidDataException($"{seat}P 单人占位调试应只执行最后一段，联机路线应保留原有段数。");
+            var route = SeatRoute.Read(solo[0].Path, "万叶");
+            if (seat == 3 && (!route[2].DirectGlide || route[2].Action != "stop_flying" ||
+                !SeatCommands(route[1]).SequenceEqual(new SeatCommand[] { new("wait", A: 1000), new("wait", A: 900) }) ||
+                route[1].Point != route[2].Point || route[2].Point != new WorldPoint(5347.8359375, -2418.6884765625) ||
+                route[3].Point != new WorldPoint(5346.1669921875, -2400.4140625) || route[3].Mode != "dash"))
+                throw new InvalidDataException("权杖厅必须按原路线对准第 3 点并落地，再走向第 4 点。");
+            if (seat == 2 && (OnResortPlatform(route[4], new(14027.5, 472.9)) ||
+                !OnResortPlatform(route[4], new(14033.8, 473.3)) ||
+                DirectionKeys(TravelDirection(SeatVision.AngleDifference(
+                    TargetHeading(new(14033.8, 473.3), route[4].Point), 185), 13.8, 3, null)).First != "A"))
+                throw new InvalidDataException("度假村越崖前后按键衔接异常。");
+            if (seat == 2 && (!IsTransform(route[2], route[3]) || !TransfersForward(route[3], route[4]) ||
+                !SeatCommands(route[3]).SequenceEqual(new SeatCommand[] {
+                    new("keydown", "SPACE"), new("wait", A: 900), new("keyup", "SPACE"),
+                    new("keydown", "W"), new("wait", A: 200), new("keypress", "E"), new("wait", A: 1700),
+                    new("keypress", "E"), new("wait", A: 1200), new("wait", A: 900) }) ||
+                TransfersForward(route[3], route[4] with { SyncPoint = "wait" }) ||
+                TransfersForward(route[3] with { Commands = [new("keydown", "W"), new("keydown", "E")] }, route[4]) ||
+                !route[6].Commands.Contains(new SeatCommand("click", "right")) ||
+                route.Any(n => n.Commands.Any(c => c.Name == "attack" || c.Key == "left"))))
+                throw new InvalidDataException("度假村附身、起跳衔接或末段冲刺动作异常。");
+            if (route[0].Type != "teleport" || route.Count(node => node.Type == "teleport") != 1 ||
+                route[^1].Point != new WorldPoint(solo[0].X, solo[0].Y))
+                throw new InvalidDataException($"{seat}P 单人占位调试应从最后一个传送点出发并保留原占位终点。");
         }
         var sync = new HashSet<string>();
         foreach (var file in pots)
@@ -64,7 +99,7 @@ internal sealed partial class SeatNavigation
                 if (id.Length > 0 && !sync.Add(prefix + id)) throw new InvalidDataException("集合点重复。");
             }
         }
-        if (sync.Count != 37) throw new InvalidDataException("联机集合点数量不符。");
+        if (sync.Count != 36) throw new InvalidDataException("联机集合点数量不符。");
 
         var catalog = new SeatTeleportCatalog(AppContext.BaseDirectory);
         using var mini = new SeatMapFeatures(AppContext.BaseDirectory, 2048);
@@ -97,12 +132,217 @@ internal sealed partial class SeatNavigation
             }
             all.AddRange(route);
         }
+        if (all.Count(n => n.DirectGlide) != 1)
+            throw new InvalidDataException("仅权杖厅第二段执行直飞。");
         var loot = pots.Select(path => SeatRoute.Read(path, "行秋"))
             .Sum(nodes => Enumerable.Range(0, nodes.Length).Count(i => LootPoint(nodes, i)));
+        var lifts = pots.SelectMany(path => SeatRoute.Read(path, "万叶"))
+            .Where(n => UsesPotLift("枫原万叶", n, n.Commands)).ToArray();
+        if (lifts.Length != 14 || lifts.Any(n => UsesPotLift("荒泷一斗", n, n.Commands)))
+            throw new InvalidDataException("万叶精准靠近与落地保护点错误。");
+        var soloNodes = pots.SelectMany(path => SeatRoute.Read(path, "尼可")).ToArray();
+        var soloLifts = soloNodes.Where(n => UsesPotLift("万叶", n, SoloGatherCommands(n))).ToArray();
+        if (!soloLifts.Select(n => n.Point).SequenceEqual(lifts.Select(n => n.Point)) ||
+            soloNodes.Where(n => !soloLifts.Contains(n)).SelectMany(SoloGatherCommands)
+                .Any(c => c.Key is "E" or "F" || c.Name == "attack"))
+            throw new InvalidDataException("尼可单人跑图与万叶策略未隔离");
+        var missedShield = new ShieldWindow(20000,16000);
+        missedShield.Attempt(100);
+        if (missedShield.Needed(1650,9000) || !missedShield.Needed(1700,9000) || missedShield.ProtectedUntil != 0)
+            throw new InvalidDataException("未生效的 E 不应记作有效护盾");
+        var firstShield = new ShieldWindow(20000, 16000);
+        var otherShield = new ShieldWindow(15000, 18000);
+        firstShield.Attempt(100);
+        firstShield.Observe(100, 600, 15500);
+        otherShield.Observe(100, 600, 17500);
+        if (firstShield.Needed(16000, 9000) || firstShield.Needed(16300, 3000) ||
+            !firstShield.Needed(16300, 9000) || otherShield.Needed(16300, 9000) ||
+            !otherShield.Needed(18300, 9000) || Enumerable.Range(15,21).Any(id => RiskAhead(id) != 0) || SafeShieldSite(15,new(2664.83,9456.67)) || RiskAhead(6) == 0 || !SafeShieldSite(8,new(2666,9441)) ||
+            CooldownMs("15.3") != 15300 || CooldownMs("15") != 0 || CooldownMs("18.9") != 0 ||
+            lifts.Any(n => !ReferenceEquals(n.Commands, ReserveShield(n.Commands))))
+            throw new InvalidDataException("护盾覆盖窗口、角色隔离或万叶 E 保护失败。");
+        firstShield.Boundary(17000, true);
+        firstShield.Observe(21500, 22000, 15500);
+        firstShield.Boundary(23000, false);
+        if (firstShield.ExposureMs != 6000 || firstShield.CoveredMs != 4600 || otherShield.ExposureMs != 0)
+            throw new InvalidDataException("盾间空档或角色覆盖率计算错误。");
+        foreach (string shieldActor in new[] { "茜特菈莉", "尼可" })
+        {
+            var shieldNodes = SeatRoute.Read(PotRoutes.Resolve(potFolder, "08"), shieldActor);
+            foreach (int id in new[] { 6, 12, 30 })
+                if (ReserveShield(shieldNodes[id-1].Commands) is not [{ Name: "attack" }])
+                    throw new InvalidDataException("开盾训练点未匹配原攻击和双 E。");
+        }
+        var landingTest = new LiftLanding();
+        foreach (long ms in new long[] { 200, 300, 750, 960 })
+            if (landingTest.Observe(ms, default, ms == 960 ? SeatMotion.Flying : SeatMotion.Normal))
+                throw new InvalidDataException("空中误判已落地。");
+        if (landingTest.Observe(1200, default, SeatMotion.Normal) ||
+            landingTest.Observe(1400, default, SeatMotion.Normal) ||
+            landingTest.Observe(2899, default, SeatMotion.Normal) ||
+            !landingTest.Observe(2900, default, SeatMotion.Normal))
+            throw new InvalidDataException("万叶落地未停留满 1.5 秒。");
+        if (!BrakeForHeading(115,176) || !BrakeForHeading(130,176) ||
+            BrakeForHeading(355,4) || BrakeForHeading(141,176) || !BrakeForHeading(140,176) ||
+            CanAccelerate(130,176) || CanAccelerate(null,176) || !CanAccelerate(355,4))
+            throw new InvalidDataException("长街偏航制动或转向确认错误");
+        int nativePickups = 0;
+        foreach (var input in pots)
+        {
+            var route = SoulRoute.Parse(SoulRoute.FromBgi(File.ReadAllBytes(input)));
+            var embedded = SoulRoute.Bundled(input);
+            if (System.Text.Json.JsonSerializer.Serialize(embedded) != System.Text.Json.JsonSerializer.Serialize(route))
+                throw new InvalidDataException("内置文件与当前转换结果不一致");
+            var line = route.Legs.SelectMany(leg=>leg.Line).ToArray();
+            int[] expected = Path.GetFileName(input)[..2] switch
+            {
+                "07" => [5,10], "08" => [3,8,13,19,23,30,31,34],
+                "09" => [3,9], "10" => [3,9,16], _ => []
+            };
+            if (!line.Where(x=>x.Marker=="pickup").Select(x=>x.StepId).SequenceEqual(expected))
+                throw new InvalidDataException("组合路线拾取顺序不符");
+            if (expected[0] == 5 && (line.Length != 5 || line[3].At != WestAisle || line[1].At != WestApproach ||
+                line[1].Pace != "sprint" || line[2].At != WestFace ||
+                PotRouteMap.Foot(new(2766.5,9432.5),new(2787,9452),WestApproach)
+                    .DistanceTo(new(2766.5,9432.5)) < 4))
+                throw new InvalidDataException("城西第二段直行距黑石过近或转向点重复");
+            if (expected.Length == 8 && (line.Single(x=>x.At==GateGround).Pace!="sprint" || line.Single(x=>x.At==DoorFoot).RunAt!=6 ||
+                line.Single(x=>x.At==DoorFoot).Pace!="sprint" || line.Count(x=>x.StepId==34)!=2 ||
+                line.Any(x=>x.StepId==34 && x.Pace=="sprint")))
+                throw new InvalidDataException("道路、门框或绕柱节奏不符");
+            if (expected.Length == 3 && (line.Count(x=>x.SprintMode == "tap" && x.StepId is 2 or 3 &&
+                x.MotionAt(19)=="sprint" && x.AtDistance(19)=="sprint" && x.MotionAt(17)=="run")!=2 || !line.Any(x=>x.At==SnowGlideAim)))
+                throw new InvalidDataException("雪地起步或滑翔落点不符");
+            if (expected.Length==3)
+            {
+                var window = line.Single(x=>x.StepId==15).Plunge;
+                if (window==null || !window.Stable(new(3028.5,9386.5),new(3029,9386)) ||
+                    window.Stable(new(3030.5,9388.5),new(3029,9386)) ||
+                    window.Stable(new(3028.5,9386.5),new(3028.5,9384.5)))
+                    throw new InvalidDataException("落地复核窗口异常");
+                foreach (var actor in new[]{"万叶","那维莱特","茜特菈莉","尼可","未指定角色"})
+                {
+                    var scripted = route.Compile(actor);
+                    if (scripted.Single(s=>s.Id==15).Action!="stop_flying")
+                        throw new InvalidDataException("落地动作不应受角色影响");
+                }
+            }
+            if (route.Version!=2 || line.Any(x=>x.Pace=="sprint" && x.SprintMode!="tap") ||
+                route.Legs.Any(l=>l.Corridors.Any(c=>!l.Line.Any(x=>x.At==c.Path[^1] && x.Steering=="straight"))))
+                throw new InvalidDataException("直行或冲刺模式缺失");
+            nativePickups += expected.Length;
+        }
+        if (nativePickups != 15) throw new InvalidDataException("转换丢失拾取位置");
+        foreach (string actor in new[] { "万叶", "那维莱特", "尼可", "茜特菈莉" })
+        {
+            int arrivals = 0;
+            foreach (var path in pots)
+            {
+                var route = SeatRoute.Read(path, actor);
+                var starts = route.Where((_, i) => LootArrival(route, i)).Select(n => n.Point).ToArray();
+                var ends = route.Where((_, i) => LootPoint(route, i)).Select(n => n.Point);
+                if (!starts.SequenceEqual(ends)) throw new InvalidDataException("罐点到达与拾取结束不匹配");
+                var rendered = route.SelectMany((node, j) => node.Type == "teleport"
+                    ? new PotRouteMap(route,j+1,false).Pickups : Array.Empty<WorldPoint>());
+                if (!rendered.SequenceEqual(starts)) throw new InvalidDataException("绿色点与实际拾取触发位置不符");
+                arrivals += starts.Length;
+            }
+            if (arrivals != 15) throw new InvalidDataException("到点拾取不应依赖角色技能");
+        }
         if (loot != 15) throw new InvalidDataException("盗罐拾取同步点不完整。");
-        if (hints != 3 || all.Count != 102 || all.Count(node => node.Type == "teleport") != 15 || all.Count(node => node.SyncPoint.Length > 0) != 29 ||
+        if (hints != 3 || all.Count != 101 || all.Count(node => node.Type == "teleport") != 14 || all.Count(node => node.SyncPoint.Length > 0) != 29 ||
             !all.Any(node => node.Commands.Any(command => command.Name == "attack")))
             throw new InvalidDataException("离线验证的路线节点、传送点、同步点或万叶动作覆盖不完整。");
+        var cityRoute = SeatRoute.Read(pots.Single(path => Path.GetFileName(path).StartsWith("08", StringComparison.Ordinal)), "万叶");
+        foreach (int id in new[] { 4, 14 })
+        {
+            var first = cityRoute.Single(n => n.Id == id - 1);
+            var second = cityRoute.Single(n => n.Id == id);
+            if (!WaitAtSamePot(first, second) || WaitAtSamePot(second, first) ||
+                WaitAtSamePot(first, second with { Point = new(0, 0) }) ||
+                WaitAtSamePot(first, second with { SyncPoint = "" }) ||
+                !LootPoint(cityRoute, id - 1) || LootPoint(cityRoute, id - 2))
+                throw new InvalidDataException("08 同点等待被错误移动、跳过同步或触发重复拾取。");
+        }
+        var west = SeatRoute.Read(PotRoutes.Resolve(potFolder, "07"), "万叶");
+        if (!WestLedge(west[3], west[4]) || WestLedge(west[3], west[5]) ||
+            WestLedge(cityRoute[3], cityRoute[4]) ||
+            !WestBoulder(west[6], west[7], new(2786.5, 9451.5)) ||
+            WestBoulder(west[6], west[7], new(2766.5, 9432.5)) ||
+            WestBoulder(west[6], west[7] with { Point = WestPass }, new(2786.5, 9451.5)) ||
+            WestBoulder(cityRoute[6], cityRoute[7], new(2786.5, 9451.5)))
+            throw new InvalidDataException("07 坡顶复核或黑石绕行条件错误。");
+        ApplyStreetGuides(west);
+        if (west[8].Point != WestRail || west[8].Mode != "jump" || west[7].Point != WestRunUp || west[2].Commands.Any(c => c.Name == "click") || west[4].Mode != "walk" ||
+            west[5].Mode != "walk" || !west[4].Commands.Any(c => c.Name == "keydown" && c.Key == "E"))
+            throw new InvalidDataException("07 平台精准靠近或万叶技能出错。");
+        var northeast = SeatRoute.Read(PotRoutes.Resolve(potFolder, "09"), "万叶");
+        var southwest = SeatRoute.Read(PotRoutes.Resolve(potFolder, "10"), "万叶");
+        var direct = SimplifySnowApproach(southwest);
+        var changed = southwest.ToArray();
+        changed[12] = changed[12] with { Commands = [new("wait", A: 1)] };
+        if (direct.Length != southwest.Length - 1 || direct[11].Point != SnowLaunch ||
+            direct[11].Mode != "dash" || !direct.Skip(12).SequenceEqual(southwest.Skip(13)) ||
+            SimplifySnowApproach(changed) != changed || SimplifySnowApproach(northeast) != northeast)
+            throw new InvalidDataException("城西南直跑起飞点、开翼或自定义路线保护异常。");
+        var snow = southwest.ToArray();
+        ApplyStreetGuides(snow);
+        if (snow[14] != (southwest[14] with { Point = SnowGlideAim }) ||
+            snow[15] != southwest[15] || PotLane.Find(9,snow[7].Point,snow[8].Point) is not { } lane ||
+            lane.Aim(new(3002,9369),out bool deviated).Y < 9373 || !deviated ||
+            !ReadyGlyph(41,241,0) || ReadyGlyph(35,105,0) || ReadyGlyph(251,375,45))
+            throw new InvalidDataException("城西南岩壁、落点或万叶技能就绪判据错误。");
+        var adjusted = cityRoute.ToArray();
+        ApplyStreetGuides(adjusted);
+        if (adjusted[6].Point.DistanceTo(new(2666.6, 9454.2)) > 0.01 ||
+            adjusted[9] != cityRoute[9] ||
+            adjusted[15].Point.DistanceTo(new(2682.7, 9452.2)) > 0.01 ||
+            adjusted[16].Point.DistanceTo(new(2682.5, 9440.7)) > 0.01 ||
+            adjusted[27] != (cityRoute[27] with { Point = new(2692.3, 9324.6) }) ||
+            adjusted[28] != (cityRoute[28] with { Point = RackTop }) ||
+            adjusted[10] != (cityRoute[10] with { Point = new(2649.2, 9440.04) }) ||
+            adjusted[20] != (cityRoute[20] with { Point = IceBend }) ||
+            IcePassAim(new(2687.8,9396.4),adjusted[21].Point).X >= 2687.8 ||
+            IcePassAim(IceBend,adjusted[21].Point).X <= IceBend.X ||
+            adjusted.Where((node, i) => i is not (6 or 9 or 10 or 15 or 16 or 20 or 27 or 28) && node != cityRoute[i]).Any())
+            throw new InvalidDataException("08 街口引导点或同步点异常。");
+        if (DirectionKeys(SeatVision.AngleDifference(TargetHeading(new(2665.6,9440.5), RailExit),135)) != ("S","D") ||
+            DirectionKeys(SeatVision.AngleDifference(TargetHeading(new(2665.6,9440.5), RailExit),90)) != ("S",null))
+            throw new InvalidDataException("08 护栏回程方向错误。");
+        if (EscapeHeading(adjusted[29], new(2688.5,9320.5), 315, 1) != 0 ||
+            EscapeHeading(adjusted[10], new(2654,9450), 90, 1) != 0 ||
+            EscapeHeading(adjusted[11], new(2656,9444), 180, 1) != 90 ||
+            adjusted[28].Mode != "jump" ||
+            EscapeHeading(adjusted[20], new(2662,9405), 160, 1) == EscapeHeading(adjusted[20], new(2662,9405), 160, 2))
+            throw new InvalidDataException("误攀落地后的避让方向错误。");
+        if (StairBearingPoint(adjusted[11], new(2654.5, 9442.5)).Y >= 9442 ||
+            StairBearingPoint(adjusted[12], new(2660.5, 9441.5)).X <= 2659 ||
+            StairBearingPoint(adjusted[12], new(2660,9450)) != adjusted[12].Point)
+            throw new InvalidDataException("城东楼梯未绕开上层栏杆。");
+        VerifyInspectionGuides(west, adjusted, northeast, southwest);
+        var protectedRack = cityRoute.ToArray();
+        protectedRack[28] = protectedRack[28] with { SyncPoint = "keep" };
+        ApplyStreetGuides(protectedRack);
+        if (protectedRack[27] != cityRoute[27] || protectedRack[28].Mode != "jump")
+            throw new InvalidDataException("木架引导覆盖了同步路线。");
+        if (!IsIceGate(cityRoute[4], cityRoute[5]) || IsIceGate(null, cityRoute[5]) ||
+            IsIceGate(cityRoute[4], cityRoute[5] with { Point = default }) ||
+            !IsPillarExit(northeast[5], northeast[6]) || IsPillarExit(southwest[5], southwest[6]) ||
+            !IsNarrowDoor(southwest[5], southwest[6]) || IsNarrowDoor(northeast[5], northeast[6]) ||
+            IsNarrowDoor(southwest[5], southwest[6] with { Point = default }) ||
+            DirectionKeys(SeatVision.AngleDifference(TargetHeading(new(2929, 9409), southwest[1].Point), 345)) != ("S", null))
+            throw new InvalidDataException("09 墙沿出口、10 门框或反向起步条件错误。");
+        var obstacle = cityRoute.Single(n => n.Id == 8);
+        if (!CanStepAroundPot(obstacle, SeatMotion.Normal, 15) ||
+            CanStepAroundPot(obstacle, SeatMotion.Normal, 2) ||
+            CanStepAroundPot(obstacle, SeatMotion.Climbing, 15) ||
+            CanStepAroundPot(obstacle, SeatMotion.Flying, 15) ||
+            !NeedsCourseAdjustment(-10, 25) || NeedsCourseAdjustment(5, 30) ||
+            NeedsCourseAdjustment(9, 10) || NeedsCourseAdjustment(125, 30))
+            throw new InvalidDataException("地面目标绕障或起步后的方向复核未按距离和动作限制。");
+        var recovery = catalog.Resolve(Mingyun, false);
+        if (recovery is not { Type: "Goddess", Country: "璃月" } || !mini.ContainsFeatures(recovery.Arrival))
+            throw new InvalidDataException("99 明蕴镇神像复苏数据不完整。");
         var statue = catalog.Resolve(SeatTeleportCatalog.Statue, false);
         if (statue.Type != "Goddess" || statue.Country != "须弥" || !mini.ContainsFeatures(statue.Arrival))
             throw new InvalidDataException("占位脚本的须弥神像或定位特征缺失。");
@@ -113,6 +353,9 @@ internal sealed partial class SeatNavigation
             throw new InvalidDataException("琴未能沿 07 路线保留通用动作与联机同步点。");
 
         VerifyDrags(all.Where(n => n.Type == "teleport").Select(n => catalog.Resolve(n.Point, n.Action == "force_tp")));
+        VerifyTransitionWaits();
+        VerifySoloMovementProgress();
+        VerifyWeatherMinimap(bundled: AppContext.BaseDirectory);
         VerifyCommands();
         VerifyHeading();
         if (referenceRoot is not null)
@@ -120,6 +363,183 @@ internal sealed partial class SeatNavigation
             VerifyMinimap(referenceRoot, mini);
             VerifyMapProjection(referenceRoot);
         }
+    }
+
+    private static void VerifyRoofProgress(RouteSegment line)
+    {
+        var atLip = new WorldPoint(2681.5,9439.5);
+        var roof = new RoofProgress(line);
+        if (line.Offset(atLip) is < .8 or > .9 ||
+            roof.Observe(atLip,SeatMotion.Normal,0) != RoofStep.Ground ||
+            roof.Observe(atLip,SeatMotion.Climbing,636) != RoofStep.Contact ||
+            roof.Observe(atLip,SeatMotion.Climbing,2466) != RoofStep.Up ||
+            roof.Observe(atLip,SeatMotion.Normal,2520) != RoofStep.Lip ||
+            roof.Observe(atLip,SeatMotion.Climbing,2650) != RoofStep.Up ||
+            roof.Observe(atLip,SeatMotion.Climbing,9300) != RoofStep.Up ||
+            roof.Observe(atLip,SeatMotion.Normal,9500) != RoofStep.Lip ||
+            roof.Observe(atLip,SeatMotion.Normal,9820) != RoofStep.Landed ||
+            roof.Observe(atLip,SeatMotion.Normal,12330) != RoofStep.Ground ||
+            roof.Observe(atLip,SeatMotion.Normal,15820) != RoofStep.Blocked)
+            throw new InvalidDataException("攀爬或翻上屋面沿用了地面时间");
+        roof = new RoofProgress(line);
+        if (roof.Observe(atLip,SeatMotion.Climbing,0) != RoofStep.Contact ||
+            roof.Observe(atLip,SeatMotion.Climbing,9000) != RoofStep.Blocked ||
+            roof.Observe(new(2681,9445),SeatMotion.Normal,9100) != RoofStep.Unsafe)
+            throw new InvalidDataException("屋脊脱困或安全边界错误");
+        var off = new WorldPoint(2680,9440.9);
+        var watch = new LineReturnWatch();
+        if (watch.Expired(line,off,0) || watch.Expired(line,off,1000) ||
+            watch.Expired(line,atLip,2000) || watch.Expired(line,off,3000) ||
+            watch.Expired(line,off,4000) || watch.Expired(line,off,5000) ||
+            watch.Expired(line,off,6000) || watch.Expired(line,off,7000) ||
+            watch.Expired(line,off,7999) || !watch.Expired(line,off,8000) ||
+            watch.Expired(line,off,9900) || watch.Expired(line,atLip,10000))
+            throw new InvalidDataException("连续偏离计时未按导航线重置");
+        roof = new RoofProgress(line);
+        for (int k=0;k<=5;k++)
+            if (roof.Observe(off,SeatMotion.Normal,k*1000) != (k == 5 ? RoofStep.Rejoin : RoofStep.Ground))
+                throw new InvalidDataException("屋脊未按连续偏离 5 秒重试");
+    }
+
+    private static void VerifyInspectionGuides(SeatWaypoint[] west, SeatWaypoint[] east,
+        SeatWaypoint[] northeast, SeatWaypoint[] southwest)
+    {
+        if (!InsideIcePlatform(new(2693.3,9388.5)) || InsideIcePlatform(new(2693.5,9391.5)) ||
+            InsideIcePlatform(new(2686.3,9395.5)))
+            throw new InvalidDataException("冰台内外判定错误");
+        if (RoofEntryHeading(new(2683.1,9442.4)) != 40 ||
+            RoofEntryHeading(new(2683.5,9442.5)) != 40 ||
+            RoofEntryHeading(new(2686.5,9442.5)) is < 18 or > 22)
+            throw new InvalidDataException("屋面起跳方向未跟随入场位置");
+        if (!RailCourseClear(new(2661.3,9419),new(2662.1,9417.4),130) ||
+            !RailCourseClear(new(2662,9418),new(2662.4,9416.3),110) ||
+            !RailCourseClear(new(2663.5,9419.5), new(2666,9416.6),115) ||
+            RailCourseClear(new(2663.6,9418.2), new(2666,9415.1),170) ||
+            RailCourseClear(new(2663.5,9420.5), new(2665.5,9419.5),155) ||
+            RailCourseClear(new(2663.5,9419.5), new(2666,9416.6),null))
+            throw new InvalidDataException("冰坡箭头与位移预判错误");
+        if (!InsideRailOpening(new(2661.3,9415.9), new(2660.5,9419), 110) ||
+            InsideRailOpening(new(2663.6,9419.8), new(2662.5,9420.5), 145) ||
+            InsideRailOpening(new(2661.3,9415.9), new(2660.5,9419), null) ||
+            InsideRailOpening(new(2661.3,9415.9), new(2660.5,9419), 145))
+            throw new InvalidDataException("冰坡内侧开口与外侧木箱混淆");
+        if (RailEntryTrim(new(2662.5,9419.5),110) < 15 ||
+            RailEntryTrim(new(2663,9420),150) > -18 ||
+            RailEntryTrim(new(2662.5,9421.5),150) > -18 ||
+            RailEntryTrim(new(2662.5,9419.5),115) != 0 ||
+            RailEntryTrim(new(2662.5,9419.5),125) != 0 ||
+            RailEntryTrim(new(2663.5,9418.5),140) != 0)
+            throw new InvalidDataException("冰坡起跳前两侧偏航未区分");
+        var inspectedWest = west.ToArray();
+        var inspectedEast = east.ToArray();
+        ApplyInspectionGuides(inspectedWest);
+        ApplyInspectionGuides(inspectedEast);
+        if (inspectedWest[9] != (west[9] with { Mode = "walk" }) ||
+            StairApproachAim(new(2653.5,9451.5)).Y < 9452 ||
+            StairApproachAim(new(2653.9,9453)).Y > 9452.3 ||
+            StairApproachAim(new(2650.7,9452.2)) != EastStairEntry ||
+            inspectedEast[9] != (east[9] with { Point = EastStairEntry, Mode = "walk" }) ||
+            inspectedEast[10] != (east[10] with { Point = EastStairTurn }) ||
+            Math.Abs(EastStairEntry.X - EastStairTurn.X) > 1 ||
+            inspectedEast[17] != (east[17] with { Point = RoofInside, Mode = "walk" }) ||
+            RoofInside.X >= east[17].Point.X ||
+            inspectedEast[21] != (east[21] with { Point = IceLanding }) ||
+            inspectedEast[27] != (east[27] with { Point = RackRunUp }) ||
+            inspectedEast[28] != (east[28] with { Point = RackPlatform }))
+            throw new InvalidDataException("单人验点的内侧走位、原跳点或木架助跑点错误。");
+
+        for (int i = 0; i < east.Length; i++)
+        {
+            var before = east[i];
+            var after = inspectedEast[i];
+            if (before.Id != after.Id || before.Type != after.Type || before.Action != after.Action ||
+                before.SyncPoint != after.SyncPoint || before.Commands != after.Commands ||
+                before.Point != after.Point && !Transit(before))
+                throw new InvalidDataException("单人验点覆盖了原动作、发车同步点或盗罐目标。");
+        }
+
+        using (var surface = new Mat(1080,1920,MatType.CV_8UC3, new Scalar(170,140,110)))
+        {
+            if (!SnowUnderRack(surface)) throw new InvalidDataException("未识别架下积雪");
+            using var patch = new Mat(surface, new Rect(610,751,235,191));
+            patch.SetTo(new Scalar(54,46,62));
+            if (SnowUnderRack(surface)) throw new InvalidDataException("单侧积雪误判为掉层");
+        }
+        var preview = new PotRouteMap(inspectedEast,1,false);
+        preview.Advance(18);
+        if (preview.ActiveSegment is not { } roofLine || roofLine.Start != RoofDeck || roofLine.End != RoofInside)
+            throw new InvalidDataException("屋面执行与导航线不一致");
+        VerifyRoofProgress(roofLine);
+        if (!preview.Has(GameWindow.PotOverlay.Mark.Turn) ||
+            !preview.Has(GameWindow.PotOverlay.Mark.Strategy) ||
+            !preview.Has(GameWindow.PotOverlay.Mark.Pickup))
+            throw new InvalidDataException("08 线缺少转向、策略或终点标记");
+        if (!RackStageArrived(new(2690.2,9326.8), RackCrate, 1.23, true) ||
+            !RackStageArrived(new(2690.2,9325.3), RackCrate, 1.13, true) ||
+            RackStageArrived(new(2690.2,9327.5), RackCrate, 1.9, true) ||
+            RackStageArrived(new(2688.5,9326.5), RackCrate, .65, true))
+            throw new InvalidDataException("第一跳收步时机错误");
+        // A3 20:32:55–57. The middle sample used to brake; the last
+        // sample models a missed frame and must still allow the board jump.
+        if (PlanRackEntry(new(2692.5,9325.5),25) != RackEntry.Approach ||
+            PlanRackEntry(new(2691.7,9325.2),25) != RackEntry.Jump ||
+            PlanRackEntry(new(2690.5,9324.5),25) != RackEntry.Jump ||
+            PlanRackEntry(new(2691.7,9326.8),345) != RackEntry.Realign ||
+            PlanRackEntry(new(2690.5,9327.5),340) != RackEntry.Stop ||
+            PlanRackEntry(new(2690.2,9323.7),0) != RackEntry.Stop ||
+            PlanRackEntry(new(2691.7,9325.2),null) != RackEntry.Realign ||
+            PlanRackEntry(new(2691.7,9325.8),40) != RackEntry.Realign ||
+            PlanRackEntry(new(2689.4,9325.5),0) != RackEntry.Stop ||
+            !RackStageArrived(new(2690.2,9324.5),RackCrate,1.5,true) ||
+            RackStageArrived(new(2690.2,9324.5),RackCrate,1.5,false) ||
+            RackStageArrived(new(2690.2,9323.7),RackCrate,2.1,true) ||
+            !RackJumpDue(new(2689.4,9324.5),RackPlatform,0))
+            throw new InvalidDataException("08 木架右侧木板与左侧缝隙判定错误");
+        var ownRack = east.ToArray();
+        ownRack[28] = ownRack[28] with { Commands = [new("wait", A: 500)] };
+        ApplyInspectionGuides(ownRack);
+        if (ownRack[27] != east[27] || ownRack[28].Point != east[28].Point ||
+            !InsideRackDoor(new(2681.6,9329.1)) || !InsideRackDoor(new(2682.5,9328.5)) ||
+            InsideRackDoor(new(2684,9329.1)) || InsideRackDoor(new(2682.5,9326.5)) ||
+            RackJumpDue(new(2691.7,9326.8),RackCrate,345) ||
+            !RackJumpDue(new(2691.7,9326.0),RackCrate,5) ||
+            !RackJumpDue(new(2692.1, 9326.1), RackCrate, 0) ||
+            RackJumpDue(new(2693.7, 9326.2), RackCrate, 0) ||
+            RackJumpDue(new(2692.1, 9326.1), RackCrate, 90) ||
+            RackJumpDue(new(2692.1, 9324.5), RackCrate, 0) ||
+            RackJumpDue(new(2689.5, 9326.5), RackPlatform, 355) ||
+            RackJumpDue(new(2689.5, 9326.5), RackPlatform, 0) ||
+            !RackJumpDue(new(2689.5, 9326.5), RackPlatform, 20) ||
+            !RackJumpDue(new(2689.5, 9326.5), RackPlatform, 35) ||
+            !RackJumpDue(new(2689.4, 9326.0), RackPlatform, 10) ||
+            RackSafe(new(2685.9, 9326.1)) || RackSafe(new(2687.5, 9324.5)) ||
+            !RackSafe(new(2685.3,9324.5)) ||
+            RackStageArrived(new(2689.5, 9324.5), RackPlatform, 3.1, true) ||
+            RackStageArrived(new(2686.5, 9325.8), RackPlatform, .2, false) ||
+            !RackStageArrived(new(2686.5, 9325.8), RackPlatform, .2, true) ||
+            InspectionIceAim(new(2687.8, 9396.4)).X >= 2687.8 ||
+            InspectionIceAim(IceBend).X <= IceBend.X)
+            throw new InvalidDataException("单人验点误用了夹缝位置、未起跳或冰崖外侧走位。");
+
+        var input = SeatRoute.Compile("keydown(w),j,wait(0.5),keyup(w),attack(0.2),click(left),e(hold),keypress(q),keypress(f),keypress(2),moveby(1200,0),dash", "万叶");
+        if (!PreservesPotsFor("枫原万叶") || !PreservesPotsFor("那维莱特") || !PreservesPotsFor("茜特菈莉") ||
+            !PreservesPotsFor("尼可") || PreservesPotsFor("") || SafeShieldSite(30, RackPlatform) ||
+            !SafeShieldSite(10, EastStairTurn) || !SafeShieldSite(11, EastStairTurn) || !SafeShieldSite(10, new(2665,9453)) || !SafeShieldSite(6, GateGround) || SafeShieldSite(6, new(2721,9485)) || inspectedEast[6].Point != DoorCenter ||
+            PotLane.Find(11, new WorldPoint(2648.26,9458), new WorldPoint(2649.2, 9440.04)) == null ||
+            EastStairTurn.Y is < 9449 or > 9450 || EastStairEntry.Y > 9450 || EastStairEntry.DistanceTo(EastStairTurn) >= 1 || RoofDeck.X is < 2683 or > 2687 ||
+            !SnowDropClear(SnowGlideAim) || !SnowDropClear(new(3029, 9386)) || SnowDropClear(new(3028, 9384)) ||
+            SnowDropClear(new(3028.2, 9377.1)) || SnowDropClear(new(3032, 9386)) ||
+            CooldownGlyphs.Read(new byte[616]) != null || !WestDescent(inspectedWest) || WestDescent(inspectedEast) ||
+            inspectedWest[7].Point != WestApproach || inspectedWest[8].Point != WestFace ||
+            inspectedEast[15].Point != RoofFlight || inspectedEast[16].Point != RoofDeck ||
+            !InspectionCommands(input).SequenceEqual(input.Take(4).Append(input[^1])) ||
+            !InspectionCommands(input, roleStrategy: true).SequenceEqual(input.Where(command => command.Name == "wait")) ||
+            InspectionCommands(SeatRoute.Compile(west[4].Strategy!, "万叶"), roleStrategy: true)
+                .Any(command => command.Name != "wait") ||
+            !UsesPotLift("万叶", west[4], west[4].Commands) ||
+            !northeast.Any(n => n.Action == "stop_flying") || !southwest.Any(n => n.Action == "stop_flying"))
+            throw new InvalidDataException("保罐验点未保留移动且隔离攻击、技能、换人和拾取。");
+        Console.WriteLine("Solo pot corridors, two-stage rack jump and noncombat inspection filters passed.");
     }
 
     private static void VerifyDrags(IEnumerable<SeatTeleportPoint> destinations)
@@ -148,7 +568,7 @@ internal sealed partial class SeatNavigation
             count++;
             var center = SeatMapDrag.Regions[destination.Country].Center;
             foreach (int initial in new[] { 490, 533, 585 })
-            foreach (double gain in new[] { 1.0, 0.92 })
+            foreach (double gain in new[] { 1.0, 0.92, 1.25 })
             {
                 var dest = destination.Marker;
                 var plan = SeatTeleport.Plan(Fit(center, initial), dest, center, initial);
@@ -173,6 +593,10 @@ internal sealed partial class SeatNavigation
                         throw new InvalidDataException("快速拖图未能安全到达目标。");
                     var gesture = estimate.Gesture(move.X, move.Y, slider);
                     move = estimate.Expected(gesture.X, gesture.Y, slider);
+                    double pixels = SeatMapDrag.PixelsPerUnit(slider);
+                    if (Math.Abs(move.X * gain) > Math.Abs(dest.X - position.X) * pixels + 2 ||
+                        Math.Abs(move.Y * gain) > Math.Abs(dest.Y - position.Y) * pixels + 2)
+                        throw new InvalidDataException("实测拖动超出目标剩余距离。");
                     estimate.Advance(move.X, move.Y, slider);
                     double unit = gain / SeatMapDrag.PixelsPerUnit(slider);
                     position = new(position.X + move.X * unit, position.Y + move.Y * unit);
@@ -180,7 +604,7 @@ internal sealed partial class SeatNavigation
                 if (initial == 533)
                 {
                     if (gain == 1) pans += steps;
-                    else pansWithLoss += steps;
+                    else if (gain == 0.92) pansWithLoss += steps;
                     if (destination.Area == "悠悠度假村" && steps > 2)
                         throw new InvalidDataException("纳塔远距离传送多余拖动。");
                 }
@@ -232,6 +656,19 @@ internal sealed partial class SeatNavigation
             SeatTeleport.CanSelect(Fit(origin, 532), new(930, 240), 532) ||
             !SeatTeleport.CanSelect(Fit(origin, 532), new(930, -240), 532))
             throw new InvalidDataException("直点、缩放、遮挡或切区策略错误。");
+        // A2 had an unlocked Mondstadt canvas but no Snezhnaya menu entry.
+        var current = Fit(new(-1121.13, 2190.88), 540);
+        var north = new WorldPoint(2762.28, 9454.61);
+        var regionCenter = SeatMapDrag.Regions["至冬"].Center;
+        if (!SeatTeleport.Plan(current, north, regionCenter, 540).SwitchRegion ||
+            SeatTeleport.Plan(current, north, regionCenter, 540, allowSwitch: false).SwitchRegion)
+            throw new InvalidDataException("区域入口缺失后重复请求同一区域。");
+        try
+        {
+            SeatTeleport.Plan(null, north, regionCenter, 540, allowSwitch: false);
+            throw new InvalidDataException("没有当前位置时允许推算区域起点。");
+        }
+        catch (NavigationFailure) { }
         // A 540 slider reading and a four-gesture approach from the east.
         var travel = new SeatMapDrag(origin);
         if (travel.Expected(370, 0, 533) != (306, 0) || travel.Expected(370, 0, 585) != (336, 0))
@@ -261,6 +698,19 @@ internal sealed partial class SeatNavigation
         recovery.Advance(942, -516, 540);
         if (!recovery.Observe(Fit(recovery.Center, 540), 540, remote) || recovery.RetryGesture || recovery.Stalled)
             throw new InvalidDataException("有效拖动后未复位。");
+        // A delayed gesture moved far past the target. Require a second stable
+        // measure and reject an impossible jump despite matching scale.
+        var overshoot = new SeatMapDrag(origin);
+        var expected = new WorldPoint(850 / scale540, 0);
+        var actualOvershoot = new WorldPoint(1650 / scale540, 0);
+        overshoot.Advance(850, 0, 540);
+        if (overshoot.Observe(Fit(actualOvershoot, 540), 540, expected) ||
+            overshoot.ConfirmReacquisition(Fit(actualOvershoot, 540), Fit(distant, 540), 540) ||
+            overshoot.ConfirmReacquisition(Fit(distant, 540), Fit(distant, 540), 540) ||
+            !overshoot.ConfirmReacquisition(Fit(actualOvershoot, 540), Fit(actualOvershoot, 540), 540) ||
+            Math.Abs(overshoot.Center.X - actualOvershoot.X) > 0.01 ||
+            overshoot.Next(expected, 540, measured: true) is not { X: < 0 })
+            throw new InvalidDataException("过拖后未能安全复核地图中心并反向纠偏。");
         foreach (int width in new[] { 1280, 1920, 2560, 3840, 5760 })
             foreach (int x in new[] { 0, 1, width / 2, width - 1 })
                 if (GameWindow.AbsoluteCoordinate(x - 1920, -1920, width) * width / 65536 != x)
@@ -286,12 +736,271 @@ internal sealed partial class SeatNavigation
         throw new InvalidDataException("未拦截连续空拖。");
     }
 
+    private static void VerifyTransitionWaits()
+    {
+        TimeSpan response = TimeSpan.FromSeconds(6);
+        TimeSpan before = TimeSpan.FromSeconds(2);
+        using var terrain = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(23));
+        using var changedTerrain = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(96));
+        using var snapshot = MapStability.Snapshot(terrain);
+        using var stable = new MapStability();
+        if (stable.Observe(terrain, 533) || stable.Observe(terrain, 533) || !stable.Observe(terrain, 533) ||
+            stable.TerrainChangedSince(snapshot) ||
+            SeatTeleport.MapInputSettled(before, response, 533, 533, false, false) ||
+            SeatTeleport.MapInputSettled(before, response, 533, null, true, false))
+            throw new InvalidDataException("操作前重复收到的地图帧被误判为动作完成。");
+        if (stable.Observe(changedTerrain, 533) || stable.Observe(changedTerrain, 533) ||
+            !stable.Observe(changedTerrain, 533) || !stable.TerrainChangedSince(snapshot) ||
+            !SeatTeleport.MapInputSettled(before, response, 533, null, true, true) ||
+            !SeatTeleport.MapInputSettled(before, response, 540, 533, false, false) ||
+            !MapStability.IsBlackTerrain(snapshot) ||
+            !SeatTeleport.MapInputSettled(response, response, 533, null, true, false))
+            throw new InvalidDataException("慢帧恢复后的实际动作、或无参照黑图继续推进校验失败。");
+        stable.Reset();
+        if (stable.Observe(changedTerrain, 533)) throw new InvalidDataException("缺帧后仍沿用旧地图稳态。");
+
+        var sameAnchor = new WorldPoint(10, 20);
+        var arrival = new TeleportArrival(sameAnchor, sameAnchor);
+        if (arrival.Observe(false, sameAnchor) || arrival.Observe(false, sameAnchor) ||
+            arrival.Observe(true, null) || arrival.Observe(true, null) ||
+            arrival.Observe(false, sameAnchor) || arrival.Observe(false, null) ||
+            arrival.Observe(false, sameAnchor) || !arrival.Observe(false, sameAnchor))
+            throw new InvalidDataException("同锚点传送必须见到读条，并在丢帧后重新验证两帧坐标。");
+        Console.WriteLine("Map transitions, stale input frames, black terrain and post-teleport arrival verification passed.");
+    }
+
+    private static void VerifySoloMovementProgress()
+    {
+        var braking = new GroundApproach();
+        bool Approach(double x, long ms, bool straight = true) =>
+            braking.Brake(new(x, 0), 0, ms, new(0, 0), 1.25, straight);
+        if (Approach(4.1, 0) || Approach(2.9, 150) || !Approach(1.7, 300) || Approach(1.5, 450))
+            throw new InvalidDataException("稳定地面接近时没有提前松键或重复提前停止。");
+        braking = new GroundApproach();
+        if (Approach(4.1, 0) || Approach(2.9, 150) || Approach(1.7, 300, false) ||
+            Approach(1.7, 450) || Approach(3.8, 600) || Approach(1.6, 1000))
+            throw new InvalidDataException("受击、反向位移或丢帧后沿用旧速度。");
+        var lip = new SoloMovementProgress();
+        lip.NeedsRecovery(3.5, 0, false);
+        for (int tick = 1; tick <= 8; tick++)
+        {
+            lip.Held((tick - 1) * 500);
+            if (lip.NeedsRecovery(3.5, tick * 500, true, plannedClimb: tick <= 7))
+                throw new InvalidDataException("07 攀爬结束时沿用了垂直移动的停滞时间。");
+        }
+        var vertical = new SoloMovementProgress();
+        vertical.NeedsRecovery(3.3, 0, false);
+        for (int tick = 0; tick < 18; tick++)
+        {
+            vertical.Held(500 * tick);
+            if (vertical.NeedsRecovery(3.3, 500 * (tick + 1), true, plannedClimb: true) != (tick == 17))
+                throw new InvalidDataException("主动攀墙的重试时间未与地面移动分开。");
+        }
+        var progress = new SoloMovementProgress();
+        long now = 0;
+
+        bool Observe(double distance = 20, long elapsed = 500, bool moving = true)
+        {
+            progress.Held(now);
+            now += elapsed;
+            return progress.NeedsRecovery(distance, now, moving);
+        }
+
+        if (progress.NeedsRecovery(21, now, false)) throw new InvalidDataException("盗罐移动基准被判定为卡住。");
+        for (int sample = 0; sample < 4; sample++)
+            if (Observe(21)) throw new InvalidDataException("盗罐短暂卡住触发了重新定位。");
+        if (Observe(21, moving: false) || Observe(21, elapsed: 10000) ||
+            progress.NeedsRecovery(21, now += 10000, false))
+            throw new InvalidDataException("停止移动或定位中断被计入盗罐卡住时间。");
+        if (Observe()) throw new InvalidDataException("盗罐接近目标时触发了重新定位。");
+        for (int sample = 0; sample < 4; sample++)
+            if (Observe()) throw new InvalidDataException("盗罐移动取得进展后未清空累计卡住时间。");
+        if (!Observe() || progress.Retries != 1) throw new InvalidDataException("盗罐首次重新定位未按时触发。");
+
+        for (int attempt = 2; attempt <= 3; attempt++)
+        {
+            if (progress.NeedsRecovery(20, now, false)) throw new InvalidDataException("重新定位未建立新的进度基准。");
+            for (int sample = 0; sample < 11; sample++)
+                if (Observe()) throw new InvalidDataException("盗罐重新定位后未等待满六秒就再次判定卡住。");
+            if (!Observe() || progress.Retries != attempt)
+                throw new InvalidDataException("盗罐未在同一节点累计重试次数以终止第三次恢复。");
+        }
+        if (progress.NeedsRecovery(14, now + 100, false) || progress.Retries != 0)
+            throw new InvalidDataException("越过前一处障碍后沿用了之前的重试次数。");
+        if (new SoloMovementProgress().Retries != 0) throw new InvalidDataException("盗罐新节点沿用了上个节点的重试次数。");
+        Console.WriteLine("Solo movement pauses, progress and per-waypoint retry accounting passed.");
+    }
+
+    private static void VerifyWeatherMinimap(string bundled)
+    {
+        var path = Path.Combine(bundled, "Assets/Map/Teyvat", PotMinimapPatch.FileName);
+        using var archive = System.IO.Compression.ZipFile.OpenRead(path);
+        using var index = archive.GetEntry(PotMinimapPatch.IndexName)!.Open();
+        var patches = System.Text.Json.JsonSerializer.Deserialize<PotMinimapPatch[]>(index)!;
+        using var maps = new PotMinimapWeather(bundled);
+        var snow = new WorldPoint(2776, 9427);
+        using var baseFrame = Frame("City_6104", snow, 0.55);
+        using var weather = Frame("City_6104", snow, 0.55, weatherEffect: true);
+        using var floor = Frame("LayeredMap_39_-1", snow, 0.70, weatherEffect: true);
+        using var blank = new Mat(240, 320, MatType.CV_8UC3, Scalar.All(190));
+        var previous = new WorldPoint(snow.X + 7, snow.Y - 8);
+        if (maps.Observe(baseFrame, previous, 0.55, 0, 18, 0) != null ||
+            maps.Observe(weather, previous, 0.55, 0, 18, 90) != null ||
+            !Fits(maps.Observe(weather, previous, 0.55, 0, 18, 190), snow) ||
+            maps.Find(weather, new WorldPoint(snow.X + 42, snow.Y), [0.55], 0, 12) != null ||
+            maps.Find(blank, snow, [0.55], 0, 18) != null)
+            throw new InvalidDataException("天气定位双帧、亮度补偿或安全移动范围异常。");
+        if (maps.Observe(floor, previous, 0.70, 0, 18, 380) != null ||
+            !Fits(maps.Observe(floor, previous, 0.70, 0, 18, 570), snow, "LayeredMap_39_-1"))
+            throw new InvalidDataException("盗罐分层缩放定位异常。");
+        maps.Interrupt();
+        var outside = new WorldPoint(2798, 9460);
+        using var street = Frame("MapBack_07", outside, 5.0 / 3);
+        if (maps.Observe(street, new(2791, 9457), 0.55, 0, 28, 250) != null ||
+            !Fits(maps.Observe(street, new(2791, 9457), 0.55, 0, 28, 500), outside, "MapBack_07") ||
+            !maps.Plausible(street, outside, 5.0 / 3, 0))
+            throw new InvalidDataException("城外地图切换未获得连续可信坐标。");
+        var edge = new WorldPoint(3049, 9372);
+        using var boundary = Frame("MapBack_07", edge, 5.0 / 3);
+        if (!Fits(maps.Find(boundary, new(3045, 9371), [5.0 / 3], 0, 12), edge, "MapBack_07") ||
+            maps.Find(blank, edge, [5.0 / 3], 0, 28) != null)
+            throw new InvalidDataException("城西南地图边界定位异常。");
+        using var crossing = new PotMinimapWeather(bundled);
+        var cityPoint = new WorldPoint(2730, 9487);
+        var streetPoint = new WorldPoint(2731, 9487);
+        using var cityCrossing = Frame("City_6104", cityPoint, 0.55);
+        using var streetCrossing = Frame("MapBack_07", streetPoint, 0.55);
+        if (crossing.Observe(cityCrossing, cityPoint, 0.55, 0, 12, 0) != null ||
+            !Fits(crossing.Observe(cityCrossing, cityPoint, 0.55, 0, 12, 190), cityPoint, "City_6104") ||
+            !Fits(crossing.Observe(streetCrossing, cityPoint, 0.55, 0, 12, 280), streetPoint, "MapBack_07") ||
+            !Fits(crossing.Observe(cityCrossing, streetPoint, 0.55, 0, 12, 370), cityPoint, "City_6104"))
+            throw new InvalidDataException("同一地表的城市和城外地图交替时丢失了连续定位。");
+        // Simulate three moving co-op badges. Fully hidden arrow frames
+        // must yield no heading. Map fixes remain independent of the centre.
+        int locations = 0, headings = 0, rejected = 0;
+        var center = new Point(SeatVision.MiniMap.X + SeatVision.MiniMap.Width / 2,
+                               SeatVision.MiniMap.Y + SeatVision.MiniMap.Height / 2);
+        for (int step = 0; step < 48; step++)
+        {
+            using var scene = cityCrossing.Clone();
+            var angle = step * 15;
+            var (sn, cs) = Math.SinCos(angle * Math.PI / 180);
+            Point Tip(double x, double y) => new(center.X + (int)Math.Round(x * cs - y * sn),
+                center.Y + (int)Math.Round(x * sn + y * cs));
+            Cv2.FillPoly(scene, new[] { new[] { Tip(11,0), Tip(-8,8), Tip(-5,0), Tip(-8,-8) } },
+                new Scalar(255, 225, 25));
+            for (int j = 0; j < 3; ++j)
+            {
+                double phase = (step + j * 16) * Math.Tau / 48;
+                int radius = j == 0 && step >= 24 ? (step - 24) * 2 - 24 : 29 + j * 17;
+                var at = new Point(center.X + (int)Math.Round(radius * Math.Cos(phase)),
+                    center.Y + (int)Math.Round(radius * Math.Sin(phase)));
+                Cv2.Circle(scene, at, 11, new Scalar(62, 226, 48), -1);
+                Cv2.PutText(scene, $"{j + 2}P", new Point(at.X - 8, at.Y + 4),
+                    HersheyFonts.HersheySimplex, .4, Scalar.White, 1);
+            }
+            var fix = maps.Find(scene, cityPoint, [0.55], 0, 12);
+            if (fix != null && !Fits(fix, cityPoint)) throw new InvalidDataException("队友标记造成地图误定位");
+            if (fix != null) ++locations;
+            if (SeatArrow.Heading(scene) is double h)
+            {
+                if (Math.Abs(SeatVision.AngleDifference(angle, h)) > 15 || step == 36)
+                    throw new InvalidDataException("队友标记被误读为玩家方向");
+                ++headings;
+            }
+            else if (step >= 24) ++rejected;
+        }
+        Console.WriteLine($"Moving 2P/3P/4P overlays: map {locations}/48, heading {headings}/48, rejected while crossing {rejected}/24.");
+        if (locations < 44 || headings < 22 || rejected < 1)
+            throw new InvalidDataException("队友标记遮挡回归失败");
+        var random = new Random(4050);
+        int accepted = 0;
+        var veil = new Scalar(226, 204, 177);
+        using var fog = new Mat(baseFrame.Rows, 1, baseFrame.Type(), veil);
+        for (int i = 0; i < 40; i++)
+        {
+            using var sample = baseFrame.Clone();
+            double strength = 1 - Math.Abs(i - 20) / 20.0;
+            double phase = random.NextDouble() * Math.Tau;
+            for (int x = 0; x < sample.Width; x++)
+            {
+                using var column = sample.Col(x);
+                double alpha = strength * (0.74 + 0.25 * Math.Cos(phase + x * 0.032));
+                Cv2.AddWeighted(column, 1 - alpha, fog, alpha, 0, column);
+            }
+            var result = maps.Find(sample, previous, [0.55], 0, 18);
+            if (result == null) continue;
+            if (!Fits(result, snow) || maps.Plausible(sample, new WorldPoint(snow.X + 6, snow.Y - 3), 0.55, 0))
+                throw new InvalidDataException("雪雾遮挡导致定位漂移。");
+            accepted++;
+        }
+        blank.SetTo(veil);
+        if (accepted < 24 || maps.Observe(blank, previous, 0.55, 0, 18, 400) != null || maps.CanTryFeatures ||
+            maps.Observe(baseFrame, previous, 0.55, 0, 18, 600) != null ||
+            !Fits(maps.Observe(weather, previous, 0.55, 0, 18, 800), snow))
+            throw new InvalidDataException("雪雾完全遮挡或消退后的双帧恢复异常。");
+        Console.WriteLine($"Pot minimap layer zoom and reacquisition passed. Simulated moving veil: {accepted}/40 located within 2, no false fixes.");
+
+        static bool Fits(PotMinimapWeather.Match? hit, WorldPoint at, string? layer = null) =>
+            hit is { } fix && fix.Point.DistanceTo(at) <= 2 && (layer == null || fix.Layer == layer);
+
+        Mat Frame(string layer, WorldPoint at, double scale, bool weatherEffect = false)
+        {
+            const int side = 156;
+            var source = patches.Single(p => p.Layer == layer);
+            using var data = new MemoryStream();
+            using (var stream = archive.GetEntry(source.Image)!.Open()) stream.CopyTo(data);
+            using var image = Cv2.ImDecode(data.ToArray(), ImreadModes.Grayscale);
+            int width = (int)Math.Round(side * scale * source.ScaleX);
+            int height = (int)Math.Round(side * scale * source.ScaleY);
+            int x = (int)Math.Round((source.Left - at.X) * source.ScaleX - width / 2.0);
+            int y = (int)Math.Round((source.Top - at.Y) * source.ScaleY - height / 2.0);
+            using var padded = new Mat();
+            Cv2.CopyMakeBorder(image, padded, 0, 0, 8, 0, BorderTypes.Replicate);
+            using var patch = new Mat(padded, new Rect(x + 8, y, width, height));
+            using var gray = new Mat();
+            Cv2.Resize(patch, gray, new Size(side, side), interpolation: InterpolationFlags.Cubic);
+            if (weatherEffect)
+            {
+                gray.ConvertTo(gray, -1, 0.61, 38);
+                for (int row = 0; row < gray.Height; row++)
+                {
+                    using var line = gray.Row(row);
+                    Cv2.Add(line, Scalar.All(row / 3), line);
+                }
+            }
+            var frame = new Mat(240, 320, MatType.CV_8UC3, Scalar.Black);
+            var mini = SeatVision.MiniMap;
+            var rectangle = new Rect(mini.X + (mini.Width - side) / 2, mini.Y + (mini.Height - side) / 2, side, side);
+            using var destination = new Mat(frame, rectangle);
+            Cv2.CvtColor(gray, destination, ColorConversionCodes.GRAY2BGR);
+            Cv2.Circle(destination, new Point(side / 2, side / 2), 9, new Scalar(248, 104, 20), -1);
+            if (weatherEffect) Cv2.Circle(destination, new Point(45, 56), 4, Scalar.White, -1);
+            return frame;
+        }
+    }
+
     private static void VerifyCommands()
     {
         var commands = SeatRoute.Compile(";万叶 keydown(E),wait(0.47),keyup(E),attack(0.2);琴 click(middle);wait(0.5)", "万叶");
         if (commands is not [{ Name: "keydown", Key: "E" }, { Name: "wait", A: 470 }, { Name: "keyup", Key: "E" },
             { Name: "attack", A: 200 }, { Name: "wait", A: 500 }])
             throw new InvalidDataException("角色动作脚本的分支选择或顺序错误。");
+
+        foreach (var duration in new[] { "0.47", "0.8" })
+        {
+            var script = $"万叶 attack(0.02),keydown(E),keydown(S),wait({duration}),keyup(E),attack(0.2),keyup(S);wait(0.5)";
+            var raw = SeatRoute.Compile(script, "枫原万叶");
+            SeatCommand[] cycle = [new("click", "left"), new("wait", A: 200 - ScriptClickMs)];
+            SeatCommand[] expected = [.. cycle, new("keydown", "E"), new("keydown", "S"),
+                new("wait", A: duration == "0.47" ? 470 : 800), new("keyup", "E"),
+                .. cycle, .. cycle, new("keyup", "S"), new("wait", A: 500)];
+            if (!PotCommands(raw).SequenceEqual(expected) ||
+                !PotCommands(raw[1..]).SequenceEqual(expected[2..]) ||
+                PotCommands(SeatRoute.Compile(script, "琴")) is not [{ Name: "wait", A: 500 }] ||
+                raw[0] != new SeatCommand("attack", A: 20))
+                throw new InvalidDataException("盗罐普攻节拍、万叶战技时长或角色过滤错误。");
+        }
 
         const string mixed = "万叶 keydown(E);当前角色 wait(0.1);枫原万叶 keyup(E);通用角色 wait(0.2);琴 click(middle)";
         if (SeatRoute.Compile(mixed, "枫原万叶") is not [{ Name: "keydown" }, { A: 100 }, { Name: "keyup" }, { A: 200 }] ||
@@ -304,56 +1013,195 @@ internal sealed partial class SeatNavigation
 
     private static void VerifyHeading()
     {
+        var fix = new SeatRetry();
+        if (fix.Confirm(new(10, 10), null, 0) || fix.Confirm(new(14, 10), null, 100) ||
+            !fix.Confirm(new(14, 10), null, 200) || fix.Confirm(new(14, 10), 73, 300) ||
+            fix.Confirm(new(14, 10), 285, 400) || fix.Confirm(new(14, 10), 73, 500) ||
+            !fix.Confirm(new(14.1, 10), 73, 600))
+            throw new InvalidDataException("定位重试未拒绝单帧坐标跳变或朝向冲突。");
+        fix.Miss();
+        if (fix.Confirm(new(14, 10), 73, 700) || fix.Confirm(new(14, 10), 73, 1700) ||
+            fix.Confirm(new(14, 10), 359, 1800) || !fix.Confirm(new(14, 10), 2, 1900))
+            throw new InvalidDataException("定位丢失后复用了旧帧或错误处理跨零朝向。");
+        var lane = new PlatformLeg(new(5321.3, -2399.5), new(5319.3515625, -2330.076171875));
+        if (lane.SideStep(new(5319, -2362.8), 275, SeatMotion.Normal, 0) != null ||
+            lane.SideStep(new(5318.2, -2357.3), 275, SeatMotion.Normal, 700) != null ||
+            lane.SideStep(new(5318.2, -2352.7), 275, SeatMotion.Normal, 1433) != "A" ||
+            lane.SideStep(new(5317.4, -2347.2), 275, SeatMotion.Normal, 2139) != null ||
+            lane.SideStep(new(5317.4, -2342.5), null, SeatMotion.Normal, 2867) != null ||
+            lane.SideStep(new(5316.6, -2331.6), 270, SeatMotion.Normal, 4303) != null ||
+            lane.SideStep(new(5316.6, -2331.6), 270, SeatMotion.Climbing, 4440) != null)
+            throw new InvalidDataException("权杖厅末段未按实际横向偏移提前回到路线。");
+        var otherSide = new PlatformLeg(new(0, 0), new(0, 69));
+        if (otherSide.SideStep(new(2, 23), 270, SeatMotion.Normal, 0) != null ||
+            otherSide.SideStep(new(2, 24), 270, SeatMotion.Normal, 50) != null ||
+            otherSide.SideStep(new(2, 25), 270, SeatMotion.Normal, 100) != "D" ||
+            otherSide.SideStep(new(2, 37), 225, SeatMotion.Normal, 1300) != null ||
+            otherSide.SideStep(new(-2, 38), 270, SeatMotion.Normal, 1440) != null ||
+            otherSide.SideStep(new(2, 39), 270, SeatMotion.Normal, 1550) != null)
+            throw new InvalidDataException("平台横移方向、瞬时抖动或换侧确认异常。");
+        if (MeasuredAxis(new(0, 0), new(0, 3), 270, -90, 15) != 360 ||
+            MeasuredAxis(new(0, 0), new(0, 3), 170, -90, 15) != 15 ||
+            MeasuredAxis(new(0, 0), new(0, 1), 270, -90, 15) != 15)
+            throw new InvalidDataException("短线组合键方向推算与位移不符。");
+        var rail = PotLane.Find(8, new(2666.6, 9454.2), new(2665.95, 9440.75));
+        var pillar = PotLane.Find(27, new(2694.07, 9368.52), new(2699.66, 9327.01));
+        if (rail == null || pillar == null ||
+            PotLane.Find(8, new(2662, 9454), new(2665.95, 9440.75)) != null ||
+            PotLane.Find(8, new(2666.6, 9454.2), new(2668, 9440.75)) != null ||
+            rail.Aim(new(2662.4, 9447.5), out bool offRail).X <= 2663 || !offRail ||
+            pillar.Aim(new(2689.5, 9365.5), out bool offPillar).X <= 2692 || !offPillar ||
+            rail.Aim(new(2664.5, 9447.5), out bool spurious).Y >= 9447.5 || spurious ||
+            rail.Aim(new(2665, 9441), out _) != new WorldPoint(2665.95, 9440.75))
+            throw new InvalidDataException("城东通行线偏离、终点或路线边界判定异常。");
+        WorldPoint doorIn = new(2966.94, 9402.73), doorOut = new(2972.59, 9400.14);
+        if (!DoorJumpAligned(doorIn, doorOut, new(2969, 9400), 190) ||
+            DoorJumpAligned(doorIn, doorOut, new(2969, 9400), 95) ||
+            DoorJumpAligned(doorIn, doorOut, doorIn, null))
+            throw new InvalidDataException("门口起跳方向与实际移动方向不符。");
+        var walkway = new PlatformLeg(new(0, 0), new(0, 30));
+        if (walkway.CorridorHeading(new(1.8, 10)) <= -90 || walkway.CorridorHeading(new(-1.8, 10)) >= -90)
+            throw new InvalidDataException("平台横向修正方向错误。");
+        WorldPoint hallGoal = new(5346.17, -2400.41);
+        if (!TryPlatformAxis(new(5348.6, -2419), new(5347.1, -2419), hallGoal, 0) ||
+            TryPlatformAxis(new(5348.6, -2419), new(5348.6, -2417.4), hallGoal, 275) ||
+            TryPlatformAxis(new(5348.6, -2419), new(5347.1, -2419), hallGoal, 95))
+            throw new InvalidDataException("落地首段偏航或箭头冲突判定不正确。");
+        var edge = new PlatformLeg(new(5349.4, -2420.6), new(5346.1669921875, -2400.4140625));
+        if (!edge.OnPlatform(new(5347.1, -2418.2), 280, SeatMotion.Normal) ||
+            !edge.OnPlatform(new(5347.8, -2415.1), 265, SeatMotion.Normal) ||
+            !edge.OnPlatform(new(5348.6, -2411.2), 250, SeatMotion.Normal) ||
+            edge.OnPlatform(new(5350.2, -2408.1), 240, SeatMotion.Normal))
+            throw new InvalidDataException("权杖厅落地后持续偏航未在跌落前停止。");
+        var wall = new PlatformLeg(new(5345.5, -2399.5), new(5319.0, -2399.7));
+        if (!wall.OnPlatform(new(5341.6, -2399.5), 0, SeatMotion.Climbing) ||
+            wall.OnPlatform(new(5341.6, -2399.5), 0, SeatMotion.Climbing))
+            throw new InvalidDataException("权杖厅平台持续攀墙时未停止。");
+        var safe = new PlatformLeg(new(5349.4, -2420.6), new(5346.1669921875, -2400.4140625));
+        if (!safe.OnPlatform(new(5348.6, -2415.1), 280, SeatMotion.Normal) ||
+            !safe.OnPlatform(new(5347.8, -2409.0), null, SeatMotion.Normal) ||
+            !safe.OnPlatform(new(5346.8, -2402.0), 275, SeatMotion.Normal))
+            throw new InvalidDataException("权杖厅正常通过平台被误拦截。");
+        using var marker = new Mat(160, 205, MatType.CV_8UC3, Scalar.Black);
+        if (SeatArrow.Heading(marker) != null)
+            throw new InvalidDataException("空白小地图被误认为角色箭头。");
+        for (int direction = 0; direction < 360; direction += 15)
+        {
+            marker.SetTo(Scalar.Black);
+            var (sin, cos) = Math.SinCos(direction * Math.PI / 180);
+            Point Vertex(double u, double v) => new((int)Math.Round(167.5 + u * cos - v * sin),
+                (int)Math.Round(124.5 + u * sin + v * cos));
+            Point[] polygon = [Vertex(11, 0), Vertex(-9, 10), Vertex(-5, 0), Vertex(-9, -10)];
+            Cv2.FillPoly(marker, new[] { polygon }, new Scalar(250, 220, 25));
+            if (SeatArrow.Heading(marker) is not double measured ||
+                Math.Abs(SeatVision.AngleDifference(direction, measured)) > 5)
+                throw new InvalidDataException($"小地图角色箭头方向错误 {direction}°。");
+        }
         var start = new WorldPoint(-3393.31, -3555.81);
         var end = new WorldPoint(-3391.99, -3550.19);
         var diff = SeatVision.AngleDifference(TargetHeading(start, end), 173);
         if (DirectionKeys(diff) != ("D", null) || DirectionKeys(-90) != ("A", null) ||
             DirectionKeys(-180) != ("S", null) || DirectionKeys(-45) != ("W", "A"))
             throw new InvalidDataException("镜头固定时的相对移动方向错误。");
-        var frozen = new CameraTurn();
-        double initial = 2.4;
-        for (int i = 1; i <= 6; ++i)
-        {
-            frozen.Plan(173, diff, initial);
-            frozen.Observe(173, ref initial);
-            if (frozen.Stalled != (i == 6)) throw new InvalidDataException("镜头不响应判定错误。");
-        }
-        const int size = 212;
-        var pixels = new Vec3b[size * size];
-        Array.Fill(pixels, new Vec3b(110, 110, 110));
-        if (SeatVision.ConeDirection(pixels, size, size) is not null)
-            throw new InvalidDataException("朝向识别接收了与摄像机无关的纯色图像。");
-        foreach (var heading in new[] { 0, 65, 80, 85, 125, 173, 179, 195, 210, 257, 278, 355 })
-        {
-            for (int y = 0; y < size; y++)
-                for (int x = 0; x < size; x++)
-                {
-                    var angle = Math.Atan2(y - size / 2, x - size / 2) * 180 / Math.PI;
-                    var radius = double.Hypot(x - size / 2, y - size / 2);
-                    var light = Math.Abs(SeatVision.AngleDifference(angle, heading)) <= 45
-                        ? Math.Max(0, (118 - 1.43 * radius) / 255) : 0;
-                    byte Shade(int value) => (byte)(value + light * (255 - value));
-                    pixels[y * size + x] = x > size / 2 + 14
-                        ? new Vec3b(Shade(132), Shade(117), Shade(51))
-                        : new Vec3b(Shade(91), Shade(165), Shade(180));
-                }
-            if (SeatVision.ConeDirection(pixels, size, size) is not { } result || Math.Abs(SeatVision.AngleDifference(heading, result)) > 3)
-                throw new InvalidDataException($"离线朝向识别未定位到 {heading}°。");
-        }
-        foreach (var sensitivity in new[] { 1.2, 2.4, 5, 10 })
-        {
-            var turn = new CameraTurn();
-            double units = 2.4, current = 173;
-            for (int attempt = 0; attempt < 16; ++attempt)
-            {
-                double difference = SeatVision.AngleDifference(-103, current);
-                if (Math.Abs(difference) < 7) break;
-                current = Math.IEEERemainder(current + turn.Plan(current, difference, units) / sensitivity, 360);
-                turn.Observe(current, ref units);
-            }
-            if (Math.Abs(SeatVision.AngleDifference(-103, current)) >= 7)
-                throw new InvalidDataException("踏鞴砂传送后未能根据实际转角对准下一节点。");
-        }
+        if (TravelDirection(-114, 8, 3, -90) != -90 || TravelDirection(-127, 4, 3, -90) != -90 ||
+            TravelDirection(-127, 12, 3, -90) != -135 || TravelDirection(-180, 3.1, 3, 0) != -180)
+            throw new InvalidDataException("固定镜头移动键未按到达范围保持或切换。");
+        var path = new SeatWaypoint(1, start, "path", "dash", "", "", 0, []);
+        var next = path with { Id = 2, Point = new WorldPoint(start.X - 10, start.Y) };
+        if (!CanCarryForward(path, next, start, 0) || CanCarryForward(path, next, start, null) ||
+            CanCarryForward(path, next, start, 90) || CanCarryForward(path with { SyncPoint = "fight_1" }, next, start, 0) ||
+            !CanCarryForward(path with { Action = "combat_script" }, next, start, 0) ||
+            CanCarryForward(path with { Action = "combat_script", Commands = [new("attack")] }, next, start, 0) ||
+            CanCarryForward(path with { Type = "target" }, next, start, 0) ||
+            CanCarryForward(path, next with { Type = "teleport" }, start, 0) ||
+            CanCarryForward(path, null, start, 0))
+            throw new InvalidDataException("连续移动跨越了转向、动作或同步边界。");
+        if (!JumpAligned(-15, 6) || JumpAligned(15, 18) || JumpAligned(60, 2) || JumpAligned(175, 6))
+            throw new InvalidDataException("跳跃段未区分临近崖壁的小偏差和真正偏航。");
+        var leg = new StraightLeg(new(30, 0), new(0, 0), 0, 0);
+        if (!leg.OnCourse(new(29, 0), 20) || !leg.OnCourse(new(25, 1), 700) ||
+            !leg.OnCourse(new(24, 3), 800) || leg.OnCourse(new(23, 3), 820) ||
+            new StraightLeg(new(30, 0), new(0, 0), 0, 0).OnCourse(new(30, 0), 1100))
+            throw new InvalidDataException("直行偏离或停滞后未复核朝向。");
+        // Route 08, node 6: camera read 243 degrees on a 25-degree run.
+        var course = new ForwardCourse(new(2671.76, 9461.88));
+        if (course.Aligned(new(2735.1, 9488.1), 0, 25) ||
+            !course.Aligned(new(2731, 9487), 680, 25) ||
+            course.Aligned(new(2731, 9487), 700, 243) ||
+            course.Aligned(new(2731, 9487), 720, null) ||
+            course.Aligned(new(2731, 9487), 1100, 25) ||
+            course.Aligned(new(2735, 9488), 1200, 25))
+            throw new InvalidDataException("箭头与连续位移未能区分直行、逆行或失效方向。");
+        course.Reset();
+        if (course.Aligned(new(2731, 9487), 1300, 25) ||
+            !PreciseApproach(path with { Type = "target", SyncPoint = "fight_1" }, null) ||
+            !PreciseApproach(path, next with { Mode = "walk" }) || PreciseApproach(path, next))
+            throw new InvalidDataException("移动中断后沿用旧方向或错误缩小途经点范围。");
+        var city = new PotMinimapWeather.Match(new(2735.1, 9488.1), 0.55, 0, "City_6104", 0.702);
+        var street = city with { Layer = "MapBack_07", Point = new(2735, 9488), Score = 0.693 };
+        var lower = city with { Layer = "LayeredMap_39_-1", Point = new(2734.7, 9488.8), Score = 0.711 };
+        if (PotMinimapWeather.SurfaceConsensus([city, street, lower], lower) != city ||
+            PotMinimapWeather.SurfaceConsensus([city, lower], lower) != null ||
+            PotMinimapWeather.SurfaceConsensus([city, street, lower with { Point = new(2731, 9488) }], city) != null ||
+            PotMinimapWeather.SurfaceConsensus([city, street, lower], lower with { Score = 0.93 }) != null)
+            throw new InvalidDataException("城内地表定位未核实双图一致性或竞争图层。");
+        var stairs = new PlatformLeg(new(2666, 9441), new(2648.26, 9458));
+        var doorway = new PlatformLeg(new(2664.83, 9456.67), new(2686.36, 9446.03));
+        if (stairs.SideStep(new(2657.8, 9446.7), 325, SeatMotion.Normal, 100, 1.1) != null ||
+            stairs.SideStep(new(2657.3, 9446.9), 325, SeatMotion.Normal, 210, 1.1) != "A" ||
+            doorway.ReturnSide(new(2669.5, 9453.5), 165) != "D" ||
+            doorway.ReturnSide(new(2669.5, 9453.5), 330) != null ||
+            !PreciseApproach(path, next with { Mode = "fly" }))
+            throw new InvalidDataException("08 线楼梯纠偏或门前起飞复位方向错误。");
+        var origin = new WorldPoint(13979.16, 470.81);
+        var target = new WorldPoint(13982.29, 463.10);
+        var landed = new WorldPoint(13983.23, 462.88);
+        var transform = new TransformProgress(origin, target);
+        if (transform.Stable(origin, 0, 650) || transform.Stable(origin, 200, 650) ||
+            transform.Stable(null, 500, 650) || transform.Stable(origin, 700, 650) ||
+            transform.Stable(origin, 850, 650) || !transform.Stable(origin, 1400, 650) ||
+            transform.AtTarget(origin, true, false) || transform.AtTarget(origin, false, true) ||
+            transform.Stable(landed, 1500, 130) || !transform.Stable(landed, 1700, 130) ||
+            !transform.AtTarget(landed, false, false) || !transform.AtTarget(landed, true, false) ||
+            transform.AtTarget(landed, false, true))
+            throw new InvalidDataException("传送稳定、附身位移或动作栏交叉验证错误。");
+        var post = new PlatformLeg(new(5319.03, -2399.66), new(5319.35, -2330.08));
+        if (post.SideStep(new(5320.5, -2395.6), 270, SeatMotion.Normal, 100, 1.25) != null ||
+            post.SideStep(new(5320.5, -2389.3), 265, SeatMotion.Normal, 800, 1.25) != "D")
+            throw new InvalidDataException("长廊偏移未在柱脚前纠正。");
+        var backToLane = new PlatformLeg(new(5319.03, -2399.66), new(5319.35, -2330.08));
+        if (!backToLane.OnPlatform(new(5321.3, -2374.5), 305, SeatMotion.Normal) ||
+            !backToLane.OnPlatform(new(5321.3, -2374.5), 305, SeatMotion.Normal) ||
+            backToLane.OnPlatform(new(5322.3, -2374.5), 230, SeatMotion.Normal))
+            throw new InvalidDataException("长廊回中与向外偏离判定错误。");
+        var leftPost = new PlatformLeg(new(5319.03, -2399.66), new(5319.35, -2330.08));
+        if (!leftPost.OnPlatform(new(5318.2, -2379.2), 275, SeatMotion.Normal) ||
+            !leftPost.OnPlatform(new(5317.4, -2374.5), 275, SeatMotion.Normal) ||
+            leftPost.SideStep(new(5317.4, -2374.5), 275, SeatMotion.Normal, 100, 0.95) != null ||
+            leftPost.SideStep(new(5317.4, -2373.7), 275, SeatMotion.Normal, 260, 0.95) != "A")
+            throw new InvalidDataException("长廊左侧偏移误停或未纠正。");
+        var hallTurn = new ArrowReference();
+        hallTurn.Reset(345);
+        if (hallTurn.Plan(-68, hall: true) != -724 || hallTurn.Plan(-68, hall: true) != 0 ||
+            !TryPlatformAxis(new(5344.7, -2401.8), new(5343.9, -2400.3), new(5319.03, -2399.66), 320))
+            throw new InvalidDataException("权杖厅第六点偏航未确认或重复转向。");
+        var bearing = new ArrowReference();
+        bearing.Reset(260);
+        var jump = TargetHeading(new(2428.1, 9238.9), new(2436.29, 9253.18));
+        if (bearing.Plan(SeatVision.AngleDifference(jump, 260)) >= 0 || !bearing.NeedsConfirmation ||
+            bearing.Plan(-20) != 0 || bearing.Observe(new(20, 0), 245, 0) ||
+            bearing.Observe(new(20, 0), 245, 200) || bearing.Plan(-15) != 0 ||
+            bearing.Observe(new(17, 0), 245, 400) || bearing.Plan(180) != 0)
+            throw new InvalidDataException("09 跳跃点在原地或位移冲突时重复转向。");
+        bearing.Interrupt();
+        if (bearing.Observe(new(20, 0), 355, 500) || !bearing.Observe(new(17, 0), 0, 650) ||
+            bearing.NeedsConfirmation || bearing.Forward != 0 || bearing.Plan(90) == 0)
+            throw new InvalidDataException("连续位移与跨零箭头未确认新的前进方向。");
+        bearing.Reset();
+        if (bearing.Forward != null || bearing.Plan(90) != 0 ||
+            bearing.Observe(new(17, 0), 0, 1000) || bearing.Observe(new(17, 0), null, 1150) ||
+            bearing.Observe(new(14, 0), 0, 1250) || bearing.Observe(new(11, 0), 180, 1400))
+            throw new InvalidDataException("传送后、箭头缺失或方向突变时使用了旧方向。");
     }
 
     private static void VerifyMapProjection(string bgiRoot)
@@ -388,7 +1236,6 @@ internal sealed partial class SeatNavigation
             ("MapBack_1", 7168, 6144, new WorldPoint(5384, -2456)),
             ("MapBack_3", 8, -1016, new WorldPoint(-3394, -3555)),
             ("MapBack_07", 9216, 11264, new WorldPoint(2764, 9454)),
-            ("MapBack_2", 2318, 5120, new WorldPoint(-256, 629)),
         };
         using var vision = new SeatVision(bgiRoot);
         using var frame = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);

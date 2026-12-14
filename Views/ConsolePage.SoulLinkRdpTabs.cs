@@ -315,7 +315,7 @@ public partial class ConsolePage
         var tab=new NativeTab(account.Id,row,account,target,surface) { BackgroundStartup = startupPrepared };
         if (module != null && (!ReferenceEquals(module, SoulLinkRdpModule.Active) ||
             (tab.ModuleConnection = module.RegisterConnection(() => RetireNativeTabAsync(tab))) == null))
-            return "SoulLink RDP 模块已停用或正在更新，请稍后重试。";
+            return "SoulLink RDP 原生组件不可用，请重新打开远程控制。";
         _nativeTabs.Add(account.Id,tab);
         NativeRdpTabHost.Children.Add(surface);
         NativeManualPointerGesture.BindTileSelection(surface,

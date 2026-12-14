@@ -1,0 +1,22 @@
+<Project>
+  <PropertyGroup Condition="'$(SoulLinkBuiltinRdpPayload)' == ''">
+    <SoulLinkBuiltinRdpPayload>$(SOULLINK_BUILTIN_RDP_PAYLOAD)</SoulLinkBuiltinRdpPayload>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="Plugins\SoulLinkRdp\SoulLinkRdpPlugin.cs" />
+    <Compile Include="tools\updater\InstallLayout.cs" Link="Services\InstallLayout.cs" />
+  </ItemGroup>
+  <!-- The release inputs retain their repository and author signatures. Only the
+       native files are extracted by the installed host. -->
+  <ItemGroup Condition="'$(SoulLinkBuiltinRdpPayload)' != ''">
+    <EmbeddedResource Include="$(SoulLinkBuiltinRdpPayload)\offer.json"
+                      LogicalName="SoulLink.BuiltinRdp.offer.json" />
+    <EmbeddedResource Include="$(SoulLinkBuiltinRdpPayload)\package.zip"
+                      LogicalName="SoulLink.BuiltinRdp.package.zip" />
+  </ItemGroup>
+  <Target Name="RequireBuiltinRdpReleaseInputs" BeforeTargets="PrepareForBuild"
+          Condition="'$(SoulLinkBuiltinRdpPayload)' != '' or ('$(PublishSingleFile)' == 'true' and '$(SoulLinkDesktopFlavor)' == 'Public')">
+    <Error Condition="'$(SoulLinkBuiltinRdpPayload)' == '' or !Exists('$(SoulLinkBuiltinRdpPayload)\offer.json') or !Exists('$(SoulLinkBuiltinRdpPayload)\package.zip')"
+           Text="SoulLinkBuiltinRdpPayload must contain the signed offer.json and its matching package.zip." />
+  </Target>
+</Project>

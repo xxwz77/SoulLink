@@ -11,12 +11,26 @@ using WinRT;
 
 namespace SoulLink.CoopSeat;
 
+internal sealed class WindowCaptureFailure : InvalidOperationException
+{
+    public WindowCaptureFailure(string stage, Exception? cause = null, bool retryable = true) : base(stage, cause)
+    {
+        if (cause is not null) HResult = cause.HResult;
+        Retryable = retryable;
+    }
+
+    public bool Retryable { get; }
+    public string Detail => InnerException == null
+        ? $"{Message} · Windows {Environment.OSVersion.Version.Build}"
+        : $"{Message} · 0x{HResult:X8} · Windows {Environment.OSVersion.Version.Build}";
+}
+
 internal sealed class WindowCapture : IDisposable
 {
     private readonly object _frameGate = new();
     private readonly object _copyGate = new();
     private readonly AutoResetEvent _frameReady = new(false);
-    private readonly GraphicsCaptureItem _item;
+    private readonly GraphicsCaptureItem? _item;
     private ID3D11Device? _device;
     private ID3D11DeviceContext? _context;
     private IDirect3DDevice? _winrtDevice;
@@ -30,16 +44,24 @@ internal sealed class WindowCapture : IDisposable
     private Size _currentSize;
     private long _currentReceived;
     private bool _closed;
+    private WindowCaptureFailure? _frameFailure;
+    private bool _watchingClosure;
+    private bool _watchingFrames;
     private bool _disposed;
 
     public WindowCapture(nint window)
     {
-        if (!GraphicsCaptureSession.IsSupported())
-            throw new InvalidOperationException("当前 Windows 会话不支持游戏窗口捕获。");
-        _item = GraphicsCaptureItem.TryCreateFromWindowId(new Windows.UI.WindowId((ulong)window))
-            ?? throw new InvalidOperationException("无法建立原神窗口捕获。");
+        var stage = "检查 Windows 窗口采集支持";
         try
         {
+            if (!OperatingSystem.IsWindowsVersionAtLeast(10, 0, 18362))
+                throw new WindowCaptureFailure("原神窗口采集需要 Windows 10 1903 或更新版本", retryable: false);
+            if (!GraphicsCaptureSession.IsSupported())
+                throw new WindowCaptureFailure("当前 Windows 会话不支持游戏窗口采集", retryable: false);
+            stage = "创建目标窗口采集对象（HWND）";
+            var item = _item = CreateForWindow(window);
+
+            stage = "初始化 D3D11 采集设备";
             var result = D3D11.D3D11CreateDevice(0, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
                 [FeatureLevel.Level_11_0], out _device, out _, out _context);
             if (result.Failure)
@@ -47,23 +69,56 @@ internal sealed class WindowCapture : IDisposable
                     [FeatureLevel.Level_11_0], out _device, out _, out _context);
             result.CheckError();
 
+            stage = "创建 WinRT 采集设备";
             using var dxgi = _device!.QueryInterface<IDXGIDevice>();
             Marshal.ThrowExceptionForHR(CreateDirect3D11DeviceFromDXGIDevice(dxgi.NativePointer, out var winrt));
             try { _winrtDevice = ComWrappersSupport.CreateRcwForComObject<IDirect3DDevice>(winrt); }
             finally { Marshal.Release(winrt); }
+            stage = "创建窗口采集帧池";
             _pool = Direct3D11CaptureFramePool.CreateFreeThreaded(_winrtDevice,
-                DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, _item.Size);
-            _session = _pool.CreateCaptureSession(_item);
-            try { _session.IsCursorCaptureEnabled = false; } catch (COMException) { }
-            _item.Closed += OnClosed;
+                DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, item.Size);
+            stage = "创建窗口采集会话";
+            _session = _pool.CreateCaptureSession(item);
+            if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 19041))
+            {
+                try { _session.IsCursorCaptureEnabled = false; }
+                catch (Exception error) when (IsInteropFailure(error)) { }
+            }
+            stage = "订阅窗口采集事件";
+            item.Closed += OnClosed;
+            _watchingClosure = true;
             _pool.FrameArrived += OnFrame;
+            _watchingFrames = true;
+            stage = "启动窗口采集会话";
             _session.StartCapture();
         }
-        catch
+        catch (Exception error)
         {
             Dispose();
+            if (error is not WindowCaptureFailure && IsInteropFailure(error))
+                throw new WindowCaptureFailure(stage, error);
             throw;
         }
+    }
+
+    private static bool IsInteropFailure(Exception error) =>
+        error is COMException or InvalidCastException or SharpGen.Runtime.SharpGenException
+            or InvalidOperationException or NotImplementedException;
+
+    private static unsafe GraphicsCaptureItem CreateForWindow(nint window)
+    {
+        // The desktop HWND interop factory is available on Windows 10 1903.
+        // Slot 3 is CreateForWindow, immediately after IUnknown.
+        var iidInterop = new Guid("3628e81b-3cac-4c60-b7f4-23ce0e0c3356");
+        using var factory = ActivationFactory.Get("Windows.Graphics.Capture.GraphicsCaptureItem", iidInterop);
+        var native = factory.ThisPtr;
+        var create = (delegate* unmanaged[Stdcall]<nint, nint, Guid*, nint*, int>)(*(nint**)native)[3];
+        var iidItem = new Guid("79c3f95b-31f7-4ec2-a464-632ef5d30760");
+        nint item = 0;
+        Marshal.ThrowExceptionForHR(create(native, window, &iidItem, &item));
+        if (item == 0) throw new InvalidOperationException("采集接口未返回目标窗口对象。");
+        try { return ComWrappersSupport.CreateRcwForComObject<GraphicsCaptureItem>(item); }
+        finally { Marshal.Release(item); }
     }
 
     private void OnClosed(GraphicsCaptureItem sender, object args)
@@ -83,22 +138,25 @@ internal sealed class WindowCapture : IDisposable
             if (_disposed || _closed) return;
             try
             {
-                var next = sender.TryGetNextFrame();
-                if (next is null) return;
-                _latest?.Dispose();
-                _latest = next;
-                _received = Stopwatch.GetTimestamp();
-                _frameReady.Set();
+                // Discard superseded images without doing GPU readback on the capture thread.
+                while (sender.TryGetNextFrame() is { } next)
+                {
+                    _latest?.Dispose();
+                    _latest = next;
+                    _received = Stopwatch.GetTimestamp();
+                    _frameReady.Set();
+                }
             }
-            catch (COMException)
+            catch (Exception error) when (IsInteropFailure(error))
             {
+                _frameFailure = new WindowCaptureFailure("接收窗口采集帧", error);
                 _closed = true;
                 _frameReady.Set();
             }
         }
     }
 
-    public Mat Capture(Func<int, int, Rect> cropForFrame, CancellationToken ct)
+    public Mat Capture(Func<int, int, Rect> cropForFrame, CancellationToken ct, bool fresh)
     {
         lock (_copyGate)
         {
@@ -111,6 +169,7 @@ internal sealed class WindowCapture : IDisposable
                 lock (_frameGate)
                 {
                     ObjectDisposedException.ThrowIf(_disposed, this);
+                    if (_frameFailure is not null) throw _frameFailure;
                     if (_closed) throw new InvalidOperationException("原神捕获窗口已关闭或捕获会话已失效。");
                     frame = _latest;
                     received = _received;
@@ -123,8 +182,18 @@ internal sealed class WindowCapture : IDisposable
                     {
                         var size = frame.ContentSize;
                         var crop = cropForFrame(size.Width, size.Height);
-                        var next = ReadFrame(frame, crop);
+                        Mat next;
+                        try { next = ReadFrame(frame, crop); }
+                        catch (Exception error) when (IsInteropFailure(error))
+                        {
+                            throw new WindowCaptureFailure("读取窗口采集帧", error);
+                        }
                         _current?.Dispose();
+                        if (fresh)
+                        {
+                            _current = null;
+                            return next; // sole owner, no full-frame cache or copy during movement
+                        }
                         _current = next;
                         _currentCrop = crop;
                         _currentSize = new Size(size.Width, size.Height);
@@ -134,7 +203,7 @@ internal sealed class WindowCapture : IDisposable
                 }
 
                 // Capture callbacks and sequential consumers can share a very recent window image.
-                if (_current is not null && Stopwatch.GetElapsedTime(_currentReceived) < TimeSpan.FromMilliseconds(70)
+                if (!fresh && _current is not null && Stopwatch.GetElapsedTime(_currentReceived) < TimeSpan.FromMilliseconds(70)
                     && cropForFrame(_currentSize.Width, _currentSize.Height) == _currentCrop)
                     return _current.Clone();
                 _frameReady.WaitOne(25);
@@ -218,8 +287,8 @@ internal sealed class WindowCapture : IDisposable
                 _disposed = true;
                 _latest?.Dispose();
             }
-            _item.Closed -= OnClosed;
-            if (_pool is not null) _pool.FrameArrived -= OnFrame;
+            if (_watchingClosure) _item!.Closed -= OnClosed;
+            if (_watchingFrames) _pool!.FrameArrived -= OnFrame;
             _session?.Dispose();
             _pool?.Dispose();
             _current?.Dispose();

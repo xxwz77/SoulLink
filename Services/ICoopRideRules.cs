@@ -13,6 +13,10 @@ internal sealed record CoopRideRequest(string AccountId, string Group, Guid Ride
 internal interface ICoopRideRules
 {
     bool ProvidesAlternateLaunch(string group) => false;
+    // Modules may keep a dispatched local task alive after the lobby ends its lease.
+    // This signal is for local continuations only. It never changes a signed receipt.
+    bool PreserveHostGroupOnFailure => false;
+    bool LocalGroupCompleted(CoopSelection selection, CoopPresenceRide ride) => false;
     Task<bool> LaunchAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct);
     Task ObserveSeatAsync(ICoopSeatObservation seat, CancellationToken ct);
     Task CompleteReleasedSeatAsync(ICoopReleasedSeat seat, CancellationToken ct);

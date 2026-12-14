@@ -3,13 +3,14 @@
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
-    <Version>1.0.33</Version>
+    <Version>1.0.45</Version>
     <DefineConstants>$(DefineConstants);COOP_DOGFOOD_MODULE</DefineConstants>
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
     <Reference Include="SoulLink.CoopDogfood.Native" HintPath="$([System.IO.Path]::GetDirectoryName('$(SoulLinkHostAssembly)'))/SoulLink.CoopDogfood.Native.dll" Private="false" />
+    <Compile Include="../../Services/BetterGiGroupLaunchHost.cs" Link="TrackedGroupLaunch.cs" />
     <Compile Include="../../Views/CoopAlternateScheduleControl.cs" Link="CoopAlternateScheduleControl.cs" />
     <Compile Include="../../Views/CoopWaitRoomControl.cs" Link="CoopWaitRoomControl.cs" />
     <Compile Include="../GameAutomation/GameSettings.cs" Link="GameSettings.cs" />
@@ -20,5 +21,7 @@
     <Compile Include="../../Views/CoopWaitRoomControl.Leaderboards.cs" Link="CoopWaitRoomControl.Leaderboards.cs" />
     <Compile Include="../../Views/CoopWaitRoomControl.History.cs" Link="CoopWaitRoomControl.History.cs" />
     <Compile Include="../../Views/CoopMainOnlineSettingsControl.cs" Link="CoopMainOnlineSettingsControl.cs" />
+    <Compile Include="../../Services/BgiDataCenter.TaskCompletion.cs" Link="Services/BgiDataCenter.TaskCompletion.cs" />
+    <Compile Include="../../Services/BgiPublicTaskLog.cs" Link="Services/BgiPublicTaskLog.cs" />
   </ItemGroup>
 </Project>

@@ -66,7 +66,8 @@ public partial class ConsolePage
             Guid owner=NativeEnrollmentStore.OwnerBinding(sid,ConfigStore.ConfigPath);
             _nativeTrustOwner=owner;
             var store=new NativeEnrollmentStore(ConfigStore.ConfigDir);
-            _supportsConfiguredRdpTargets = module != null && SoulLinkRdpModule.SupportsConfiguredTargets(package);
+            // The built-in client is published only after testing the verified payload.
+            _supportsConfiguredRdpTargets = module != null;
             _normalDevRdpEnrollment=new(package,store,exact=>ReadNativeEnrollmentSelection(exact,owner));
             _verifiedNativePresentation = new ReviewedNativeTabPresentation(_normalDevRdpEnrollment,ReadNativeGraphicsPreference);
             ResumeNativeStartupWithAvailablePresentation();
@@ -81,15 +82,8 @@ public partial class ConsolePage
     private string NativeRdpUnavailableReason()
     {
         if (SoulLinkRdpModule.DescribeHostBlock(_nativeRdpHostBlock) is { } blocked) return blocked;
-        if (_nativeRdpPreparationFailed) return "SoulLink RDP 初始化失败。请查看应用日志，核对模块和配置目录权限。";
-
-        var module = DesktopPlugins.GetModuleInfo(SoulLinkRdpModule.Id);
-        if (module?.InstalledVersion == null) return "请在「模块仓库 → SoulLink 拓展」安装并启用 SoulLink RDP。";
-        if (!module.CanEnable) return "已安装的 SoulLink RDP 模块与当前桌面程序版本不兼容，请检查更新。";
-        if (!module.Enabled) return "SoulLink RDP 模块已安装，请在「模块仓库 → SoulLink 拓展」启用。";
-        if (!string.IsNullOrWhiteSpace(module.Error)) return "SoulLink RDP 模块启动失败，请在模块仓库查看模块状态。";
-        if (!module.AllowsOffline && !DesktopPlugins.IsSignedIn) return "请先登录 SoulLink，等待已启用的 RDP 模块载入。";
-        return "SoulLink RDP 模块正在载入，加载完成后即可选择。";
+        if (_nativeRdpPreparationFailed) return "SoulLink RDP 初始化失败。请查看应用日志，核对原生组件和配置目录权限。";
+        return DesktopPlugins.BuiltInRdpError ?? "正在核验随主程序安装的 SoulLink RDP 原生组件。";
     }
 
     private (string? Device,RdpGraphicsCodecMode Codec) ReadNativeGraphicsPreference(SoulLinkNativeTarget target)=>Ui(()=>

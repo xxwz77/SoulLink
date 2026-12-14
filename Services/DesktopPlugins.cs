@@ -12,6 +12,7 @@ using System.Runtime.Loader;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.ModuleSdk;
@@ -84,7 +85,8 @@ internal static partial class DesktopPlugins
         internal IReadOnlyDictionary<string, Offer> Offers => Repository.Visible;
     }
     private sealed record Settings(Offer? Installed, bool Enabled, Offer? Pending = null, Offer? Previous = null,
-        bool AllowsOffline = false, Offer? AuthorAnchor = null, string? SkippedAutoVersion = null);
+        bool AllowsOffline = false, Offer? AuthorAnchor = null, string? SkippedAutoVersion = null,
+        [property: JsonIgnore] object? PendingLocalSession = null);
     private sealed record Bundle(Offer Offer, PluginLoadContext? Context, ISoulLinkDesktopPlugin Instance,
         Func<bool>? Suspend, Action? Resume, string? PackageDirectory = null, IDisposable? PackageProof = null)
     {
@@ -160,7 +162,7 @@ internal static partial class DesktopPlugins
     private static readonly ConditionalWeakTable<object, AutoUpdateSchedule> autoUpdateSchedules = new();
     private static int reconcileQueued;
     private static bool started;
-    private static bool stopping;
+    private static volatile bool stopping;
     internal static bool IsReplacing => FindSlot(MojanId)!.Replacing;
     internal static bool IsReplacingModule(string id) => FindSlot(id)?.Replacing == true;
     private static string Root => Path.Combine(AppIdentity.DataDir, "desktop-plugins");
@@ -172,11 +174,13 @@ internal static partial class DesktopPlugins
     private static CatalogSnapshot? CurrentCatalog => catalog is { } current && IsCurrentSession(current.Session) ? current : null;
     private static PluginSlot? FindIntegratedSlot(string id) => Array.Find(IntegratedSlots, slot => slot.Id == id);
     private static PluginSlot? FindSlot(string id) => FindIntegratedSlot(id) ?? InstalledModules.GetValueOrDefault(id);
-    internal static bool OpensInRepository(string id) => FindIntegratedSlot(id) == null;
+    internal static bool OpensInRepository(string id) => id != SoulLinkRdpModule.Id && FindIntegratedSlot(id) == null;
     internal static bool IsModuleRunning(string id) => GetActive(id) != null;
     internal static ISoulLinkDesktopPlugin? Mojan => GetActive(MojanId);
     internal static object? Activation => FindSlot(MojanId)!.CurrentPlugin;
-    internal static ISoulLinkDesktopPlugin? GetActive(string id) => FindSlot(id)?.CurrentPlugin?.Bundle.Instance;
+    internal static ISoulLinkDesktopPlugin? GetActive(string id) => id == SoulLinkRdpModule.Id
+        ? BuiltInRdp
+        : FindSlot(id)?.CurrentPlugin?.Bundle.Instance;
     internal static IEnumerable<IDesktopLobbyTabs> ActiveLobbyTabs() =>
         Slots.Select(slot => slot.CurrentPlugin?.Bundle.Instance).OfType<IDesktopLobbyTabs>();
     internal static IEnumerable<ISoulLinkDesktopPlugin> ActiveServiceModules() =>
@@ -221,9 +225,11 @@ internal static partial class DesktopPlugins
         if (started) return;
         started = true;
         RestoreModuleSlots();
+        _ = StartBuiltInRdpAsync();
         RemoteLink.Changed += AccountChanged;
         RemoteLink.DesktopPluginRepositoryChanged += OnRepositoryChanged;
         retry = TickHub.Register("桌面插件账号校验", 60, AccountChanged);
+        StartDevModuleUpdates();
         AccountChanged();
     }
 
@@ -234,6 +240,8 @@ internal static partial class DesktopPlugins
         RemoteLink.DesktopPluginRepositoryChanged -= OnRepositoryChanged;
         retry?.Dispose();
         updateRetry?.Dispose();
+        StopDevModuleUpdates();
+        _ = StopBuiltInRdpAsync();
         foreach (var slot in Slots) slot.Shutdown();
     }
 
@@ -456,6 +464,8 @@ internal static partial class DesktopPlugins
 
     internal static async Task ApplyAsync(string id, DesktopPluginAction action, CancellationToken cancellationToken)
     {
+        if (id == SoulLinkRdpModule.Id)
+            throw new InvalidOperationException("SoulLink RDP 已随主程序提供，请在远程控制中选择。");
         await Changes.WaitAsync(cancellationToken);
         PluginSlot? slot = null;
         try
@@ -615,7 +625,10 @@ internal static partial class DesktopPlugins
     private static bool IsCurrentActivation(object session)
         => ReferenceEquals(session, OfflineActivation) ? !stopping : IsCurrentSession(session);
 
-    private sealed class PluginSlot(Definition definition)
+    static partial void StartDevModuleUpdates();
+    static partial void StopDevModuleUpdates();
+
+    private sealed partial class PluginSlot(Definition definition)
     {
         private Settings? state;
         private Bundle? loaded;
@@ -655,7 +668,7 @@ internal static partial class DesktopPlugins
 
         internal async Task ReconcileAsync(object? session)
         {
-            var settings = ReadState();
+            var settings = DiscardExpiredLocalUpdate(ReadState());
             if (settings.AllowsOffline) session = OfflineActivation;
             if (session != null && !IsCurrentActivation(session)) return;
             if (active is { } running && !ReferenceEquals(running.Session, session))
@@ -897,7 +910,7 @@ internal static partial class DesktopPlugins
             }
         }
 
-        private async Task InstallAsync(Settings settings, Offer offer, object activation)
+        private async Task InstallAsync(Settings settings, Offer offer, object activation, object? pendingLocalSession = null)
         {
             if (offer.AuthorIdentity != null && settings.AuthorAnchor == null)
                 settings = settings with { AuthorAnchor = offer };
@@ -914,7 +927,7 @@ internal static partial class DesktopPlugins
             }
             else
             {
-                var staged = settings with { Pending = offer };
+                var staged = settings with { Pending = offer, PendingLocalSession = pendingLocalSession };
                 WriteState(staged);
                 if (staged.Enabled) await EnsureEnabledAsync(staged, activation);
             }
@@ -960,6 +973,7 @@ internal static partial class DesktopPlugins
 
         private async Task TrySwitchAsync(Settings settings, object session, Offer? rollbackOffer = null)
         {
+            settings = DiscardExpiredLocalUpdate(settings);
             if (!IsCurrentActivation(session) || (rollbackOffer ?? settings.Pending) is not { } offer) return;
             if (offer.IsCommunity)
             {
@@ -1116,6 +1130,8 @@ internal static partial class DesktopPlugins
 
         private async Task<Bundle> GetBundleAsync(Offer offer)
         {
+            if (offer.Id == SoulLinkRdpModule.Id)
+                throw new InvalidOperationException("不再加载下载的 SoulLink RDP 模块。");
             if (loaded != null && loaded.Offer == offer) return loaded;
             var bytes = await Task.Run(() => ReadBundle(offer));
             if (offer.IsCommunity)
@@ -1133,14 +1149,11 @@ internal static partial class DesktopPlugins
                 }
             }
             var context = new PluginLoadContext();
-            string? packageDirectory = null;
             IDisposable? packageProof = null;
             try
             {
-                if (offer.Id == SoulLinkRdpModule.Id)
-                    packageDirectory = Directory.CreateTempSubdirectory("SoulLink-Module-").FullName;
                 // Verify and decompress away from the dispatcher. Instantiate and bind modules on the caller's context.
-                using var stream = await Task.Run(() => ExtractPlugin(offer, bytes, packageDirectory, out packageProof));
+                using var stream = await Task.Run(() => ExtractPlugin(offer, bytes));
                 var assembly = context.LoadFromStream(stream);
                 using var scope = context.EnterContextualReflection();
                 var type = definition.EntryPoint is { } entry
@@ -1148,34 +1161,27 @@ internal static partial class DesktopPlugins
                     : FindModuleType(assembly);
                 if (Activator.CreateInstance(type) is not ISoulLinkDesktopPlugin plugin || plugin.Id != Id)
                     throw new InvalidDataException("插件与当前 SoulLink 版本不兼容。");
-                if (packageDirectory != null)
-                {
-                    if (plugin is not ISoulLinkRdpModule rdp)
-                        throw new InvalidDataException("SoulLink RDP 模块接口不兼容。");
-                    rdp.BindVerifiedPackage(Path.Combine(packageDirectory, A3PinnedNativeBundle.DeferredPackageDirectory));
-                }
                 if (plugin is IDesktopWorkerModule worker)
                 {
-                    if (offer.AuthorIdentity == null || !offer.IsOfficial || packageProof != null)
+                    if (offer.AuthorIdentity == null || !offer.IsOfficial)
                         throw new InvalidDataException("工作进程需要双重签名的官方模块。");
                     var binding = await Task.Run(() => new VerifiedSessionWorker(worker, bytes));
                     packageProof = binding;
                     worker.BindWorker(binding);
                 }
                 if (plugin is IDesktopModuleUpdateGuard guard)
-                    return new(offer, context, plugin, guard.TrySuspendForUpdate, guard.ResumeAfterFailedUpdate, packageDirectory, packageProof);
+                    return new(offer, context, plugin, guard.TrySuspendForUpdate, guard.ResumeAfterFailedUpdate, PackageProof: packageProof);
                 // Older published modules expose the same pair without an interface.
                 var suspend = type.GetMethod("TrySuspendForUpdate", Type.EmptyTypes);
                 var resume = type.GetMethod("ResumeAfterFailedUpdate", Type.EmptyTypes);
                 if (suspend?.ReturnType == typeof(bool) && resume?.ReturnType == typeof(void))
-                    return new(offer, context, plugin, suspend.CreateDelegate<Func<bool>>(plugin), resume.CreateDelegate<Action>(plugin), packageDirectory, packageProof);
-                return new(offer, context, plugin, null, null, packageDirectory, packageProof);
+                    return new(offer, context, plugin, suspend.CreateDelegate<Func<bool>>(plugin), resume.CreateDelegate<Action>(plugin), PackageProof: packageProof);
+                return new(offer, context, plugin, null, null, PackageProof: packageProof);
             }
             catch
             {
                 context.Unload();
                 packageProof?.Dispose();
-                if (packageDirectory != null) RemoveCommunityDirectory(packageDirectory);
                 throw;
             }
         }
@@ -1307,8 +1313,20 @@ internal static partial class DesktopPlugins
 
         private void WriteState(Settings next)
         {
-            WriteAtomically(SettingsPath, JsonSerializer.SerializeToUtf8Bytes(next, Json));
+            if (next.Pending == null) next = next with { PendingLocalSession = null };
+            // A queued DEV delivery is authorized only by the current login. Keep its pending pointer in memory.
+            var persisted = next.PendingLocalSession == null ? next : next with { Pending = null };
+            WriteAtomically(SettingsPath, JsonSerializer.SerializeToUtf8Bytes(persisted, Json));
             state = next;
+        }
+
+        private Settings DiscardExpiredLocalUpdate(Settings settings)
+        {
+            if (settings.PendingLocalSession is not { } session || IsCurrentSession(session)) return settings;
+            var cleared = settings with { Pending = null, PendingLocalSession = null };
+            WriteState(cleared);
+            RemoveUnusedBundles();
+            return cleared;
         }
 
         private void RemoveUnusedBundles()
@@ -1364,6 +1382,7 @@ internal static partial class DesktopPlugins
         foreach (var offer in catalog.Plugins)
         {
             if (offer == null) throw new InvalidDataException("插件目录包含空条目。");
+            if (offer.Id == SoulLinkRdpModule.Id) continue;
             VerifyOffer(offer, requireCompatibility: false);
             if (!offers.TryAdd(offer.Id, offer))
                 throw new InvalidDataException("插件目录包含重复条目。");
@@ -1610,20 +1629,18 @@ internal static partial class DesktopPlugins
         return bytes;
     }
 
-    private static MemoryStream ExtractPlugin(Offer offer, byte[] bytes) => ExtractPlugin(offer, bytes, null, out _);
-
-    private static MemoryStream ExtractPlugin(Offer offer, byte[] bytes, string? packageDirectory, out IDisposable? packageProof)
+    private static MemoryStream ExtractPlugin(Offer offer, byte[] bytes)
     {
-        packageProof = null;
+        if (offer.Id == SoulLinkRdpModule.Id)
+            throw new InvalidOperationException("不再加载下载的 SoulLink RDP 模块。");
         using var zip = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
         if (bytes.Length > CommunityModulePackage.PackageLimit && !CommunityModulePackage.ValidWorkerArchive(zip) ||
             zip.GetEntry("plugin.dll") is not { Length: > 0 and <= CommunityModulePackage.PackageLimit } plugin)
             throw new InvalidDataException("插件包内容无效。");
         if (offer.AuthorIdentity is { } author)
         {
-            if ((offer.Id != SoulLinkRdpModule.Id && zip.Entries.Count != 2 && (!offer.IsOfficial || !CommunityModulePackage.ValidWorkerArchive(zip))) || zip.GetEntry(CommunityModulePackage.AuthorProofEntry) is not
+            if ((zip.Entries.Count != 2 && (!offer.IsOfficial || !CommunityModulePackage.ValidWorkerArchive(zip))) || zip.GetEntry(CommunityModulePackage.AuthorProofEntry) is not
                 { Length: > 0 and <= CommunityModulePackage.AuthorProofLimit } proof
-                || (offer.Id == SoulLinkRdpModule.Id && !SoulLinkRdpModule.ValidArchive(zip))
                 || CommunityModulePackage.VerifyAuthor(zip, proof, author.Name) != author)
                 throw new InvalidDataException("官方模块的作者签名与仓库登记不一致。");
         }
@@ -1635,13 +1652,6 @@ internal static partial class DesktopPlugins
         var dll = new byte[(int)plugin.Length];
         source.ReadExactly(dll);
         if (source.ReadByte() != -1) throw new InvalidDataException("插件包内容超出声明大小。");
-        if (packageDirectory != null)
-        {
-            var payload = SoulLinkRdpModule.VerifiedPayload.Read(zip);
-            SoulLinkRdpModule.ExtractPayload(zip, packageDirectory, payload);
-            packageProof = SoulLinkRdpModule.RegisterVerifiedPayload(
-                Path.Combine(packageDirectory, A3PinnedNativeBundle.DeferredPackageDirectory), payload);
-        }
         return new MemoryStream(dll, writable: false);
     }
 

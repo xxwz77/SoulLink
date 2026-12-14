@@ -92,7 +92,7 @@ public partial class ConsolePage
         RefreshNativeGraphicsCurrent(account);
         if(canUseGpu)return selected.Description??"使用当前模块提供的图形模式。重新连接此账号后生效。";
         if (scoped && _nativeRdpModule is { SupportsConfiguredLocalGfx: false })
-            return "请更新 SoulLink RDP 模块，以选择本机账号的图形设备。";
+            return "请更新 SoulLink 桌面程序，以选择本机账号的图形设备。";
         return scoped?"当前没有可用的图形运行时，可使用兼容位图。":"当前账号的连接范围不支持选择图形设备。";
     }
 

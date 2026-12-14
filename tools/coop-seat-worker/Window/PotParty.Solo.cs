@@ -5,7 +5,7 @@ namespace SoulLink.CoopSeat;
 
 internal sealed partial class PotParty
 {
-    private static readonly TimeSpan CoopExitWait = TimeSpan.FromSeconds(45);
+    private static readonly TimeSpan CoopExitWait = TimeSpan.FromSeconds(60);
     private static readonly Rect CoopExitArea = new(1170, 140, 740, 925);
 
     internal enum GuestHoldStatus { Unknown, Holding, Solo }
@@ -36,7 +36,7 @@ internal sealed partial class PotParty
             }
             if (current != GuestHoldStatus.Unknown && current == previous) return current;
             previous = current;
-            await Task.Delay(320, ct);
+            await Task.Delay(watch.ElapsedMilliseconds < 3_000 ? 320 : 800, ct);
         }
         return GuestHoldStatus.Unknown;
     }
@@ -64,11 +64,12 @@ internal sealed partial class PotParty
         _game.Press("F2");
         bool opened = false, selected = false;
         string? previous = null;
-        for (int i = 0; i < 20; ++i)
+        var phase = Stopwatch.StartNew();
+        while (phase.Elapsed < PartyUiWait)
         {
-            await Task.Delay(200, ct);
-            using var frame = _game.Capture();
-            if (IsMain(frame) || Permission(frame) is not { } setting)
+            await Task.Delay(300, ct);
+            using var frame = GameVision.CaptureIfAvailable(_game);
+            if (frame is null || IsMain(frame) || Permission(frame) is not { } setting)
             {
                 previous = null;
                 continue;
@@ -88,12 +89,14 @@ internal sealed partial class PotParty
                 _game.Click(option.X, option.Y);
                 selected = true;
                 previous = null;
+                phase.Restart();
             }
             else if (!opened)
             {
                 progress?.Invoke($"世界权限为{setting.Name}，切换为确认后可加入");
                 _game.Click(setting.Center.X, setting.Center.Y);
                 opened = true;
+                phase.Restart();
             }
         }
         throw new NavigationFailure("无法确认世界权限为确认后可加入");
@@ -153,6 +156,7 @@ internal sealed partial class PotParty
         if (!panelOpen) _game.Press("F2");
         var watch = Stopwatch.StartNew();
         Point? previous = null;
+        bool conflictingButton = false;
         bool requested = false, confirmed = false;
         int consecutiveSolo = 0;
         long lastIdentityCheck = 0;
@@ -164,6 +168,7 @@ internal sealed partial class PotParty
             if (frame is null)
             {
                 previous = null;
+                conflictingButton = false;
                 consecutiveSolo = 0;
                 continue;
             }
@@ -172,6 +177,7 @@ internal sealed partial class PotParty
                 consecutiveSolo = FindPlayerIndex(frame) == 0 ? consecutiveSolo + 1 : 0;
                 if (consecutiveSolo >= 2) return requested;
                 previous = null;
+                conflictingButton = false;
                 continue;
             }
             consecutiveSolo = 0;
@@ -180,7 +186,13 @@ internal sealed partial class PotParty
                 var leave = GameVision.Match(frame, _templates["leaveTeam"], CoopExitArea, UiThreshold);
                 var solo = GameVision.Match(frame, _templates["kickAll"], CoopExitArea, UiThreshold);
                 if ((host ? leave : solo) != null)
-                    throw new NavigationFailure("联机面板与队伍身份不符，未退出");
+                {
+                    if (conflictingButton) throw new NavigationFailure("联机面板与队伍身份不符，未退出");
+                    conflictingButton = true;
+                    previous = null;
+                    continue;
+                }
+                conflictingButton = false;
                 var button = host ? solo : leave;
                 if (button != null && button == previous)
                 {

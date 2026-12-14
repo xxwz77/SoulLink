@@ -586,7 +586,7 @@ namespace SoulLink.Services
         private static readonly Regex CombatIntent = new(
             @"^执行\s*[""“]自动战斗[""”]\s*$", RegexOptions.Compiled);
         private static readonly Regex CoopRunEvidence = new(
-            @"^(?:\[联机\]\s*上报路线列表\s*[:：]\s*[1-9]\d*\s*条\s*$|当前处于联机状态[，,]\s*且(?:在别人世界中|当前账号是房主)[，,]\s*联机人数[2-4]人\s*$|\[多世界\]\s*第\s*\d+\s*/\s*\d+\s*轮[，,]\s*房主\s*[:：]\s*""[^""]+""[，,]\s*我是""[^""]+""\s*$)",
+            @"^(?:\[联机\]\s*上报路线列表\s*[:：]\s*[1-9]\d*\s*条\s*$|当前处于联机状态[，,]\s*且(?:在别人世界中|(?<host>当前账号是房主))[，,]\s*联机人数(?<players>[2-4])人\s*$|\[多世界\]\s*第\s*\d+\s*/\s*\d+\s*轮[，,]\s*房主\s*[:：]\s*""[^""]+""[，,]\s*我是""[^""]+""\s*$)",
             RegexOptions.Compiled);
         private static readonly Regex TeleportStart = new(
             @"^开始传送\s*[:：]\s*[""“][^""”\r\n]+[""”]\s*$", RegexOptions.Compiled);
