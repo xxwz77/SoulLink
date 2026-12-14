@@ -354,7 +354,7 @@ public partial class ConsolePage
                 _verifiedNativePresentation!,_verifiedNativeFence,managed,current,
                 ()=>Dispatcher.CheckAccess()?AutoAllowed():Dispatcher.Invoke(AutoAllowed,
                     System.Windows.Threading.DispatcherPriority.Send,System.Threading.CancellationToken.None,TimeSpan.FromSeconds(2)),
-                automatic && !scopedLogin && commandLogin == null?NativeTabIntent.Auto:NativeTabIntent.Manual,
+                !automatic ? NativeTabIntent.Manual : scopedLogin ? NativeTabIntent.ScopedLogin : NativeTabIntent.Auto,
 
                 _normalDevRdpEnrollment is not {} native?null:
                     ()=>native.PrepareManualAsync(managed,()=>Ui(RasterCurrent)),

@@ -612,7 +612,7 @@
                     <TextBlock Text="启动后自动连接" Style="{StaticResource Label}" Margin="0,18,0,6" />
                     <Border Style="{StaticResource GlassPanel}" Padding="14,12">
                         <StackPanel>
-                            <TextBlock Text="勾选账号后，SoulLink 启动时会尝试连接该账号。SoulLink RDP 仍会核验远程桌面对端。取消勾选会停止后续自动连接。"
+                            <TextBlock Text="只勾选希望在 SoulLink 启动时自动连接的账号。手动点「打开画面」无需勾选，也不会开启自动连接。"
                                        Style="{StaticResource Caption}" TextWrapping="Wrap" LineHeight="18" />
 
                             <Border Style="{StaticResource GlassPanel}" Padding="10,8" Margin="0,10,0,0">

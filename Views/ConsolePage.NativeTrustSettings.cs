@@ -38,11 +38,11 @@ public partial class ConsolePage
         if (_normalDevRdpEnrollment==null || ManualDevTarget(account) is not {} raw || ExactNativeTabTarget(raw)==null)
             return "此账号当前没有可用的 SoulLink RDP 后台连接。不会切换其他客户端。";
         if (!OpensAutomatically(account.Id))
-            return "本账号未开启自动连接。可勾选「启动后自动连接」。";
+            return "启动时不连接。手动打开画面无需勾选。";
         bool saved=HasSavedNativeStartupTrust(account);
         return ExplainNativeStartupDecision(account,saved) ?? (saved
             ? "本账号已启用启动后自动连接。"
-            : "已保留启动勾选，尚未取得授权。到「设置 → 启动后自动连接」核验并启用。");
+            : "自动连接尚未就绪。可先手动打开画面，再到「设置 → 启动后自动连接」重试。");
     }
 
     private void RefreshNativeAccountVideoSettings(Account? account)

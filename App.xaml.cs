@@ -231,6 +231,10 @@ namespace SoulLink
                 return;
             }
 
+            if (Environment.ProcessPath is { } executable &&
+                AppIdentity.RestoreDefaultPathsAfterUpdate(startupArgs, executable, AppIdentity.LegacyConfigDir))
+                Breadcrumb("Restored default configuration paths after update");
+
             base.OnStartup(e);
 
             // ★ 用户要求：关闭应用就必须立刻停止所有自动化。

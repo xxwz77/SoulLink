@@ -117,14 +117,40 @@ namespace SoulLink.Services
 #if COOP_STANDALONE_CLIENT
             return LegacyConfigDir;
 #else
-            string legacy = LegacyConfigDir;
+            return ResolveDefaultDataDir(ExeDir, LegacyConfigDir,
+                !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SOULLINK_CONFIG")));
+#endif
+        }
+
+        // 旧更新器将有效路径作为环境变量传给新进程，即使用户没有指定独立配置。
+        // 只在两条路径都与正常启动一致时清除，避免工作进程误判为独立配置。
+        internal static bool RestoreDefaultPathsAfterUpdate(string[] args, string executable, string legacy)
+        {
+            if (args.Length == 0 || args[0] != "--identity=" + Path.GetFileNameWithoutExtension(executable) ||
+                Path.GetDirectoryName(executable) is not { } directory)
+                return false;
+
+            string? data = Environment.GetEnvironmentVariable("SOULLINK_DATA_DIR");
+            string? config = Environment.GetEnvironmentVariable("SOULLINK_CONFIG");
+            if (data == null || config == null ||
+                (data != Path.Combine(directory, "data") && data != legacy) ||
+                config != Path.Combine(data, "config.json") ||
+                File.Exists(Path.Combine(directory, "config.portable.json")) ||
+                data != ResolveDefaultDataDir(directory, legacy, configOverride: false))
+                return false;
+
+            Environment.SetEnvironmentVariable("SOULLINK_CONFIG", null);
+            Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", null);
+            return true;
+        }
+
+        private static string ResolveDefaultDataDir(string exeDirectory, string legacy, bool configOverride)
+        {
             // ② 既有配置优先，避免更新后的可写目录遮住原配置。
             try
             {
-                string exeDirectory = ExeDir;
                 string portable = Path.Combine(exeDirectory, "data");
-                if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SOULLINK_CONFIG"))
-                    && ShouldKeepLegacyDataDirectory(exeDirectory, portable, legacy)) return legacy;
+                if (!configOverride && ShouldKeepLegacyDataDirectory(exeDirectory, portable, legacy)) return legacy;
                 if (TryCreateWritable(portable)) return portable;
             }
             catch { }
@@ -132,7 +158,6 @@ namespace SoulLink.Services
             // ③ 回退 %LOCALAPPDATA%\身份
             try { Directory.CreateDirectory(legacy); } catch { }
             return legacy;
-#endif
         }
 
         internal static bool ShouldKeepLegacyDataDirectory(string exeDirectory, string portable, string legacy)

@@ -33,8 +33,10 @@ namespace SoulLink.Services
             };
             var paths = PlcLogic.ConnectedPaths(flow);
             var blocked = PlcLogic.BlockedPaths(flow, time, paths);
+            var ordered = PlcLogic.Topological(flow);
+            var waiting = PlcLogic.WaitingForDelay(source, ordered, flow.SourcesOf, time);
             var values = new Dictionary<string, PlcSignal>(StringComparer.OrdinalIgnoreCase);
-            foreach(var n in flow.Nodes.Where(n => n.IsContact && !blocked.Contains(paths[n.Id])))
+            foreach(var n in flow.Nodes.Where(n => n.IsContact && !blocked.Contains(paths[n.Id]) && !waiting.Contains(n.Id)))
             {
                 PlcSignal signal;
                 try { signal = await FlowRunner.ReadPreviewContactAsync(n, flow, sessionId, cfg, time).ConfigureAwait(false); }
@@ -43,7 +45,7 @@ namespace SoulLink.Services
                     { ObservedGroupState = signal.ObservedGroupState };
             }
             var states = new Dictionary<string, PlcNodeState>(StringComparer.OrdinalIgnoreCase);
-            foreach(var n in PlcLogic.Topological(flow))
+            foreach(var n in ordered)
             {
                 if (blocked.Contains(paths[n.Id]))
                 {
@@ -53,7 +55,11 @@ namespace SoulLink.Services
                 var sources = flow.SourcesOf(n.Id).Where(states.ContainsKey).Select(id => states[id]).ToList();
                 if (n.IsContact)
                 {
-                    var signal = values[n.Id];
+                    if (!values.TryGetValue(n.Id, out var signal))
+                    {
+                        states[n.Id] = new PlcNodeState { Available = false, Deferred = true };
+                        continue;
+                    }
                     bool held = n.LatchesContact && (!n.IsGroupStatusContact || signal.Available)
                         && flow.SatisfiedContacts.Contains(n.Id);
                     var state = PlcLogic.Evaluate(n, sources, signal.Value || held);
@@ -65,7 +71,7 @@ namespace SoulLink.Services
                 }
                 // 动作/END 只点亮导线，不代表已执行，也不写任何运行状态。
                 bool powered = sources.Count > 0 && sources.Any(s => s.Output);
-                states[n.Id] = new PlcNodeState { Value = powered, Input = powered, Output = powered, Available = true };
+                states[n.Id] = new PlcNodeState { Value = powered, Input = powered, Output = powered && !waiting.Contains(n.Id), Available = true };
             }
             return states;
         }

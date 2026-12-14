@@ -19,6 +19,7 @@ namespace SoulLink.Services
         public PlcExecutionGraph(AutomationFlow flow, AutomationFlow? fullFlow = null)
         {
             Ordered = PlcLogic.Topological(flow);
+            HasDelay = Ordered.Any(n => n.Type == FlowNodeType.ActDelay);
             // Daily END latches belong to the complete saved flow, including isolated plans.
             Paths = PlcLogic.ConnectedPaths(fullFlow ?? flow);
             Contacts = Ordered.Where(node => node.IsContact).ToArray();
@@ -32,6 +33,7 @@ namespace SoulLink.Services
         }
 
         public IReadOnlyList<FlowNode> Ordered { get; }
+        public bool HasDelay { get; }
         public IReadOnlyList<FlowNode> Contacts { get; }
         public IReadOnlyList<FlowNode> Ends { get; }
         public IReadOnlyDictionary<string, HashSet<string>> Paths { get; }
@@ -54,7 +56,8 @@ namespace SoulLink.Services
         internal static async Task<FlowRunner.RunResult> ScanWithCausesAsync(AutomationFlow flow, ContactReader read,
             CausalOutputWriter write, bool trackCauses, bool manual = false, DateTime? now = null,
             Func<FlowActionResult, Task>? checkpoint = null, bool allowDisabledManual = false,
-            Func<DateTime, IReadOnlyList<FlowTimedLogSnapshot>>? snapshotAtTrigger = null, PlcExecutionGraph? graph = null)
+            Func<DateTime, IReadOnlyList<FlowTimedLogSnapshot>>? snapshotAtTrigger = null, PlcExecutionGraph? graph = null,
+            Func<DateTime>? delayClock = null)
         {
             var r = new FlowRunner.RunResult();
             var time = now ?? DateTime.Now;
@@ -96,7 +99,13 @@ namespace SoulLink.Services
             bool Blocked(string id) => blockedPaths.Contains(paths[id]);
 
             var liveValues = new Dictionary<string, bool>(StringComparer.OrdinalIgnoreCase);
-            var signals = await ReadContacts(flow, graph, read, Blocked, r, liveValues).ConfigureAwait(false);
+            var deferred = graph.HasDelay ? PlcLogic.WaitingForDelay(flow, graph.Ordered, graph.Sources, time) : null;
+            var signals = await ReadContacts(flow, graph, read, id => Blocked(id) || deferred?.Contains(id) == true,
+                r, liveValues).ConfigureAwait(false);
+            var continuingManual = manual ? graph.Contacts
+                .Where(n => n.Type == FlowNodeType.TrigManual && n.LatchesContact && flow.SatisfiedContacts.Contains(n.Id))
+                .Select(n => paths[n.Id]).ToHashSet() : null;
+            string? waitingMessage = null;
             var states = new Dictionary<string, PlcNodeState>(StringComparer.OrdinalIgnoreCase);
             var scanEvidence = trackCauses ? new Dictionary<string, FlowTriggerEvidence>(StringComparer.OrdinalIgnoreCase) : null;
             var reachable = trackCauses ? new HashSet<string>(StringComparer.OrdinalIgnoreCase) : null;
@@ -125,7 +134,11 @@ namespace SoulLink.Services
                 bool onPath = trackCauses && (ancestors.Count == 0 || ancestors.Any(OnPath));
                 if (n.IsContact)
                 {
-                    var signal = signals[n.Id];
+                    if (!signals.TryGetValue(n.Id, out var signal))
+                    {
+                        states[n.Id] = new PlcNodeState { Available = false, Deferred = true };
+                        continue;
+                    }
                     var state = PlcLogic.Evaluate(n, sources, signal.Value);
                     state.Available = signal.Available;
                     state.ObservedGroupState = signal.ObservedGroupState;
@@ -165,8 +178,9 @@ namespace SoulLink.Services
                     states[n.Id] = state;
                     if (onPath) reachable!.Add(n.Id);
                     if (state.Output) PlanSuccessors(flow, graph, n, states, onPath ? choices : null);
+                    bool awaitingCondition = state.Input && !state.Output && flow.SatisfiedContacts.Overlaps(paths[n.Id]);
                     r.Steps.Add(n.Title + "：" + (!signal.Available ? "数据不可用" : signal.Value ? "满足" : "不满足")
-                        + "，" + (state.Output ? "继续" : "停止"));
+                        + "，" + (state.Output ? "继续" : awaitingCondition ? "等待条件满足" : "停止"));
                     continue;
                 }
 
@@ -210,18 +224,35 @@ namespace SoulLink.Services
 
                 if (n.Type == FlowNodeType.ActDelay)
                 {
-                    if (!input || !selected) flow.DelayUntil.Remove(n.Id);
-                    else if (!flow.DelayUntil.TryGetValue(n.Id, out _))
+                    bool output = false;
+                    if (!input || !selected)
                     {
-                        flow.DelayUntil[n.Id] = time.AddSeconds(Math.Clamp(n.GetInt("seconds", 10), 0, 3600));
+                        flow.DelayUntil.Remove(n.Id);
+                        flow.ActionResults.Remove(n.Id);
+                        flow.RunningActions.Remove(n.Id);
                     }
-                    if (input && selected && flow.DelayUntil.TryGetValue(n.Id, out var until) && time >= until)
+                    else
                     {
-                        flow.ActionResults[n.Id] = new FlowActionResult { Ok = true, At = time, Message = "等待完成" };
-                        flow.RunningActions[n.Id] = flow.ActionResults[n.Id];
-                        r.Steps.Add(n.Title + "：等待完成");
+                        int seconds = Math.Clamp(n.GetInt("seconds", 10), 0, 3600);
+                        // A preceding login can itself take seconds. Start only when it has returned.
+                        var current = delayClock?.Invoke() ?? now ?? DateTime.Now;
+                        if (!flow.DelayUntil.TryGetValue(n.Id, out var until))
+                            flow.DelayUntil[n.Id] = until = current.AddSeconds(seconds);
+                        output = seconds == 0 || time >= until;
+                        if (output)
+                        {
+                            if (!flow.ActionResults.ContainsKey(n.Id))
+                                flow.RunningActions[n.Id] = flow.ActionResults[n.Id] =
+                                    new FlowActionResult { Ok = true, At = current, Message = "等待完成" };
+                            r.Steps.Add(n.Title + "：已等待 " + seconds + " 秒");
+                        }
+                        else
+                        {
+                            string message = $"正在等待 {seconds} 秒，预计 {until:HH:mm:ss} 继续";
+                            waitingMessage ??= message;
+                            r.Steps.Add(n.Title + "：" + message);
+                        }
                     }
-                    bool output = input && selected && flow.ActionResults.TryGetValue(n.Id, out var delayResult) && delayResult.Ok;
                     flow.PlcPower[n.Id] = input && selected;
                     states[n.Id] = new PlcNodeState { Value = input, Input = input, Output = output };
                     if (onPath && selected) reachable!.Add(n.Id);
@@ -242,8 +273,10 @@ namespace SoulLink.Services
                     continue;
                 }
                 // A held contact continues the same round without replaying an executor.
-                if (input && selected && (!flow.ActionResults.TryGetValue(n.Id, out var priorResult)
-                    || (manual && !priorResult.ReceiptVerifiedExecuted)))
+                bool hasResult = flow.ActionResults.TryGetValue(n.Id, out var priorResult);
+                bool retry = manual && priorResult is { ReceiptVerifiedExecuted: false } &&
+                    (!priorResult.Ok || continuingManual?.Contains(paths[n.Id]) != true);
+                if (input && selected && (!hasResult || retry))
                 {
                     flow.RunningActions.TryGetValue(n.Id, out var previousAttempt);
                     flow.RunningActions[n.Id] = new FlowActionResult { OutcomeUnknown = true, At = time, Message = "结果待确认" };
@@ -380,6 +413,12 @@ namespace SoulLink.Services
                 r.OutcomeUnknown = true;
                 r.Passed = false;
                 r.Message = unconfirmedMessage;
+            }
+            if (manual && waitingMessage != null && failedPaths.Count == 0 && !r.OutcomeUnknown &&
+                flow.DelayUntil.Any(entry => !flow.ActionResults.ContainsKey(entry.Key)))
+            {
+                r.Message = waitingMessage;
+                r.Passed = true;
             }
             if (r.Message.Length == 0)
                 r.Message = flow.RunComplete ? "今日已完成"

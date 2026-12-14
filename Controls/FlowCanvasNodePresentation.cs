@@ -26,6 +26,10 @@ internal static class FlowCanvasNodePresentation
 
     internal static NodeText? Describe(FlowNode node, string accountId, PlcNodeState? predicate, GroupEvidence? observed, long now)
     {
+        if (node.Type == FlowNodeType.TrigManual && !node.Negated && predicate?.Deferred != true)
+            return predicate?.Output == true
+                ? new(node.Title, "本轮已触发", "等待期间保留本轮触发，无需重复点击。")
+                : new(node.Title, "等待手动触发", "点击「立即运行」开始本轮。");
         if (IsGroupCondition(node))
         {
             string group = GroupName(node.Get("group"));
@@ -40,6 +44,7 @@ internal static class FlowCanvasNodePresentation
             };
             string condition = group.Length == 0 ? "未选择配置组"
                 : !HasAccount(node, accountId) ? "未选择目标账号"
+                : predicate?.Deferred == true ? "待判定"
                 : predicate is not { Available: true } ? "判定数据不可用"
                 : predicate.Value ? "触点满足" : "触点不满足";
             string actual = predicate?.ObservedGroupState switch

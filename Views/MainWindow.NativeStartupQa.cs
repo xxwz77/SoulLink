@@ -119,6 +119,30 @@ public partial class MainWindow
             Console.WriteLine("PASS startup connects four ordinary accounts in the background, including the accounts after a missing grant, with no unchecked or duplicate dial.");
         });
 
+        var manualOnlyIds = new System.Collections.Generic.List<string>();
+        await Scenario(new() { FourAccounts = true }, async (page, native) =>
+        {
+            App.Config.Settings.AutoConnectAccountIds = manualOnlyIds;
+            var target = App.Config.Accounts.Single(account => account.Id == OfflineStartupProvider.MissingGrant);
+            RealWindow().Show();
+            page.Visibility = Visibility.Visible;
+            page.SelectQaAccount(target);
+            page.ClickQaOpenForFixture();
+            await UntilAsync(() => page.ReadVerifiedNativeTabStatus(target.Id)?.State == NativeTabState.Connected, ct);
+            if (native.Dials != 1 || native.StartupDials != 0 || App.Config.Settings.AutoConnectAccountIds.Count != 0)
+                throw new InvalidOperationException("Manual open without a saved grant changed startup preferences.");
+            manualOnlyIds = App.Config.Settings.AutoConnectAccountIds.ToList();
+        });
+        await Scenario(new() { FourAccounts = true }, async (page, native) =>
+        {
+            App.Config.Settings.AutoConnectAccountIds = manualOnlyIds;
+            RealWindow().Show();
+            await Dispatcher.Yield(DispatcherPriority.ApplicationIdle);
+            if (native.Dials != 0 || OfflineStartupProvider.OrdinaryTargets.Any(t => page.NativeStartupForQa(t.AccountId) != null))
+                throw new InvalidOperationException("Startup attempted to connect an unchecked account.");
+            Console.WriteLine("PASS manual open without saved approval keeps all accounts unchecked on the next window startup.");
+        });
+
         await Scenario(new() { FourAccounts = true }, async (page, native) =>
         {
             var checkedIds = OfflineStartupProvider.OrdinaryTargets

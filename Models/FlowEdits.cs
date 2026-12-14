@@ -57,6 +57,7 @@ internal static class FlowEdits
         draft.ScheduleLastTriggeredDay = sameOwner ? new(live!.ScheduleLastTriggeredDay, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         draft.ContactPulseAt = sameOwner ? new(live!.ContactPulseAt, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         draft.SatisfiedContacts = sameOwner ? new(live!.SatisfiedContacts, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
+        draft.DelayUntil = sameOwner ? new(live!.DelayUntil, StringComparer.OrdinalIgnoreCase) : new(StringComparer.OrdinalIgnoreCase);
         if (sameOwner) ResetEditedSchedules(draft, ChangedSchedules(draft, live!), now, commit: false);
         if (today.HasValue) PlcLogic.SetTodayRun(draft, now, today.Value);
         ApplyEndChanges(draft, now, endChanges);

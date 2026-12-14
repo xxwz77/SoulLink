@@ -24,8 +24,78 @@ public static class PlcScanCheck
     static Task<FlowRunner.RunResult> Scan(AutomationFlow f,Func<FlowNode,bool> read,Action<FlowNode>? write=null,DateTime? at=null,Func<FlowActionResult,Task>? checkpoint=null)
         =>PlcScanEngine.ScanAsync(f,n=>Task.FromResult<PlcSignal>(read(n)),n=>{write?.Invoke(n);return Ok(n);},now:at,checkpoint:checkpoint);
 
-    public static async Task<int> Main()
+    private static async Task ManualLoginDelay(bool live)
     {
+        var flow = new AutomationFlow();
+        var start = C("start", FlowNodeType.TrigManual);
+        var offline = C("offline", FlowNodeType.CondSessionState);
+        var login = A("login", FlowNodeType.ActSessionLogin);
+        var delay = A("wait", FlowNodeType.ActDelay);
+        delay.Set("seconds", "30");
+        var online = C("online", FlowNodeType.TrigSessionOnline);
+        var dragon = A("dragon", FlowNodeType.ActStartOneDragon);
+        flow.Nodes.AddRange([start, offline, login, delay, online, dragon]);
+        for (int i = 1; i < flow.Nodes.Count; i++) Link(flow, flow.Nodes[i - 1], flow.Nodes[i]);
+        var now = DateTime.Now;
+        var elapsed = new System.Diagnostics.Stopwatch();
+        int logins = 0, reads = 0, starts = 0;
+        bool connected = false;
+        bool Read(FlowNode node, bool manual)
+        {
+            if (node == start) return manual;
+            if (node == offline) return logins == 0;
+            if (node != online) throw new InvalidOperationException(node.Id);
+            reads++;
+            return connected;
+        }
+        Task<FlowRunner.RunResult> ScanAt(bool manual) => PlcScanEngine.ScanWithCausesAsync(flow,
+            n => Task.FromResult<PlcSignal>(Read(n, manual)),
+            (n, _) =>
+            {
+                if (n == login)
+                {
+                    logins++;
+                    if (!live) now = now.AddSeconds(6);
+                    elapsed.Restart();
+                }
+                if (n == dragon) starts++;
+                return Ok(n);
+            }, false, manual, now: live ? DateTime.Now : now, delayClock: () => live ? DateTime.Now : now);
+
+        var first = await ScanAt(true);
+        Check(first.Message.Contains("30 秒") && !first.Steps.Any(step => step.StartsWith(online.Title))
+            && logins == 1 && reads == 0 && flow.RuntimeStates[online.Id].Deferred && flow.SatisfiedContacts.Contains(start.Id),
+            "手动登录成功后开始等待，保留手动信号，未读取或报告下游会话状态");
+        if (!live) Check(flow.DelayUntil[delay.Id] == now.AddSeconds(30), "登录耗时不抵扣等待时间");
+        connected = true;
+        if (live) await Task.Delay(29000);
+        else now = now.AddSeconds(29);
+        await ScanAt(false);
+        await ScanAt(true);
+        Check(logins == 1 && reads == 0 && starts == 0, "第 29 秒重扫和重复点击不重登、不提前判定");
+        if (live) await Task.Delay(1100);
+        else now = now.AddSeconds(1);
+        connected = live;
+        var due = await ScanAt(false);
+        if (live) Console.WriteLine($"First downstream sample at {elapsed.Elapsed.TotalSeconds:F3}s");
+        else
+        {
+            Check(reads == 1 && starts == 0 && !flow.RuntimeStates[online.Id].Deferred && flow.SatisfiedContacts.Contains(start.Id)
+                && due.Steps.Any(step => step.Contains("等待条件满足")),
+                "到期时尚未上线，仍保留本轮");
+            connected = true;
+            now = now.AddSeconds(2);
+            await ScanAt(false);
+        }
+        await ScanAt(false);
+        Check(starts == 1 && logins == 1 && flow.DelayUntil.Count == 0 && flow.SatisfiedContacts.Count == 0,
+            "等待后按最新状态启动一次一条龙，本轮结束释放锁存");
+    }
+
+    public static async Task<int> Main(string[] args)
+    {
+        if (args is ["--manual-delay-live"]) { await ManualLoginDelay(true); return fails; }
+        await ManualLoginDelay(false);
         var t=new DateTime(2026,11,18,4,0,0);
         // 无 END：循环执行——条件重新满足就再次执行，不设日界。
         int count=0;var f=Graph();

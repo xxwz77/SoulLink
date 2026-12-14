@@ -29,11 +29,11 @@ internal static class StartupRdpStatus
 
     internal static string Explain(StartupRdpAvailability value)=>value switch
     {
-        StartupRdpAvailability.SoulLinkAuthorized=>"启动时会使用 SoulLink RDP 连接该账号，并核验对端。",
+        StartupRdpAvailability.SoulLinkAuthorized=>"启动时会用 SoulLink RDP 自动连接。",
         StartupRdpAvailability.Ready=>"符合启动时自动连接条件。投送通道仍需会话连接成功。",
-        StartupRdpAvailability.SoulLinkPending=>"尚未核验此账号的启动授权。",
-        StartupRdpAvailability.SoulLinkExplicitOptIn=>"此账号仍需要你核验并启用启动授权。",
-        StartupRdpAvailability.SoulLinkRecheck=>"RDP 连接信息已变化。请打开画面核验，再返回这里启用启动授权。",
+        StartupRdpAvailability.SoulLinkPending=>"自动连接尚未就绪，请检查账号设置后重试。",
+        StartupRdpAvailability.SoulLinkExplicitOptIn=>"自动连接尚未启用，仍可手动打开画面。",
+        StartupRdpAvailability.SoulLinkRecheck=>"连接信息已变化。请先手动打开画面，再回来启用自动连接。",
         StartupRdpAvailability.NotLocal=>"此账号不是本机自动连接账户；启动时跳过。",
         StartupRdpAvailability.ManualDelivery=>"当前启用了手动代理模式；启动时不自动连接此账号。",
         StartupRdpAvailability.FreeRdpUnavailable=>"当前 FreeRDP 后端不可用；启动时不能自动连接此账号。",
@@ -85,7 +85,8 @@ internal sealed class StartupRdpRows
                 {
                     if (box.IsChecked == true)
                     {
-                        detail.Text = "正在核验此账号的连接设置。";
+                        detail.Text = "正在启用自动连接…";
+                        action.Visibility = Visibility.Collapsed;
                         _onSelection(item.Id, true);
                     }
                 }
@@ -112,15 +113,23 @@ internal sealed class StartupRdpRows
     {
         _onSelection(row.Item.Id,selected);
         RefreshRow(row);RefreshSummary();
+        if (selected && row.Item.Native && row.Item.Availability is
+            (StartupRdpAvailability.SoulLinkPending or StartupRdpAvailability.SoulLinkExplicitOptIn))
+        {
+            row.Box.ToolTip = row.Detail.Text = "正在启用自动连接…";
+            row.Action.Visibility = Visibility.Collapsed;
+        }
     }
 
     private static void RefreshRow(Row row)
     {
         bool selected=row.Box.IsChecked==true;
-        row.Detail.Text=(selected?"已勾选。":"未勾选。")+StartupRdpStatus.Explain(row.Item.Availability);
+        row.Detail.Text=!selected && row.Item.Native
+            ? "启动时不连接。需要时可手动打开画面。"
+            : (selected?"已勾选。":"未勾选。")+StartupRdpStatus.Explain(row.Item.Availability);
         row.Box.ToolTip=row.Detail.Text;
         bool canAuthorize = row.Item.Availability is StartupRdpAvailability.SoulLinkPending or StartupRdpAvailability.SoulLinkExplicitOptIn;
-        string action = canAuthorize ? "核验并启用" : "前往此账号";
+        string action = canAuthorize ? "启用自动连接" : "前往此账号";
         row.Action.Content = action;
         AutomationProperties.SetName(row.Action, row.Item.Caption + "，" + action);
         row.Action.Visibility = selected && (canAuthorize || row.Item.Availability == StartupRdpAvailability.SoulLinkRecheck)

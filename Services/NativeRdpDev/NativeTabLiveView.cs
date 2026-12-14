@@ -377,10 +377,10 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             if (!_localDelivery) (_view.Content as NativeGpuTabViewport)?.HideForDrain();
 #endif
             // Local recovery never interrupts an attempt that may already own the original desktop.
-            if ((_localDelivery || await _lifecycle.StopAsync(TimeSpan.FromSeconds(3))) && !_closed && _current())
+            if ((_localDelivery ? !_lifecycle.IsRunning : await _lifecycle.StopAsync(TimeSpan.FromSeconds(3))) && !_closed && _current())
             {
                 _prepareFailure=null;
-                if((!_localDelivery || intent == NativeTabIntent.PasswordLogin) && _prepareManual!=null &&
+                if(_prepareManual!=null &&
                     await _prepareManual() is {} result && result!=NativeAuthorizationResult.Ready)
                 { _prepareFailure=result; return; }
                 if(!_closed && _current())_lifecycle.TryStart(intent, passwordLogin);

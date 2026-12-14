@@ -9,7 +9,15 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
     private const int MaxRecordedNativeAttempts = 4096;
     private static readonly TimeSpan MaximumLease = TimeSpan.FromHours(1);
     private readonly Lock _sync = new();
+    private readonly Dictionary<(Guid Account, Guid Room), OnlineRenewal> _onlineRenewals = new();
     private DateTimeOffset Now => clock.GetUtcNow();
+
+    internal sealed class OnlineRenewal(CoopSelection selection, OnlineSlot pending)
+    {
+        internal CoopSelection Selection { get; } = selection;
+        internal OnlineSlot Pending { get; } = pending;
+        internal bool Reading { get; set; }
+    }
 
     internal CoopStatus Read(CoopSelection selected)
     {
@@ -61,6 +69,102 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
             if (!HasLease(slot, Now) || slot!.Online is not { } live || live.CommandId != commandId) return null;
             return new(selected.Room, selected.Seat, commandId, OnlineVerdict.LeaseConfirmed,
                 live.Lease, live.Until, live.Revision, selected.RoomCategory, slot.Selection.TrustedRoomName);
+        }
+    }
+
+    internal OnlineRenewal? BeginOnlineRenewal(CoopSelection selected, OnlineSlot expected)
+    {
+        if (SelectionRefusal(selected) != null) return null;
+        lock (_sync)
+        {
+            var key = (selected.Account, selected.Room);
+            var state = journal.Read(selected.Account);
+            var slot = Find(state, selected);
+            if (!HasLease(slot, Now) || slot!.Online != expected || expected.CommandId == Guid.Empty ||
+                expected.Revision <= 0 || expected.OperatorStopped || expected.TerminalReason != null ||
+                expected.ObservationEpoch == long.MaxValue || _onlineRenewals.ContainsKey(key)) return null;
+            var pending = expected with { RecheckRequired = true, ObservationEpoch = expected.ObservationEpoch + 1 };
+            if (!SaveRoom(state, slot with { Online = pending })) return null;
+            var renewal = new OnlineRenewal(selected, pending);
+            _onlineRenewals.Add(key, renewal);
+            return renewal;
+        }
+    }
+
+    internal void EndOnlineRenewal(OnlineRenewal renewal)
+    {
+        lock (_sync)
+        {
+            var key = (renewal.Selection.Account, renewal.Selection.Room);
+            if (_onlineRenewals.TryGetValue(key, out var active) && ReferenceEquals(active, renewal))
+                _onlineRenewals.Remove(key);
+        }
+    }
+
+    internal bool MaySendOnlineRenewal(OnlineRenewal renewal)
+    {
+        if (SelectionRefusal(renewal.Selection) != null) return false;
+        lock (_sync)
+        {
+            return !renewal.Reading && renewal.Pending.Until > Now &&
+                MatchesOnlineRenewal(renewal, Find(journal.Read(renewal.Selection.Account), renewal.Selection));
+        }
+    }
+
+    private bool MatchesOnlineRenewal(OnlineRenewal renewal, RoomState? slot) =>
+        slot is { Canceled: false, Online: { } online } && online == renewal.Pending &&
+        _onlineRenewals.TryGetValue((renewal.Selection.Account, renewal.Selection.Room), out var active) &&
+        ReferenceEquals(active, renewal);
+
+    internal async Task<CoopWriteOutcome> ReconcileOnlineRenewalAsync(OnlineRenewal renewal, Func<bool> authorize, CancellationToken ct)
+    {
+        var selected = renewal.Selection;
+        if (!Allowed(selected, authorize, ct)) return CoopWriteOutcome.Unknown;
+        lock (_sync)
+        {
+            if (renewal.Reading || !MatchesOnlineRenewal(renewal, Find(journal.Read(selected.Account), selected)))
+                return CoopWriteOutcome.Unknown;
+            renewal.Reading = true;
+        }
+        // The renewal write and its read-back own the same observation epoch.
+        // An unrelated read-back or revocation invalidates that epoch immediately.
+        var pending = renewal.Pending;
+        OnlineReceipt? reply = null;
+        try
+        {
+            reply = await ports.ReadOnlineAsync(selected, new(selected.Room, pending.CommandId),
+                () => StillReadOnline(selected, pending.CommandId, pending.ObservationEpoch, authorize, ct), ct)
+                .ConfigureAwait(false);
+        }
+        catch (Exception ex) when (IsUncertain(ex)) { }
+        if (!Allowed(selected, authorize, ct)) return CoopWriteOutcome.Unknown;
+        lock (_sync)
+        {
+            if (!MatchesOnlineRenewal(renewal, Find(journal.Read(selected.Account), selected))) return CoopWriteOutcome.Unknown;
+            return ApplyOnline(selected, pending.CommandId, reply, true, pending.ObservationEpoch);
+        }
+    }
+
+    internal bool MayContinuePresenceRide(CoopSelection selected, CoopPresenceRide reservation)
+    {
+        if (SelectionRefusal(selected) != null || reservation.OnlineCommand == Guid.Empty) return false;
+        lock (_sync)
+        {
+            var state = journal.Read(selected.Account);
+            var slot = Find(state, selected);
+            if (slot is not { Canceled: false, Online: { OperatorStopped: false, TerminalReason: null } online,
+                    PresenceRide: { } active } || slot.HasPendingPresenceGuestRelease ||
+                active.Ride != reservation.Ride || active.Execution != reservation.Execution ||
+                active.LocalAccountId != reservation.LocalAccountId || active.GroupName != reservation.GroupName ||
+                active.OnlineCommand != reservation.OnlineCommand || active.Lease != reservation.Lease ||
+                online.CommandId != reservation.OnlineCommand || online.Lease != reservation.Lease ||
+                online.OriginalOnlineCommand != reservation.OriginalOnlineCommand ||
+                !state.DispatchedAttempts.TryGetValue(reservation.Ride, out var status) ||
+                status is not (LocalExecutionState.Pending or LocalExecutionState.Running)) return false;
+            var now = Now;
+            if (HasLease(slot, now)) return true;
+            return online.Until > now && _onlineRenewals.TryGetValue((selected.Account, selected.Room), out var renewal) &&
+                Same(renewal.Selection, selected) && MatchesOnlineRenewal(renewal, slot);
         }
     }
 

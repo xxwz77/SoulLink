@@ -143,12 +143,40 @@ internal static class AutomationScheduleCheck
         await CheckScheduledReopen();
         CheckPreciseCatchUp();
         await CheckClockAndResume();
+        await CheckManualDelay();
 #if WINDOWS
         await CheckClockNotification();
 #endif
         await CheckEventsAndDue();
         await CheckConcurrentBusyRelease();
         Console.WriteLine("Automation scheduler, PLC scan and event fixtures passed.");
+    }
+
+    private static async Task CheckManualDelay()
+    {
+        using var f = new Harness();
+        var time = new DateTime(2040, 2, 3, 12, 0, 0);
+        long timestamp = Stopwatch.GetTimestamp();
+        var manual = Contact(FlowNodeType.TrigManual);
+        var login = new FlowNode { Kind = FlowNodeKind.Action, Type = FlowNodeType.ActSessionLogin };
+        var delay = new FlowNode { Kind = FlowNodeKind.Action, Type = FlowNodeType.ActDelay };
+        delay.Set("seconds", "30");
+        var flow = BuildFlow(manual, login, delay, Contact(FlowNodeType.TrigSessionOnline));
+        f.Prepare(flow);
+        f.Tick(time, timestamp);
+        await f.Drain();
+        await f.Manual(flow);
+        await f.Drain();
+        Require(f.Actions == 1 && flow.DelayUntil.GetValueOrDefault(delay.Id) == time.AddSeconds(30),
+            "Manual scan did not hand the pending wait to the scheduler.");
+        f.Online = true;
+        f.Tick(time.AddSeconds(29), timestamp + 29 * Stopwatch.Frequency);
+        await f.Drain();
+        Require(f.Actions == 1, "An account change bypassed the delay.");
+        f.Tick(time.AddSeconds(30), timestamp + 30 * Stopwatch.Frequency);
+        await f.Drain();
+        Require(f.Actions == 2 && f.CauseAt == time && flow.SatisfiedContacts.Count == 0,
+            "Manual continuation lost the trigger, repeated login or missed its deadline.");
     }
 
     private static async Task<(int Scans, long Bytes)> MeasureQuiet(int count, bool fixedCadence)

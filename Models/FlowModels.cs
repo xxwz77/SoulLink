@@ -441,7 +441,8 @@ namespace SoulLink.Models
         [JsonIgnore] public bool IsTrigger => Kind == FlowNodeKind.Trigger;
         [JsonIgnore] public bool IsContact => Kind == FlowNodeKind.Trigger || Kind == FlowNodeKind.Condition;
         [JsonIgnore] internal bool IsGroupStatusContact => Type is FlowNodeType.CondScriptGroupState or FlowNodeType.TrigScriptGroup;
-        [JsonIgnore] internal bool LatchesContact => Type != FlowNodeType.TrigManual && GetBool("latch", !IsGroupStatusContact);
+        [JsonIgnore] internal bool LatchesContact => Type == FlowNodeType.TrigManual
+            ? !Negated : GetBool("latch", !IsGroupStatusContact);
         public string Get(string key, string fallback = "") => Params != null && Params.TryGetValue(key, out var v) ? v ?? fallback : fallback;
         public int GetInt(string key, int fallback) => int.TryParse(Get(key), out int v) ? v : fallback;
         /// <summary>读小数参数（图片点选存的是归一化比例 0~1）。</summary>

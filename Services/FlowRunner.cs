@@ -409,7 +409,8 @@ namespace SoulLink.Services
                     },
                     allowDisabledManual: allowDisabledManual,
                     snapshotAtTrigger: notificationAccounts.Length == 0 ? null :
-                        at => CaptureNotificationLogs(notificationAccounts, flow.AccountId, sessionId, at), graph: graph).ConfigureAwait(false);
+                        at => CaptureNotificationLogs(notificationAccounts, flow.AccountId, sessionId, at), graph: graph,
+                    delayClock: static () => DateTime.Now).ConfigureAwait(false);
                 string stateAfter = System.Text.Json.JsonSerializer.Serialize(flow);
                 if (stateBefore != stateAfter && cfg.Automations.Contains(flow)) ConfigStore.Save(cfg);
                 LastScanAt = DateTime.Now;

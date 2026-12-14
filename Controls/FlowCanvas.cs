@@ -248,7 +248,7 @@ namespace SoulLink.Controls
             {
                 _liveOverrides[kv.Key] = new PlcNodeState
                 { Value=kv.Value.Value, Input=kv.Value.Input, Output=kv.Value.Output, Available=kv.Value.Available,
-                  ObservedGroupState=kv.Value.ObservedGroupState };
+                  Deferred=kv.Value.Deferred, ObservedGroupState=kv.Value.ObservedGroupState };
             }
             if (groupScopes != null)
                 foreach (var scope in groupScopes) _groupScopes[scope.Key] = scope.Value;
@@ -463,7 +463,7 @@ namespace SoulLink.Controls
                 System.Windows.Automation.AutomationProperties.SetName(border, nodeDetails.Title);
                 System.Windows.Automation.AutomationProperties.SetHelpText(border, nodeDetails.Detail);
             }
-            else if (n.IsContact) summary = (lit ? "● 满足 · " : "○ 不满足 · ") + summary;
+            else if (n.IsContact) summary = (live.Deferred ? "待判定 · " : lit ? "● 满足 · " : "○ 不满足 · ") + summary;
 
             var statusView = new TextBlock
             {
@@ -1014,7 +1014,7 @@ namespace SoulLink.Controls
                 bool present = TryLiveForPresentation(node, out var state);
                 bool groupCondition = FlowCanvasNodePresentation.IsGroupCondition(node);
                 bool lit = present && state.Value && (!groupCondition || state.Available);
-                bool unknown = node.IsContact && (!state.Available || (groupCondition && !present));
+                bool unknown = node.IsContact && !state.Deferred && (!state.Available || (groupCondition && !present));
                 var details = Details(node, present ? state : null);
                 if (details is { } nodeDetails && kv.Value.Box.ToolTip is TextBlock tip && tip.Text != nodeDetails.Detail)
                 {
@@ -1022,7 +1022,7 @@ namespace SoulLink.Controls
                     System.Windows.Automation.AutomationProperties.SetHelpText(kv.Value.Box, nodeDetails.Detail);
                 }
                 kv.Value.Status.Text = details?.Summary ?? (node.IsContact
-                    ? (unknown ? "⚠ 数据不可用 · " : lit ? "● 满足 · " : "○ 不满足 · ") + SummaryOf(node)
+                    ? (state.Deferred ? "待判定 · " : unknown ? "⚠ 数据不可用 · " : lit ? "● 满足 · " : "○ 不满足 · ") + SummaryOf(node)
                     : SummaryOf(node));
                 kv.Value.Status.Foreground = unknown ? UiBrush.Get("AmberBrush") : lit ? UiBrush.Get("MintBrush") : UiBrush.Get("TextSecondary");
                 kv.Value.Box.BorderBrush = UiBrush.Get(unknown ? "AmberBrush" : lit ? "MintBrush" : AccentResource(node.Kind));

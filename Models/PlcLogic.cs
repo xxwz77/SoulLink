@@ -13,6 +13,7 @@ namespace SoulLink.Models
         public bool Output;
         /// <summary>false=数据源未知/错误，不能因 NOT 被视为正常真。</summary>
         public bool Available = true;
+        internal bool Deferred { get; set; }
         internal string? ObservedGroupState { get; set; }
     }
 
@@ -46,6 +47,30 @@ namespace SoulLink.Models
                 ? node.Logic == FlowLogicOp.OR ? state.Input || raw : state.Input && raw
                 : state.Input;
             return state;
+        }
+
+        // Sampling a contact can consume a pulse. Leave its input untouched until the
+        // wait has expired. An independent OR input must still be able to run.
+        internal static HashSet<string> WaitingForDelay(AutomationFlow flow, IReadOnlyList<FlowNode> ordered,
+            Func<string, IReadOnlyList<string>> sources, DateTime now)
+        {
+            var waiting = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var node in ordered)
+            {
+                if (node.Type == FlowNodeType.ActDelay && node.GetInt("seconds", 10) > 0 &&
+                    (!flow.DelayUntil.TryGetValue(node.Id, out var until) || now < until))
+                {
+                    waiting.Add(node.Id);
+                    continue;
+                }
+                if (waiting.Count == 0) continue;
+                var inputs = sources(node.Id);
+                if (inputs.Count > 0 && (node.IsContact
+                    ? node.Logic == FlowLogicOp.AND && inputs.Any(waiting.Contains)
+                    : inputs.All(waiting.Contains)))
+                    waiting.Add(node.Id);
+            }
+            return waiting;
         }
 
         public static List<FlowNode> Topological(AutomationFlow flow)

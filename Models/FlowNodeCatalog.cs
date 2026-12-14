@@ -158,7 +158,7 @@ namespace SoulLink.Models
                   "错过预定时间后，可在设定的秒数内补跑，窗口可以跨午夜。0 秒：错过即跳过。", false));
             D(FlowNodeType.TrigInterval,FlowNodeKind.Condition,"定时·间隔","每到间隔时满足一次，随后恢复不满足","\uE916",P("intervalSeconds","间隔秒","600",FlowParamKind.Number));
             D(FlowNodeType.TrigSessionOnline,FlowNodeKind.Condition,"会话在线","目标账号的会话当前在线","\uE7EE");
-            D(FlowNodeType.TrigManual,FlowNodeKind.Condition,"手动","仅点击「立即运行」时满足","\uE768");
+            D(FlowNodeType.TrigManual,FlowNodeKind.Condition,"手动","点击「立即运行」触发一次，等待期间保持到本轮结束","\uE768");
             D(FlowNodeType.TrigLogMatch,FlowNodeKind.Condition,"日志匹配","只匹配窗口内的新日志；提交动作后，同一段日志不会再触发。","\uE8A5",
                 P("pattern","匹配内容"),P("isRegex","按正则匹配","false",FlowParamKind.Bool),P("withinSeconds","最近多少秒","10",FlowParamKind.Number,"仅匹配此时间内的新日志，执行失败也需要等待下一段匹配日志。"),
                 P("level","只匹配级别","",FlowParamKind.Select,"",false,"全部|","INF|INF","WRN|WRN","ERR|ERR"));

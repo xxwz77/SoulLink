@@ -77,7 +77,8 @@ internal sealed class NativeDeferredEnrollment(string packageRoot,NativeEnrollme
     {
         if(_manual.TryGetValue(exact.AccountId,out var m) && m.Valid && Current(exact) is {} s &&
             Plan(s,m.Plan.Enrollment,m.Peer,false)==m.Plan)return m.Plan;
-        return ReadStartupApproval(exact);
+        // Expiring a one-shot request must never switch it to unattended use.
+        return null;
     }
 
     internal bool TryPeer(NativeTabApproval exact,out DeferredPeerEvidence expected)
