@@ -110,12 +110,12 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
             positions = Steps.Select(s => new { id=s.Id,x=s.At.X,y=s.At.Y,type=s.Kind,move_mode=s.Move,
                 action=s.Action,action_params=s.Arguments,sync_point_id=s.Sync })
         });
-        return SeatRoute.ReadBgi(root,avatar,[]);
+        return SeatRoute.ReadBgi(root,avatar,[],file:true);
     }
 
     internal static byte[] FromBgi(byte[] bytes)
     {
-        using var doc = JsonDocument.Parse(bytes,new JsonDocumentOptions { AllowDuplicateProperties = false });
+        using var doc = SeatRoute.Document(bytes);
         var root = doc.RootElement;
         var info = root.GetProperty("info");
         static string Text(JsonElement e, string key) => e.TryGetProperty(key,out var p) ? p.GetString() ?? "" : "";
@@ -139,7 +139,7 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
         var read = Parse(output);
         foreach (var actor in Roles)
         {
-            var expected = SeatRoute.ReadBgi(root,actor,bytes);
+            var expected = SeatRoute.ReadBgi(root,actor,bytes,file:true);
             var actual = read.Compile(actor);
             if (actual.Length != expected.Length || expected.Where((n,i) =>
                 (n with { Commands = actual[i].Commands }) != actual[i] || !n.Commands.SequenceEqual(actual[i].Commands)).Any())
@@ -170,6 +170,212 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
 
 internal sealed partial class SeatNavigation
 {
+    // The historical offline export and its compatibility fixtures are
+    // isolated from playback. The executor only consumes source waypoints.
+    private static readonly WorldPoint SnowLaunch = new(3061, 9402);
+    private static readonly WorldPoint SnowGlide = new(3041.11, 9391.18);
+
+    // One continuously measured diagonal from the actual spawn to the lip.
+    // Keep custom scripts, all flight commands and both rendezvous intact.
+    private static SeatWaypoint[] SimplifySnowApproach(SeatWaypoint[] nodes)
+    {
+        if (nodes.Length < 16 || nodes[10] is not { Id: 11, Type: "teleport" } ||
+            nodes[10].Point.DistanceTo(new(3056.45,9414.49)) >= .1 ||
+            nodes[11] is not { Id: 12, Type: "path", Mode: "dash", Action: "" } ||
+            !Transit(nodes[11]) || nodes[11].Point.DistanceTo(new(3059.31,9416.48)) >= .1 ||
+            nodes[12] is not { Id: 13, Type: "orientation", Mode: "walk", Action: "combat_script", SyncPoint: "" } ||
+            nodes[12].Point.DistanceTo(new(3063.35,9397.88)) >= .1 ||
+            !nodes[12].Commands.SequenceEqual(SeatRoute.Compile(
+                "keydown(w),wait(0.3),dash,wait(0.4),dash,wait(1),dash,keyup(w),wait(0.7)", "")) ||
+            nodes[13] is not { Id: 14, Mode: "fly", Type: "path", Action: "combat_script", SyncPoint: "" } ||
+            nodes[13].Point.DistanceTo(SnowGlide) >= .1 ||
+            !nodes[13].Commands.SequenceEqual(SeatRoute.Compile("wait(0.4),j,wait(1.2),j", "")) ||
+            nodes[14] is not { Id: 15, Mode: "fly", Action: "stop_flying" })
+            return nodes;
+        return [..nodes[..11], nodes[11] with { Point = SnowLaunch }, ..nodes[13..]];
+    }
+
+    private static readonly WorldPoint RackTop = new(2686.4, 9324.0);
+    private static readonly WorldPoint RackAisle = new(2682.0, 9329.2);
+    private static readonly WorldPoint IceBend = new(2684.0, 9397.4);
+
+    // Reviewed right-hand passage around the ice. A diagonal from the old
+    // start clips the ice, but going too far east runs off the platform.
+    private static WorldPoint IcePassAim(WorldPoint here, WorldPoint goal)
+    {
+        double eastLimit = 2687.4 + Math.Max(0, 9396.3 - here.Y);
+        if (here.X >= eastLimit - .25)
+            return new(here.X - .9, here.Y - 2.8);
+        if (here.X < 2686 && here.Y > 9394.5) return new(2686.7, 9396.0);
+        if (here.X < 2689 && here.Y > 9392.5) return new(2689.7, 9393.5);
+        return goal;
+    }
+
+    // Keep the turn on the open street side of the lamp and the railing.
+    // Do not move action, synchronization or takeoff points.
+    private static void ApplyStreetGuides(SeatWaypoint[] nodes)
+    {
+        if (nodes.Length >= 6 && WestLedge(nodes[3], nodes[4]) &&
+            nodes[2] is { Type: "orientation", Commands: [{ Name: "keydown", Key: "W" },
+                { Name: "wait" }, { Name: "click", Key: "right" }, { Name: "keyup", Key: "W" }, { Name: "wait" }] })
+        {
+            // Drop onto the lower deck with a bounded walk. The old climb
+            // point lay past the pot and aimed directly at the outside rail.
+            nodes[2] = nodes[2] with { Commands = [new("keydown","W"), new("wait", A: 620),
+                new("keyup","W"), new("wait", A: 1000)] };
+            nodes[4] = nodes[4] with { Mode = "walk" };
+            if (WaitAtSamePot(nodes[4], nodes[5])) nodes[5] = nodes[5] with { Mode = "walk" };
+        }
+        // 07: square up to the low wall between the buttress and ice.
+        if (nodes.Length >= 10 && WestBoulderRoute(nodes[6], nodes[7]) &&
+            nodes[8] is { Id: 9, Mode: "jump", Action: "" } && Transit(nodes[8]) &&
+            nodes[8].Point.DistanceTo(new(2764.34, 9410.79)) < 0.1 &&
+            nodes[9].Point.DistanceTo(new(2765.60, 9403.01)) < 0.1)
+            {
+            nodes[7] = nodes[7] with { Point = WestRunUp };
+            nodes[8] = nodes[8] with { Point = WestRail };
+        }
+
+        if (nodes.Length > 7 && IsIceGate(nodes[4], nodes[5]) &&
+            nodes[6] is { Id: 7, Type: "path", Mode: "dash", Action: "", SyncPoint: "", Commands.Count: 0 } &&
+            nodes[6].Point.DistanceTo(new(2661.71, 9454.07)) < 0.1 &&
+            nodes[7].Point.DistanceTo(new(2665.95, 9440.75)) < 0.1)
+            nodes[6] = nodes[6] with { Point = new(2666.6, 9454.2) };
+
+        if (nodes.Length > 10 && IsIceGate(nodes[4], nodes[5]) &&
+            nodes[9] is { Id: 10, Type: "path", Mode: "dash", Action: "", SyncPoint: "", Commands.Count: 0 } &&
+            nodes[9].Point.DistanceTo(new(2648.26, 9458.00)) < 0.1 &&
+            nodes[10].Point.DistanceTo(new(2650.89, 9440.04)) < 0.1)
+        {
+            // The original stair base is inside the two posts.
+            if (Transit(nodes[10])) nodes[10] = nodes[10] with { Point = new(2649.2, 9440.04) };
+        }
+
+        if (nodes.Length >= 23 && IsIceGate(nodes[4], nodes[5]) &&
+            nodes[20] is { Id: 21, Mode: "dash" } && Transit(nodes[20]) &&
+            nodes[20].Point.DistanceTo(new(2684.26, 9395.89)) < .1 &&
+            nodes[21] is { Id: 22, Mode: "jump" } && Transit(nodes[21]) &&
+            nodes[21].Point.DistanceTo(new(2694.03, 9388.98)) < .1 &&
+            nodes[22].Point.DistanceTo(new(2695.67, 9386.13)) < .1)
+            nodes[20] = nodes[20] with { Point = IceBend };
+
+        // The pot is on top of the wooden stand. Approach from the
+        // crate side, climb the face and step onto the platform.
+        if (nodes.Length >= 30 && IsIceGate(nodes[4], nodes[5]) &&
+            nodes[27] is { Id: 28, Mode: "walk", Action: "" } && Transit(nodes[27]) &&
+            nodes[28] is { Id: 29, Mode: "jump", Action: "" } && Transit(nodes[28]) &&
+            nodes[27].Point.DistanceTo(new(2692.87, 9324.99)) < 0.1 &&
+            nodes[28].Point.DistanceTo(new(2686.83, 9323.70)) < 0.1 &&
+            nodes[29].Point.DistanceTo(new(2682.94, 9324.75)) < 0.1)
+        {
+            nodes[27] = nodes[27] with { Point = new(2692.3, 9324.6) };
+            nodes[28] = nodes[28] with { Point = RackTop };
+        }
+
+        // Leave the glider above the open snow. The old point can put
+        // the actor under the west overhang, facing into the rock.
+        if (nodes.Length >= 16 && nodes[14] is { Id: 15, Mode: "fly", Action: "stop_flying" } &&
+            nodes[13].Point.DistanceTo(new(3041.11,9391.18)) < .1 &&
+            nodes[14].Point.DistanceTo(new(3025.75,9384.50)) < .1 &&
+            nodes[15].Point.DistanceTo(new(3028.24,9377.12)) < .1)
+            nodes[14] = nodes[14] with { Point = SnowGlideAim };
+
+        // Turn over the gap before the opposite wall catches the glider.
+        if (nodes.Length > 16 && IsIceGate(nodes[4], nodes[5]) &&
+            nodes[15] is { Id: 16, Mode: "fly", Action: "" } && Transit(nodes[15]) &&
+            nodes[16] is { Id: 17, Mode: "fly" } && Transit(nodes[16]) &&
+            nodes[15].Point.DistanceTo(new(2686.36, 9446.03)) < 0.1 &&
+            nodes[16].Point.DistanceTo(new(2675.66, 9440.67)) < 0.1)
+        {
+            nodes[15] = nodes[15] with { Point = new(2682.7, 9452.2) };
+            nodes[16] = nodes[16] with { Point = new(2682.5, 9440.7) };
+        }
+    }
+
+    // 08: the east gate's ice spur catches the runner at (2725, 9477)
+    // if forward is held while turning out of the first fight.
+    private static bool IsIceGate(SeatWaypoint? from, SeatWaypoint to) =>
+        from is { Id: 5, Type: "path", Mode: "dash" } && to is { Id: 6, Type: "path", Mode: "dash" } &&
+        from.Point.DistanceTo(new(2736.07, 9487.57)) < 0.1 && to.Point.DistanceTo(new(2671.76, 9461.88)) < 0.1;
+
+    private static bool DoorJumpAligned(WorldPoint entry, WorldPoint exit, WorldPoint point, double? arrow) =>
+        arrow is double moving && point.DistanceTo(exit) <= entry.DistanceTo(exit) + 1 &&
+        (Math.Abs(SeatVision.AngleDifference(TargetHeading(entry, exit), moving)) <= 23 ||
+         Math.Abs(SeatVision.AngleDifference(TargetHeading(point, exit), moving)) <= 25);
+
+    // 07 crosses a ridge immediately before the first pot. The rail is
+    // only one running step beyond the target.
+    private static bool WestLedge(SeatWaypoint? from, SeatWaypoint to) =>
+        from is { Id: 4, Type: "path", Mode: "climb" } && from.Point.DistanceTo(new(2803.67, 9461.35)) < 0.1 &&
+        to is { Id: 5, Type: "target", SyncPoint: "fight_1" } && to.Point.DistanceTo(new(2801.74, 9463.41)) < 0.1;
+
+    private static readonly WorldPoint StairOpening = new(2654.6,9452.15);
+    // Hold the open strip until past the stair post. Turning directly to
+    // the foot from the lip makes the wall catch the character mid-jump.
+    private static WorldPoint StairApproachAim(WorldPoint here) =>
+        here.X > 2656 ? StairOpening :
+        here.X > 2651.9 ? new(2651.0,9452.2) : EastStairEntry;
+    private static readonly WorldPoint EastLampPass = new(2753,9474.2);
+    private static readonly WorldPoint SnowDoor = new(2971.2,9402.55);
+    private static readonly WorldPoint RailExit = new(2666.6, 9458.8);
+    private static readonly WorldPoint WestRunUp = new(2761.9, 9417.7);
+    private static readonly WorldPoint WestRail = new(2764.7, 9411.5);
+    private static readonly WorldPoint WestPass = new(2771.3, 9428.3);
+    private static bool WestBoulder(SeatWaypoint? from, SeatWaypoint to, WorldPoint? here) =>
+        (WestBoulderRoute(from, to) || (to.Point == WestRunUp || to.Point == WestApproach) && from is { Id: 7, Type: "teleport" }) && here is { X: > 2770, Y: > 9432.5 };
+
+    private static bool WestBoulderRoute(SeatWaypoint? from, SeatWaypoint to) =>
+        from is { Id: 7, Type: "teleport" } && from.Point.DistanceTo(new(2763.76, 9453.85)) < 0.1 &&
+        to is { Id: 8, Mode: "dash" } && Transit(to) && to.Point.DistanceTo(new(2760.33, 9417.90)) < 0.1;
+
+    private static bool IsNarrowDoor(SeatWaypoint? from, SeatWaypoint? to) =>
+        from is { Id: 6, Type: "target", Mode: "walk" } && to is { Id: 7, Type: "path", Mode: "jump" } &&
+        from.Point.DistanceTo(new(2966.94, 9402.73)) < 0.1 && to.Point.DistanceTo(new(2972.59, 9400.14)) < 0.1;
+
+    // 09: the straight line from the near edge of the arrival circle
+    // clips the pillar. Use the observed open side until the runner clears it.
+    private static bool IsPillarExit(SeatWaypoint? from, SeatWaypoint? to) =>
+        from is { Type: "path", Mode: "jump", Id: 6 } && to is { Type: "path", Mode: "dash", Id: 7 } &&
+        from.Point.DistanceTo(new(2436.29, 9253.18)) < 0.1 && to.Point.DistanceTo(new(2470.21, 9279.65)) < 0.1;
+
+    private static bool CanStepAroundPot(SeatWaypoint node, SeatMotion motion, double distance) =>
+        node is { Type: "target", Mode: "dash" or "run" or "walk", Action: "combat_script" } &&
+        node.SyncPoint.StartsWith("fight_", StringComparison.Ordinal) && motion == SeatMotion.Normal && distance > 4;
+
+    private static WorldPoint StairBearingPoint(SeatWaypoint node, WorldPoint here) =>
+        node.Id == 12 && here.X < 2658.5 ? new(2659.5, 9439.8) :
+        node.Id == 13 && here.Y < 9449.0 ? new(2660.3, 9451.5) : node.Point;
+
+    private static double EscapeHeading(SeatWaypoint node, WorldPoint here, double? normal, int attempt)
+    {
+        // Fixed lanes recorded from the route, never inferred from scenery.
+        if (node.Id == 30 && node.Point.DistanceTo(new(2682.94, 9324.75)) < 0.1)
+            return here.X > 2686 ? 0 : 270;
+        if (node.Id == 11 && node.Point.DistanceTo(new(2649.2, 9440.04)) < 0.1)
+            return here.X > 2650 ? 0 : 90;
+        if (node.Id == 12 && node.Point.DistanceTo(new(2663.04, 9442.36)) < 0.1)
+            return here.Y > 9442 ? 90 : 180;
+        if (node.Point == RailExit) return 270;
+        double goal = TargetHeading(here, node.Point);
+        if (normal is not double face) return goal + (attempt % 2 == 1 ? 90 : -90);
+        double diff = SeatVision.AngleDifference(goal, face);
+        if (Math.Abs(diff) > 115) return goal;
+        int side = diff >= 0 ? 1 : -1;
+        return face + side * (attempt % 2 == 1 ? 110 : -110);
+    }
+
+    private static bool PreciseApproach(SeatWaypoint node, SeatWaypoint? next) =>
+        node.Type == "target" && node.SyncPoint.StartsWith("fight_", StringComparison.Ordinal) ||
+        Transit(node) && node.Mode == "dash" && next is { Type: "path", Mode: "walk" or "fly" };
+
+    // A second barrier at the same pot keeps its script and loot rendezvous.
+    // It does not require a second precision approach during the skill animation.
+    private static bool WaitAtSamePot(SeatWaypoint? previous, SeatWaypoint node) =>
+        previous is { Type: "target", Action: "combat_script" } &&
+        node is { Type: "target", Action: "combat_script", Commands: [{ Name: "wait" }] } &&
+        previous.Point == node.Point && previous.SyncPoint.StartsWith("fight_", StringComparison.Ordinal) &&
+        node.SyncPoint.StartsWith("fight_", StringComparison.Ordinal);
+
     internal static SoulRoute.Leg[] BuildLegs(SeatWaypoint[] nodes,bool reviewed)
     {
         if (reviewed)
@@ -181,7 +387,7 @@ internal sealed partial class SeatNavigation
         var legs = new List<SoulRoute.Leg>();
         for (int j=0;j<nodes.Length;++j)
             if (nodes[j].Type == "teleport")
-                legs.Add(new PotRouteMap(nodes,j+1,reviewed && WestDescent(nodes),reviewed:reviewed).Export(nodes,j,reviewed));
+                legs.Add(new RouteProjection(nodes,j+1,reviewed && WestDescent(nodes),reviewed:reviewed).Export(nodes,j,reviewed));
         return legs.ToArray();
     }
 }

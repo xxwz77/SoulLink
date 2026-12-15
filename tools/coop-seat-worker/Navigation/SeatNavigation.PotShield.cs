@@ -196,9 +196,7 @@ internal sealed partial class SeatNavigation
         _pendingShield = null;
         _previousExpiry = window.ProtectedUntil;
         _pendingNode = node.Id;
-        // Only a verified new cooldown reserves the whole cycle in the A3 trial.
-        // A hit may cancel E. Probe the HUD again at a safe ground sample.
-        window.Attempt(start, GuardedSolo && !Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase));
+        window.Attempt(start, GuardedSolo);
         _game.Press("E");
         Shots?.Stage("shield-cast");
         for (int attempt = 0; attempt < (GuardedSolo ? 3 : 2); ++attempt)

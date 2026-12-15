@@ -42,6 +42,7 @@ internal sealed partial class CoopWaitRoomControl
     private readonly Button _offlineBindingChoice = new() { Content = "下线所选角色" };
     private readonly TextBlock _currentRole = Text("", "TextSecondary");
     private readonly TextBlock _defaultRoom = Text("默认上线房间：公共房间", "TextSecondary");
+    private readonly TextBlock _maintenanceNotice = Text("", "TextPrimary");
     private readonly TextBlock _onlineSummary = Text("", "TextSecondary");
     private readonly TextBlock _stageSummary = Text("", "TextSecondary");
     private readonly TextBlock _launchSummary = Text("", "TextSecondary");
@@ -119,6 +120,9 @@ internal sealed partial class CoopWaitRoomControl
         _offlineBindingChoice.Click += (_, _) => OfflineBindingChoice();
         roleHeader.Children.Add(role);
         roleHeader.Children.Add(_defaultRoom);
+        _maintenanceNotice.Visibility = Visibility.Collapsed;
+        AutomationProperties.SetLiveSetting(_maintenanceNotice, AutomationLiveSetting.Polite);
+        roleHeader.Children.Add(_maintenanceNotice);
         roleHeader.Children.Add(_bindingHint);
         roleHeader.Children.Add(_status);
         _launchSpacing = BuildLaunchSpacing();
@@ -183,6 +187,11 @@ internal sealed partial class CoopWaitRoomControl
 
     private void UpdateRoomSettings(CoopRoomSettingsApi.Settings? settings)
     {
+        SetPotAdministration(settings?.CanManageAll == true);
+        _maintenanceNotice.Text = settings?.Maintenance?.Notice ?? "";
+        _maintenanceNotice.Visibility = _maintenanceNotice.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+        foreach (var panel in _routePanels.Values) panel.SetMaintenance(_roomSettings.MaintenanceActive);
+        if (_roomSettings.MaintenanceActive) _online.IsEnabled = _depart.IsEnabled = false;
         _defaultRoom.Text = "默认上线房间：" + (settings?.Room?.Name ?? "公共房间");
         RenderMemberList();
         if (settings is { CanManage: true } or { CanManageAll: true })
@@ -529,7 +538,7 @@ internal sealed partial class CoopWaitRoomControl
     private void RenderService()
     {
         string connection = _loadedOrigin.Length == 0 ? "未配置联机服务器，请到网络设置填写地址。" : _roomFailure is { } failure
-            ? "后端连接异常 · " + failure : _rosterKnown ? "联机后台已连接"
+            ? "房间列表刷新未成功，将自动重试 · " + failure : _rosterKnown ? "联机后台已连接"
             : _roomRefreshing ? "正在连接联机后台…" : "联机后台等待刷新";
         if (_lastRoomSuccess is { } observed) connection += " · 最近成功刷新 " + Local(observed);
         _serviceStatus.Text = connection;
@@ -570,6 +579,7 @@ internal sealed partial class CoopWaitRoomControl
             : member != null ? $"角色在线{effectiveRole} · {member.DisplayRoom}。" : moderation switch
             {
                 "frozen" => "最近一次联机因角色或账号被冻结而中断或被拒。解冻后可重新上线。",
+                _ when _roomSettings.MaintenanceActive => "角色离线。联机维护期间暂停上线。",
                 "admin-offline" => "管理员已让该角色下线。可手动重新上线。",
                 _ => "角色离线。"
             };

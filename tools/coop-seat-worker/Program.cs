@@ -15,7 +15,34 @@ internal static class Program
 
     private static async Task<int> Main(string[] args)
     {
+        if (args is ["--list-ground" or "--plan-ground", ..]) return GroundRoutePlanner.Run(args);
+        if (args is ["--measure-bgi", _, ..])
+            return SeatNavigation.MeasureOriginals(args[1..]);
+        if (args is ["--check-file-routes", var routeFolder, "--avatar", var avatar] && PotRoutes.ValidName(avatar))
+            return BgiRouteAudit.Run(routeFolder, null, avatar: avatar, fileRoute: true);
+        if (args is ["--check-file-routes", var onlyFolder])
+            return BgiRouteAudit.Run(onlyFolder, null, fileRoute: true);
+        if (args is ["--check-bgi" or "--check-file-routes", var directory, "--pack", var pack, var pin, .. var extra])
+        {
+            if (extra.Length != 0 && (extra is not ["--avatar", var name] || !PotRoutes.ValidName(name))) return 2;
+            bool fileRoute = args[0] == "--check-file-routes";
+            try { return BgiRouteAudit.Run(directory, null, new MapPack(pack, pin), extra.LastOrDefault() ?? "", fileRoute); }
+            catch (Exception error) when (error is IOException or InvalidDataException or UnauthorizedAccessException
+                or ArgumentException or System.Text.Json.JsonException or InvalidOperationException or KeyNotFoundException)
+            {
+                Console.Error.WriteLine($"通用地图预检失败 · {error.GetType().Name}");
+                return 1;
+            }
+        }
+        if (args is ["--check-bgi", var folder, .. var options] && options.Length <= 1)
+            return BgiRouteAudit.Run(folder, options.FirstOrDefault());
 #if SOLO_MAP_REPLAY
+        if (args is ["--verify-overlap", var directoryOfCaptures])
+        {
+            Cv2.SetNumThreads(2);
+            await SeatTeleport.VerifyOverlapsAsync(directoryOfCaptures);
+            return 0;
+        }
         if (args is ["--verify-pot-teleport", var route07, var route09])
         {
             try
@@ -36,6 +63,7 @@ internal static class Program
             return SoulRoute.ConvertFile(source, destination);
         if (args is ["--verify-navigation"])
         {
+            GroundRoutePlanner.Verify();
             Cv2.SetNumThreads(2);
             SeatNavigation.Verify(null);
             return 0;
@@ -56,6 +84,7 @@ internal static class Program
                     throw new InvalidDataException("独立和旧版占位派单格式未正确区分。");
                 await GuestScript.VerifyAsync(AppContext.BaseDirectory);
                 await SoloCheck.VerifyAsync();
+                GroundRoutePlanner.Verify();
                 SeatNavigation.Verify(args.Length == 2 ? args[1] : null);
                 return 0;
             }
@@ -89,6 +118,7 @@ internal static class Program
             {
                 var job = await Wire.Read<Job>(pipe, lifetime.Token);
                 diagnostics = job.Diagnostics;
+                using var data = ExecutionData.Bind(job);
                 var replies = Channel.CreateBounded<Signal>(1);
                 var pump = WatchAsync(pipe, replies.Writer, lifetime);
                 try
@@ -123,11 +153,14 @@ internal static class Program
                         return response is { Kind: "go", Value: "back" or "wait" or "manual" or "offline" }
                             ? response.Value : throw new InvalidDataException();
                     }
+                    using var shared = job.Coordinator == null ? null :
+                        await SharedCompute.ConnectAsync(job.Coordinator, ct);
+                    SharedCompute.Current = shared;
                     await RunAsync(job, Meet, Report, Entry, value => stage = value, DiagnosticStage,
                         value => reason = value, Consult, ct);
                     await Wire.Write(pipe, new Signal("done"), ct);
                 }
-                finally { lifetime.Cancel(); await pump; }
+                finally { SharedCompute.Current = null; lifetime.Cancel(); await pump; }
             }
             finally { exclusive.Release(); }
             return 0;
@@ -156,6 +189,9 @@ internal static class Program
 
     private static string DiagnosticReason(Exception error) => error.GetBaseException() switch
     {
+        NavigationFailure { Message: "脱离墙面后未确认前进，停止持续按键" } => "wall-exit",
+        NavigationFailure { Message: "路线攀爬超时，未确认翻过墙沿" } => "wall-timeout",
+        NavigationFailure { Message: var message } when message.StartsWith("移动无进展", StringComparison.Ordinal) => "no-progress",
         NavigationFailure { Message: "当前原神 UID 与本轮派单账号不符" } => "game-account-mismatch",
         NavigationFailure { Message: "目标锚点显示为灰色，详情中没有传送选项，请检查是否已解锁" } => "teleport-locked",
         NavigationFailure { Message: "未识别原神队伍配置界面" } => "party-editor-missing",
@@ -186,6 +222,17 @@ internal static class Program
         NavigationFailure { Message: "未找到避开图标的地图拖动位置" } => "pan-unsafe",
         NavigationFailure { Message: "权杖厅落点未稳定，已停止前进" } => "hall-landing",
         NavigationFailure { Message: "权杖厅偏离平台路线，已停止前进" } => "hall-platform",
+        NavigationFailure { Message: "重新定位后离路线过远，未确认可回线路径" } => "route-reach",
+        NavigationFailure { Message: "回线时无法确认稳定地面与朝向" } => "route-unstable",
+        NavigationFailure { Message: "松键后仍在移动，未确认停稳" } => "route-sliding",
+        NavigationFailure { Message: "回线无进展，已松开按键" } => "route-stall",
+        NavigationFailure { Message: "回线后偏移增大，已松开按键" } => "route-worse",
+        NavigationFailure { Message: "反复偏离，三次回线后仍未稳定" } => "route-repeated",
+        NavigationFailure { Message: "木架起跳位置或方向未确认，已停止" } => "rack-entry",
+        NavigationFailure { Message: "木架正面分段起跳未确认，停止以免继续挤进夹缝" } => "rack-step",
+        NavigationFailure { Message: "木箱落脚过深，取消第二跳" } => "rack-deep",
+        NavigationFailure { Message: "木架下方连续出现积雪，未确认上架，停止绕行" } => "rack-snow",
+        NavigationFailure { Message: "木架落点画面不可用，未确认上架" } => "rack-frame",
         NavigationFailure failure when failure.Message.StartsWith("移动无进展，两次", StringComparison.Ordinal) => "solo-blocked",
         NavigationFailure failure when failure.Message.StartsWith("移动无进展", StringComparison.Ordinal) => "motion-blocked",
         NavigationFailure failure when failure.Message.StartsWith("镜头", StringComparison.Ordinal) => "camera-stall",
@@ -260,7 +307,54 @@ internal static class Program
         diagnostic("assets");
         var testGroups = !job.TestGuest ? [] : job.Routes.Select(id =>
             (Id: id, Routes: new GuestScriptAssets(root).SoloRoutes(id[0] - '0'))).ToArray();
-        var paths = guest || job.TestGuest ? [] : job.Routes.Select(id => PotRoutes.Resolve(Path.Combine(root, "Assets/routes"), id)).ToArray();
+        SeatWaypoint[]? fileNodes = null;
+        MapPack? filePack = null;
+        bool needsAvatar = false;
+        int checkingNode = 0;
+        void InspectNode(int id) => checkingNode = id;
+        NavigationFailure FileFailure(string code, string detail)
+        {
+            failureReason(code);
+            stage(checkingNode > 0 ? $"BGI · 节点 {checkingNode} · 预检 · " : "BGI · 预检 · ");
+            return new NavigationFailure(detail);
+        }
+        if (job.FileRoute is { } bytes)
+        {
+            try
+            {
+                fileNodes = SeatRoute.ParseFile(bytes, "", out needsAvatar, InspectNode);
+                filePack = MapPack.TryForRoute(fileNodes, ct);
+                if (filePack != null)
+                {
+                    try
+                    {
+                        using var loaded = filePack.OpenRouteMatcher(root);
+                        SeatRoute.CheckFileMap(fileNodes, filePack.Teleports, loaded, ct, InspectNode);
+                    }
+                    catch (Exception ex) when (MapPack.IsUnavailable(ex))
+                    {
+                        ct.ThrowIfCancellationRequested();
+                        filePack = null;
+                    }
+                }
+                if (filePack == null)
+                {
+                    checkingNode = 0;
+                    var catalog = new SeatTeleportCatalog(root);
+                    using var mini = ExecutionData.SharedMap(2048) ?? new SeatMapFeatures(root, 2048);
+                    SeatRoute.CheckFileMap(fileNodes, catalog, mini, ct, InspectNode);
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (fileNodes != null) throw FileFailure("file-map", "请核对传送点、地图层及所需地图分块");
+                throw ex is NotSupportedException
+                    ? FileFailure("file-action", "路线动作、移动方式或扩展参数尚不支持")
+                    : FileFailure("file-route", "请核对路线 JSON、坐标和动作参数");
+            }
+        }
+        var paths = guest || job.TestGuest || fileNodes != null ? [] : job.Routes.Select(id => ExecutionData.PotPath(root, id)).ToArray();
         foreach (var path in paths) SeatRoute.Read(path, job.Avatar);
         if (guest) new GuestScriptAssets(root).ReadSource();
         if (job.Solo) DebugShots.CleanPreviousRuns();
@@ -349,14 +443,19 @@ internal static class Program
             diagnostic("shots-start-path");
             report(DebugScreenshotPath.SharedNotice + Path.GetFileName(screenshotFolder));
             var notify = diagnostic;
-            diagnostic = code => { shots.Stage(code); notify(code); };
+            diagnostic = code =>
+            {
+                // Resume already marks the exact pre-input frame.
+                if (!code.StartsWith("resume-", StringComparison.Ordinal)) shots.Stage(code);
+                notify(code);
+            };
         }
-        using var overlay = job.Solo && Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase)
-            ? new GameWindow.PotOverlay(game) : null;
-        using var nav = new SeatNavigation(root, game, ct) { Diagnostic = diagnostic, Shots = shots, Overlay = overlay };
+        using var nav = new SeatNavigation(root, game, ct)
+            { Diagnostic = diagnostic, Shots = shots, FileMap = filePack };
         try
         {
             using var party = new PotParty(game);
+            if (job.Solo || fileNodes != null) nav.StrategyParty = party;
             async Task PrepareAsync(string label, bool probe)
             {
                 diagnostic("prepare-world");
@@ -380,7 +479,6 @@ internal static class Program
             }
             async Task RestoreAtStatueAsync()
             {
-                overlay?.Begin("99");
                 report("99 · 前往明蕴镇神像复苏");
                 diagnostic("route-99");
                 await nav.RecoverAtMingyunAsync();
@@ -404,6 +502,19 @@ internal static class Program
                 using var js = new GuestScript(root, game, nav, party, ct);
                 report("ready");
                 await js.RunAsync(job.Settings, job.Seat, report, diagnostic, job.Watch);
+                return;
+            }
+            if (fileNodes != null)
+            {
+                await PrepareAsync("BGI", true);
+                await party.VerifyRoundAccountAsync(job.Self, ct);
+                if (needsAvatar) nav.Avatar = await party.DeployedAvatarAsync(ct);
+                diagnostic("route-file");
+                nav.FileRouteMessage = message => report("BGI · 路线提示 · " + message);
+                nav.SoloProgress = point => { stage("BGI · " + point + " · "); report("BGI · " + point); };
+                await nav.RunFileAsync(fileNodes);
+                ct.ThrowIfCancellationRequested();
+                diagnostic("route-file-end");
                 return;
             }
             nav.Avatar = job.Avatar;
@@ -434,8 +545,7 @@ internal static class Program
                 report($"{id} · 已确认占位终点");
             }
             if (job.TestGuest) return;
-            nav.IsPotRoute = true;
-            nav.InspectBundledPots = job.Solo;
+            report("盗罐 · 使用原版 BGI 路线和通用导航");
             if (!job.Solo)
             {
                 await PrepareAsync("联机盗罐", true);
@@ -463,57 +573,18 @@ internal static class Program
                 await meet("party");
                 diagnostic("pots-party-ready");
             }
-            string? inspectionAvatar = null;
             for (int i = 0; i < paths.Length; ++i)
             {
                 string route = job.Routes[i];
                 stage(route + " 线传送 · ");
                 if (job.Solo)
                 {
-                    overlay?.Begin(route);
                     await PrepareAsync(route, i == 0);
-                    // Solo route debugging uses the deployed character. Keep matched party checks independent.
                     if (game.NeedsStatue) await RestoreAtStatueAsync();
                     nav.Avatar = await party.DeployedAvatarAsync(ct);
-                    if (inspectionAvatar != null && inspectionAvatar != nav.Avatar)
-                    {
-                        await RestoreAtStatueAsync();
-                        throw new NavigationFailure("出战角色已变化，已前往 99 明蕴镇神像，本轮未完成");
-                    }
-                    if (SeatNavigation.PreservesPotsFor(nav.Avatar)) inspectionAvatar = nav.Avatar;
-                    bool preserving = nav.GuardedSolo;
-                    nav.GuardedSolo |= SeatNavigation.PreservesPotsFor(nav.Avatar);
-                    // This DEV trial is confined to the A3 solo runner. Never change
-                    // the host, matched sessions, team preset or account binding.
-                    if (nav.Avatar == "尼可" && Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase))
-                    {
-                        nav.ChangeSoloAvatar = async (target, token) =>
-                        {
-                            await party.SelectActiveAvatarAsync(target, step =>
-                            {
-                                if (step != "pots-avatar-retry") return;
-                                overlay?.Log("动作中，重试切换" + target);
-                                shots?.Stage("swap-retry");
-                                report($"{route} · 动作中切换未生效，已复核后重试 {target}");
-                            }, token, retryBlocked: true);
-                            if (PotRoutes.AvatarKey(await party.DeployedAvatarAsync(token)) != PotRoutes.AvatarKey(target))
-                                throw new NavigationFailure("未确认策略角色，停止操作");
-                        };
-                        report("单人实跑 · 尼可跑图补盾，万叶聚怪，拾取圣遗物");
-                    }
-                    else if (nav.GuardedSolo && !preserving)
-                    {
-                        diagnostic("pots-preserved");
-                        report(Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase)
-                            ? "单人验点 · 到罐点拾取，怪区补盾，雪地定点下落"
-                            : "单人验点 · 不拾取，怪物区域允许罐边补盾，雪地指定位置允许下落攻击");
-                    }
-                    nav.VerifyStrategyAvatar = party.VerifyStrategyAvatarAsync;
-                    overlay?.Begin(route, nav.Avatar);
                     report(route + " · 出战角色 " + nav.Avatar);
                     nav.SoloProgress = point =>
                     {
-                        overlay?.Log(point);
                         stage(route + " · " + point + " · ");
                         report(route + " · " + nav.Avatar + " · " + point);
                     };
@@ -531,40 +602,20 @@ internal static class Program
                     await party.PickupAsync(token, returnToPot, job.RideEvents ?
                         name => report("ride:item:" + name) : null);
                 };
-                if (!job.Solo || Environment.UserName.Equals("A3", StringComparison.OrdinalIgnoreCase))
-                    nav.BeginLiftPickup = () => new PotParty.LiftPickup(party, shots, (name, stars) =>
+                nav.BeginLiftPickup = () => new PotParty.LiftPickup(party, shots, (name, stars) =>
                     {
                         string color = stars switch { 1 => "白色一星", 2 => "绿色二星", _ => "颜色待核" };
                         if (job.RideEvents) report("ride:item:" + name);
-                        overlay?.Log($"获得 {name} · {color}");
+                        nav.Overlay?.Log($"获得 {name} · {color}");
                         report($"{route} · 获得 {name} · {color}");
                         shots?.MarkLoot($"got-{name}-{stars}");
                     });
                 try { await nav.RunAsync(paths[i]); }
-                catch (InvalidOperationException) when (job.Solo && nav.GuardedSolo &&
-                    (nav.InspectionAvatarChanged || game.RevivedNearby) && !ct.IsCancellationRequested)
-                {
-                    game.RevivedNearby = false;
-                    await RestoreAtStatueAsync();
-                    throw new NavigationFailure("出战角色变化，已前往 99 明蕴镇神像，本轮未完成");
-                }
-                catch (InvalidOperationException ex) when (job.Solo && nav.ShelterOnFailure &&
-                    !ct.IsCancellationRequested && ex.InnerException is NavigationFailure or TimeoutException)
-                {
-                    // A failed east approach leaves the party exposed to pursuers.
-                    // User cancellation never starts another teleport.
-                    await RestoreAtStatueAsync();
-                    throw new NavigationFailure(ex.Message + " · 已回 99 神像，本轮未完成");
-                }
                 catch (InvalidOperationException) when (job.Solo && game.RevivedNearby && !ct.IsCancellationRequested)
                 {
                     game.RevivedNearby = false;
                     nav.Avatar = await party.DeployedAvatarAsync(ct);
-                    nav.GuardedSolo |= SeatNavigation.PreservesPotsFor(nav.Avatar);
-                    if (inspectionAvatar != null && inspectionAvatar != nav.Avatar)
-                        throw new NavigationFailure("复苏后出战角色变化，停止本轮保罐验点");
                     report(route + " · 已就近复苏，重试当前路线");
-                    overlay?.Begin(route, nav.Avatar);
                     diagnostic("route-" + route);
                     await nav.RunAsync(paths[i]);
                 }

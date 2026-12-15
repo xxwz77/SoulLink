@@ -11,18 +11,22 @@ using System.Security.Principal;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink.Plugins;
+using SharedDispatch = System.Func<string, System.Func<bool>,
+    System.Func<System.IO.Stream, int, string, System.Threading.CancellationToken, System.Threading.Tasks.Task>,
+    System.Threading.CancellationToken, System.Threading.Tasks.Task>;
 
 namespace SoulLink.Services;
 
 // Created only after the catalog binding, whole bundle and author proof were verified.
 // All runtime files come from the same open archive. Never resolve a worker via PATH.
-internal sealed class VerifiedSessionWorker : IDesktopSessionWorker, IDisposable
+internal sealed class VerifiedSessionWorker : IDesktopSessionWorker, IServiceProvider, IDisposable
 {
     private const string Entry = CommunityModulePackage.WorkerEntry;
     private readonly string directory;
     private readonly List<FileStream> pins = [];
     private readonly IDesktopWorkerModule module;
     private readonly CancellationTokenSource stop = new();
+    private readonly SharedModuleProcess? coordinator;
     public bool ExperimentalEnabled => ExperimentalModule.Enabled;
 
     internal VerifiedSessionWorker(IDesktopWorkerModule owner, byte[] signedBundle)
@@ -66,12 +70,27 @@ internal sealed class VerifiedSessionWorker : IDesktopSessionWorker, IDisposable
                 if (!CryptographicOperations.FixedTimeEquals(digest.GetHashAndReset(), SHA256.HashData(pin)))
                     throw new InvalidDataException("工作进程文件与签名包不符。");
             }
+            // Only offer the optional service when the entire entry point came from the pinned archive.
+            if (SharedModuleProcess.HasEntry(zip))
+                coordinator = new SharedModuleProcess(directory, module.Id);
         }
         catch { Dispose(); throw; }
     }
 
-    public async Task RunAsync(string accountId, Func<bool> authorized,
+    public object? GetService(Type type) => type == typeof(SharedDispatch) && coordinator != null
+        ? (SharedDispatch)RunSharedAsync : null;
+
+    public Task RunAsync(string accountId, Func<bool> authorized,
         Func<Stream, CancellationToken, Task> communicate, CancellationToken ct)
+        => RunVerifiedAsync(accountId, authorized, (pipe, _, _, _, token) => communicate(pipe, token), ct);
+
+    private Task RunSharedAsync(string accountId, Func<bool> authorized,
+        Func<Stream, int, string, CancellationToken, Task> communicate, CancellationToken ct)
+        => RunVerifiedAsync(accountId, authorized, (pipe, pid, session, sid, token) =>
+            coordinator!.RunAsync(pid, session, sid, (central, endpoint) => communicate(pipe, central, endpoint, token), token), ct);
+
+    private async Task RunVerifiedAsync(string accountId, Func<bool> authorized,
+        Func<Stream, int, int, string, CancellationToken, Task> communicate, CancellationToken ct)
     {
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, stop.Token, ModuleMessaging.AccountLifetime);
         var cfg = App.Config;
@@ -118,7 +137,7 @@ internal sealed class VerifiedSessionWorker : IDesktopSessionWorker, IDisposable
         try
         {
             ApplicationLog.Write("app", $"module={module.Id} session={session.Id} worker=connected");
-            await communicate(pipe, lifetime.Token).ConfigureAwait(false);
+            await communicate(pipe, result.Pid, session.Id, sid, lifetime.Token).ConfigureAwait(false);
         }
         finally
         {

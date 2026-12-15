@@ -42,7 +42,7 @@ internal sealed partial class SeatNavigation
         if (key == commands.Count) return;
         Shots?.Stage("skill-retry");
         SoloProgress?.Invoke("技能仍就绪，原地补放一次");
-        await ExecuteAsync(PotCommands(commands.Skip(key).ToArray()), null);
+        await ExecuteAsync(ExecutionCommands(commands.Skip(key).ToArray()), null);
         if (LiftStillReady())
         {
             await Task.Delay(180, _ct);

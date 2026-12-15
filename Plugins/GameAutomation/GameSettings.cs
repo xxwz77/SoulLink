@@ -10,7 +10,7 @@ namespace SoulLink.CoopSeat;
 // Linked into both modules. Only UI actions write, and always merge the current snapshot.
 // Ignore any legacy UID. The linked co-op role is the only identity source.
 internal sealed record GameConfig(string Avatar = "", string GamePath = "", string TeamName = "",
-    string[]? Routes = null, string Room = "", bool SkipImport = false);
+    string[]? Routes = null, string Room = "", bool SkipImport = false, string SoloUid = "");
 internal static class GameSettings
 {
     // Resolve at use time. Do not turn an inferred path into a permanent override.
@@ -52,36 +52,63 @@ internal static class GameSettings
         return GameExecutable.Validate(value.GetString()!);
     }
 
-    private static string FileName(string profile)
+    internal sealed record Client(string GamePath, bool SkipImport);
+    internal sealed record Pots(string Avatar, string TeamName, string[]? Routes, string Room, string SoloUid = "");
+    private static readonly object Gate = new();
+
+    private static (string Client, string Pots) Paths(string profile, string account)
+    {
+        var user = AccountScope.Accounts().Single(a => a.Id == account).UserName;
+        var name = ExecutorFiles.Session(profile, account, user) + ".json";
+        string FileFor(string module) => Path.Combine(ExecutorFiles.Folder(AppIdentity.DataDir, module, "配置文件"), name);
+        return (FileFor("执行器"), FileFor("联机罐子"));
+    }
+
+    private static void Save(string profile, string account, GameConfig value, GameConfig? prior = null)
     {
         if (profile != ModuleMessaging.ProfileKey) throw new InvalidOperationException("登录账号已改变。");
-        return Path.Combine(AppIdentity.DataDir, "game-automation", profile + ".json");
+        var paths = Paths(profile, account);
+        static Client Device(GameConfig v) => new(v.GamePath, v.SkipImport);
+        static Pots Role(GameConfig v) => new(v.Avatar, v.TeamName, v.Routes, v.Room, v.SoloUid);
+        if (prior == null || Device(value) != Device(prior))
+            ExecutorFiles.Write(paths.Client, JsonSerializer.SerializeToUtf8Bytes(Device(value), ExecutorFiles.Json), prior != null);
+        if (prior == null || Role(value) != Role(prior))
+            ExecutorFiles.Write(paths.Pots, JsonSerializer.SerializeToUtf8Bytes(Role(value), ExecutorFiles.Json), prior != null);
     }
 
     internal static Dictionary<string, GameConfig> Read(string profile)
     {
-        var file = FileName(profile);
-        if (!File.Exists(file)) return new();
-        using var stream = new FileStream(file, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete);
-        var settings = JsonSerializer.Deserialize<Dictionary<string, GameConfig>>(stream) ?? throw new InvalidDataException();
-        foreach (var (account, config) in settings)
-            if (config.Routes is { } routes && routes.Contains("99"))
-                settings[account] = config with { Routes = routes.Where(id => id != "99").ToArray() };
-        return settings;
+        if (profile != ModuleMessaging.ProfileKey) throw new InvalidOperationException("登录账号已改变。");
+        var file = Path.Combine(AppIdentity.DataDir, "game-automation", profile + ".json");
+        var legacy = File.Exists(file) ? ExecutorFiles.Load<Dictionary<string, GameConfig>>(file) : new();
+#if LEGACY_EXECUTOR_HOST
+        return legacy;
+#else
+        var values = new Dictionary<string, GameConfig>();
+        foreach (var account in AccountScope.Accounts())
+        {
+            var id = account.Id;
+            var paths = Paths(profile, id);
+            if (!File.Exists(paths.Client) || !File.Exists(paths.Pots))
+                Save(profile, id, legacy.GetValueOrDefault(id) ?? new GameConfig());
+            var client = ExecutorFiles.Load<Client>(paths.Client);
+            var role = ExecutorFiles.Load<Pots>(paths.Pots);
+            values.Add(id, new(role.Avatar, client.GamePath, role.TeamName,
+                role.Routes?.Where(k => k != "99").ToArray(), role.Room, client.SkipImport, role.SoloUid));
+        }
+        return values;
+#endif
     }
 
     internal static void Update(string profile, Action<Dictionary<string, GameConfig>> change)
     {
-        var values = Read(profile);
-        change(values);
-        var file = FileName(profile);
-        Directory.CreateDirectory(Path.GetDirectoryName(file)!);
-        var temporary = file + "." + Guid.NewGuid().ToString("N");
-        try
+        lock (Gate)
         {
-            File.WriteAllBytes(temporary, JsonSerializer.SerializeToUtf8Bytes(values));
-            File.Move(temporary, file, true);
+            var values = Read(profile);
+            var original = new Dictionary<string, GameConfig>(values);
+            change(values);
+            foreach (var (account, value) in values)
+                if (original[account] != value) Save(profile, account, value, original[account]);
         }
-        finally { File.Delete(temporary); }
     }
 }

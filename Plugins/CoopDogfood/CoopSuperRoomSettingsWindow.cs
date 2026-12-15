@@ -70,12 +70,22 @@ internal sealed class CoopSuperRoomSettingsWindow : CoopAdminWindow
         form.Children.Add(Field("匹配模式", _mode));
         form.Children.Add(Field("每天开始协助的时间（HH:mm，可空）", _assist));
         form.Children.Add(Field("时区（例如 +08:00）", _offset));
-        form.Children.Add(new WrapPanel { Children = { _save, _delete } });
-        form.Children.Add(Status);
-        var editor = Card(new ScrollViewer
+        var fields = new ScrollViewer
         {
             Content = form, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, Focusable = false
-        });
+        };
+        // Keep the buttons after the fields in tab order, outside both scroll areas.
+        var footer = new StackPanel { Margin = new Thickness(0, 10, 0, 0) };
+        footer.Children.Add(new WrapPanel { Children = { _save, _delete } });
+        Status.Margin = new Thickness(0);
+        footer.Children.Add(Status);
+        var pane = new Grid();
+        pane.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        pane.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        Grid.SetRow(footer, 1);
+        pane.Children.Add(fields);
+        pane.Children.Add(footer);
+        var editor = Card(pane);
         Grid.SetColumn(editor, 2);
         grid.Children.Add(editor);
         SetBody(grid);
@@ -162,9 +172,16 @@ internal sealed class CoopSuperRoomSettingsWindow : CoopAdminWindow
         bool editing = _editing;
         _editing = true;
         string? ownerId = _owner.SelectedValue as string;
-        _members.ItemsSource = _available.Where(entry => !AccountIds.Equals(entry.Id, ownerId)).ToArray();
+        // Keep the server-confirmed members first, in the existing name order.
+        // A draft checkbox change must not move the item under the pointer.
+        var saved = (_current?.MemberIds ?? []).ToHashSet(AccountIds);
+        var choices = _available.Where(entry => !AccountIds.Equals(entry.Id, ownerId))
+            .OrderByDescending(entry => saved.Contains(entry.Id)).ToArray();
+        _members.UnselectAll();
+        _members.ItemsSource = choices;
         foreach (RoomOwner entry in _members.Items)
             if (selected.Contains(entry.Id)) _members.SelectedItems.Add(entry);
+        if (choices.Length > 0) _members.ScrollIntoView(choices[0]);
         _editing = editing;
         UpdateControls();
     }
@@ -187,20 +204,10 @@ internal sealed class CoopSuperRoomSettingsWindow : CoopAdminWindow
         bool priority = _mode.SelectedIndex == 1;
         string? time = priority && _assist.Text.Trim() is { Length: > 0 } value ? value : null;
         int offset = _current?.TimeZoneOffsetMinutes ?? 480;
-        if (priority && !TryOffset(_offset.Text.Trim(), out offset)) return false;
+        if (priority && !Room.TryOffset(_offset.Text.Trim(), out offset)) return false;
         room = new Room(_name.Text.Trim(), priority ? "priority" : "assist", time, offset);
         return room.IsValid &&
             (_current is not { } current || !AccountIds.Equals(owner, current.OwnerId) || members != null || room != current.Settings);
-    }
-
-    private static bool TryOffset(string text, out int minutes)
-    {
-        minutes = 0;
-        if (text.Length != 6 || text[0] is not ('+' or '-') ||
-            !TimeSpan.TryParseExact(text.AsSpan(1), @"hh\:mm", CultureInfo.InvariantCulture, out var time))
-            return false;
-        minutes = (int)time.TotalMinutes * (text[0] == '-' ? -1 : 1);
-        return minutes is >= -720 and <= 840;
     }
 
     protected override void UpdateControls()

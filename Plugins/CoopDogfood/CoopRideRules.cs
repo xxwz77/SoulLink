@@ -138,6 +138,8 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
         if (!result.Started)
             CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车准备", "失败",
                 $"{result.Reason}（{reference}）", result.SessionId);
+        else if (result.Phase == "foreground_unconfirmed")
+            Log("已核实 BetterGI 进程，前台未确认，继续跟踪本车配置组", result.SessionId);
         else
             Log("已确认启动 BetterGI", result.SessionId);
         return result.Started;
@@ -149,10 +151,11 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
         var evidence = await seat.ReadAsync(ct).ConfigureAwait(false);
         if (seat.IsHost)
         {
-            if (evidence.HostReturned)
-                await seat.ReportAsync("host-returned", null, ct).ConfigureAwait(false);
-            else if (evidence.GroupEnded || seat.HostRuntimeEnded)
-                await seat.ReportAsync("host-stopped", null, ct).ConfigureAwait(false);
+            if (evidence.HostReturned || evidence.GroupEnded || seat.HostRuntimeEnded)
+            {
+                var terminal = manualHostTasks.HostTerminalObservation(Presence, seat.SeatId, seat.RideId, evidence, seat.HostRuntimeEnded);
+                if (terminal != null) await seat.ReportAsync(terminal, null, ct).ConfigureAwait(false);
+            }
             else if (evidence.HostAllPositioned)
                 await seat.ReportAsync("host-positioned", null, ct).ConfigureAwait(false);
         }

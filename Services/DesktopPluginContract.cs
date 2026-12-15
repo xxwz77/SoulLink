@@ -25,6 +25,12 @@ public interface IDesktopLobbyTabs : ISoulLinkDesktopPlugin
 /// <summary>启用时将模块的主视图加入桌面侧栏。</summary>
 public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
 
+/// <summary>从已启用的模块取得一次性数据副本。接收方负责按约定的版本校验数据。</summary>
+public interface IDesktopDataSource : ISoulLinkDesktopPlugin
+{
+    byte[] Snapshot(string operation, string accountId);
+}
+
 /// <summary>签名模块仅能启动自己发布包内的工作进程。管道与登录身份由宿主核验。</summary>
 public interface IDesktopWorkerModule : ISoulLinkDesktopPlugin
 {
@@ -33,6 +39,12 @@ public interface IDesktopWorkerModule : ISoulLinkDesktopPlugin
 
 public interface IDesktopSessionWorker
 {
+    // Optional IServiceProvider service for packages with a signed worker/SoulLink.Coordinator
+    // executable. Func<string, Func<bool>, Func<Stream,int,string,CancellationToken,Task>,
+    // CancellationToken,Task> has the same lifetime and authorization as RunAsync. The extra
+    // arguments are the coordinator PID and one-use pipe name for this verified session worker.
+    // The coordinator receives "endpoint workerPid sessionId sid" lines on stdin; EOF retires it.
+    // Both ends must verify the peer before exchanging any task data.
     bool ExperimentalEnabled { get; }
     Task RunAsync(string accountId, Func<bool> authorized,
         Func<System.IO.Stream, CancellationToken, Task> communicate, CancellationToken ct);

@@ -228,12 +228,12 @@ internal sealed partial class PotParty
         return new(menu, name, deploy);
     }
 
-    internal async Task SelectActiveAvatarAsync(string avatar, Action<string> progress, CancellationToken ct, string fallbackTeam = "", bool retryBlocked = false)
+    internal async Task SelectActiveAvatarAsync(string avatar, Action<string> progress, CancellationToken ct, string fallbackTeam = "", bool retryBlocked = false, Func<Task>? adjustPosition = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         avatar = avatar.Trim().Normalize(NormalizationForm.FormC);
         if (avatar.Length == 0) return;
-        try { await ActivateAsync(avatar, progress, ct, fallbackTeam, retryBlocked); }
+        try { await ActivateAsync(avatar, progress, ct, fallbackTeam, retryBlocked, adjustPosition); }
         finally
         {
             _portraitModel?.Dispose();
@@ -245,13 +245,14 @@ internal sealed partial class PotParty
         target is >= 1 and <= 4 && original is >= 1 and <= 4 && target != original &&
         active == original && presses is >= 1 and < 4 && elapsed >= 630;
 
-    private async Task ActivateAsync(string avatar, Action<string> progress, CancellationToken ct, string fallbackTeam, bool retryBlocked)
+    private async Task ActivateAsync(string avatar, Action<string> progress, CancellationToken ct, string fallbackTeam, bool retryBlocked, Func<Task>? adjustPosition)
     {
         progress("pots-avatar");
         string name = avatar switch { "万叶" => "枫原万叶", "少女" => "哥伦比娅", _ => avatar };
         AvatarReading? previous = null;
         int? pressed = null;
         int original = 0, attempts = 0;
+        bool refused = false;
         int delay = 0;
         var clock = Stopwatch.StartNew();
         while (clock.Elapsed < PartyUiWait)
@@ -271,7 +272,16 @@ internal sealed partial class PotParty
                     {
                         candidate = FindAvatar(frame, name);
                         if (retryBlocked && candidate is { Active: false, Slot: > 0 })
+                        {
                             _ = ReadPartyRows(frame, out active);
+                            if (adjustPosition != null && !refused && pressed == candidate.Value.Slot &&
+                                active == original && attempts >= 1)
+                            {
+                                var words = _game.ReadText(frame, new Rect(630, 157, 660, 128));
+                                refused = string.Concat(words.Select(word => word.Text))
+                                    .Contains("无法切换目标角色", StringComparison.Ordinal);
+                            }
+                        }
                     }
                 }
             }
@@ -300,6 +310,14 @@ internal sealed partial class PotParty
                 }
                 if (pressed == null || retryBlocked && pressed == current.Slot)
                 {
+                    if (adjustPosition != null && refused && attempts >= 2)
+                    {
+                        await adjustPosition();
+                        adjustPosition = null;
+                        previous = null;
+                        clock.Restart();
+                        continue; // Recheck both slots after moving before pressing a key.
+                    }
                     if (pressed == null) original = active;
                     progress(attempts == 0 ? "pots-avatar-activate" : "pots-avatar-retry");
                     ++attempts;
@@ -323,6 +341,61 @@ internal sealed partial class PotParty
     }
 
     private int _deployedSlot;
+
+    // One snapshot per strategy, not per named row. A missing or ambiguous
+    // portrait is not evidence that the named character is absent.
+    internal async Task<(string Active, string[] Members)> StrategyPartyAsync(CancellationToken ct)
+    {
+        string[]? previous = null;
+        int previousSlot = 0;
+        try
+        {
+            for (int attempt = 0; attempt < 10; attempt++)
+            {
+                if (attempt > 0) await Task.Delay(attempt < 3 ? 80 : 180, ct);
+                ct.ThrowIfCancellationRequested();
+                using var frame = GameVision.CaptureIfAvailable(_game, fresh: true);
+                if (frame == null || !IsMain(frame) || ReadPartyRows(frame, out int active) is not { } rows ||
+                    active < 1 || active > rows.Count)
+                {
+                    previous = null;
+                    continue;
+                }
+                var names = new string[rows.Count];
+                foreach (var row in rows)
+                    names[row.Slot - 1] = PortraitName(frame, row.Center) ?? "";
+                if (attempt >= 2 && names.Contains(""))
+                {
+                    _portraitNames ??= File.ReadAllLines(Path.Combine(GameVision.Assets, "avatar_side_names.txt"));
+                    var lines = ReadLines(frame, AvatarNamesArea).ToArray();
+                    foreach (var row in rows.Where(r => names[r.Slot - 1].Length == 0))
+                    {
+                        var found = lines.Where(line => Math.Abs(Center(line).Y - row.Center.Y) <= 17)
+                            .Select(PartyLineText).Where(name => _portraitNames.Contains(name)).ToArray();
+                        if (found.Length == 1) names[row.Slot - 1] = found[0];
+                    }
+                }
+                if (names.Any(string.IsNullOrEmpty) || names.Distinct().Count() != names.Length)
+                {
+                    previous = null;
+                    continue;
+                }
+                if (previousSlot == active && previous != null && previous.SequenceEqual(names))
+                {
+                    _deployedSlot = active;
+                    return (names[active - 1], names);
+                }
+                previous = names;
+                previousSlot = active;
+            }
+            throw new NavigationFailure("队伍栏角色未能连续确认，已停止简易策略。");
+        }
+        finally
+        {
+            _portraitModel?.Dispose();
+            _portraitModel = null;
+        }
+    }
 
     internal async Task<string> VerifyStrategyAvatarAsync(string current, CancellationToken ct)
     {
@@ -411,17 +484,25 @@ internal sealed partial class PotParty
         // It is loaded only while preparing a requested avatar, never in the navigation loop.
         using var side = new Mat(frame, new Rect(index.X - 99, index.Y - 55, 82, 82));
         if (Cv2.Mean(side).Val0 < 1) return null;
+#if !CAPTURE_TEST
+        if (SharedCompute.Current is { } shared) return shared.Portrait(side);
+#endif
         _portraitNames ??= File.ReadAllLines(Path.Combine(GameVision.Assets, "avatar_side_names.txt"));
         _portraitModel ??= OpenCvSharp.Dnn.CvDnn.ReadNetFromOnnx(
             File.ReadAllBytes(Path.Combine(GameVision.Assets, "avatar_side_classify_sim.onnx")))
             ?? throw new NavigationFailure("无法加载角色侧头像模型");
+        return ClassifyPortrait(_portraitModel, _portraitNames, side);
+    }
+
+    internal static string? ClassifyPortrait(OpenCvSharp.Dnn.Net model, string[] names, Mat side)
+    {
         using var blob = OpenCvSharp.Dnn.CvDnn.BlobFromImage(side, 1.0 / 255, new Size(64, 64), swapRB: true);
-        _portraitModel.SetInput(blob);
-        using var scores = _portraitModel.Forward();
-        if (scores.Rows != 1 || scores.Cols != _portraitNames.Length)
+        model.SetInput(blob);
+        using var scores = model.Forward();
+        if (scores.Rows != 1 || scores.Cols != names.Length)
             throw new NavigationFailure("角色侧头像模型与名称表不匹配");
         Cv2.MinMaxLoc(scores, out _, out double confidence, out _, out Point best);
-        return confidence >= 0.85 ? _portraitNames[best.X] : null;
+        return confidence >= 0.85 ? names[best.X] : null;
     }
 
     private OpenCvSharp.Dnn.Net? _portraitModel;

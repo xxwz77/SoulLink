@@ -139,6 +139,43 @@ public static class PlcScanCheck
         var waitGone=Graph();waitGone.FindNode("c")!.Type=FlowNodeType.CondProcessExists;waitGone.FindNode("c")!.Set("expect","不存在");int gone=0;
         await Scan(waitGone,_=>false,_=>gone++,t);await Scan(waitGone,_=>true,_=>gone++,t.AddMinutes(20));Check(gone==1,"进程存在时等待消失，方向正确");
 
+        // A second leaf outside the BGI branch must not consume the receipt.
+        var receiptFan = new AutomationFlow();
+        var timeTrigger = C("time", FlowNodeType.TrigSchedule);
+        var dispatch = A("dispatch");
+        var tool = A("tool");
+        var confirmed = C("confirmed", FlowNodeType.CondBgiTaskCompleted);
+        confirmed.Set("task", dispatch.Id);
+        confirmed.BranchMode = FlowBranchMode.Choice;
+        var routeA = C("routeA");
+        var routeB = C("routeB");
+        var collectA = A("collectA");
+        var collectB = A("collectB");
+        var independentTrigger = C("independentTrigger");
+        var independent = A("independent");
+        receiptFan.Nodes.AddRange(new[] {timeTrigger,dispatch,tool,confirmed,routeA,routeB,collectA,collectB,independentTrigger,independent});
+        Link(receiptFan,timeTrigger,dispatch); Link(receiptFan,timeTrigger,tool); Link(receiptFan,dispatch,confirmed);
+        Link(receiptFan,confirmed,routeA); Link(receiptFan,confirmed,routeB);
+        Link(receiptFan,routeA,collectA); Link(receiptFan,routeB,collectB); Link(receiptFan,independentTrigger,independent);
+        receiptFan.EnsurePlcModel();
+        var calls = new List<string>();
+        Task<FlowActionResult> Dispatch(FlowNode node)
+        {
+            calls.Add(node.Id);
+            return Task.FromResult(new FlowActionResult { Ok=true, BgiRun=node == dispatch ?
+                new FlowBgiRunReceipt("game","group",false,123,t.ToUniversalTime(),t.Date,0,"id","hash") : null });
+        }
+        await PlcScanEngine.ScanAsync(receiptFan,n=>Task.FromResult<PlcSignal>(n == timeTrigger || n == independentTrigger),Dispatch,now:t);
+        Check(receiptFan.RunCount==1 && receiptFan.SatisfiedContacts.Contains("time") && receiptFan.ActionResults["dispatch"].BgiRun?.Pid==123 &&
+            !receiptFan.ActionResults.ContainsKey("independent"),"并行脚本不清空任务回执，独立流程可先完成");
+        receiptFan = JsonSerializer.Deserialize<AutomationFlow>(JsonSerializer.Serialize(receiptFan))!;
+        await Scan(receiptFan,_=>false,n=>calls.Add(n.Id),t.AddSeconds(1));
+        Check(calls.Count==3 && receiptFan.ActionResults["dispatch"].BgiRun?.Pid==123, "重启后等待本次任务，不重发脚本或配置组");
+        await Scan(receiptFan,n=>n.Id is "confirmed" or "routeA",n=>calls.Add(n.Id),t.AddHours(2));
+        await Scan(receiptFan,_=>false,n=>calls.Add(n.Id),t.AddHours(2).AddSeconds(1));
+        Check(calls.Count==4 && calls.Last()=="collectA" && receiptFan.RunCount==2 && receiptFan.ActionResults.Count==0,
+            "完成后只执行命中的收尾分支并释放本轮");
+
         var parallel=new AutomationFlow();var pc=C("c",FlowNodeType.TrigLogMatch);var d1=A("delay1",FlowNodeType.ActDelay);d1.Set("seconds","0");var d2=A("delay2",FlowNodeType.ActDelay);d2.Set("seconds","10");var left=A("left");var right=A("right");var pe=End();parallel.Nodes.AddRange(new[]{pc,d1,d2,left,right,pe});Link(parallel,pc,d1);Link(parallel,pc,d2);Link(parallel,d1,left);Link(parallel,d2,right);Link(parallel,left,pe);Link(parallel,right,pe);parallel.EnsurePlcModel();var ran=new HashSet<string>();
         await Scan(parallel,_=>true,n=>ran.Add(n.Id),t);Check(ran.SetEquals(new[]{"left"})&&!parallel.RunComplete,"并行第一条完成后不提前收尾或写 END");
         ran.Clear();var copy=JsonSerializer.Deserialize<AutomationFlow>(JsonSerializer.Serialize(parallel))!;

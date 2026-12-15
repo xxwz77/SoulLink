@@ -99,7 +99,7 @@ public sealed class ModulePackageManifest
             throw new InvalidDataException("The module name or description is invalid.");
         if (Author != null && !IsValidAuthor(Author))
             throw new InvalidDataException("Enter a visible author name. SoulLink names are reserved for official modules.");
-        if (Category is not ("soullink" or "official-data" or "bgi" or "communications"))
+        if (Category is not ("soullink" or "official-data" or "bgi" or "executor" or "communications"))
             throw new InvalidDataException("The module category is not supported.");
         if (SdkVersion != CurrentSdkVersion)
             throw new InvalidDataException("This module requires an unsupported SDK version.");

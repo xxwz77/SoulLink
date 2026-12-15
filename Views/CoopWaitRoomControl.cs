@@ -156,7 +156,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         _openImages.Click += (_, _) => OpenRoleImageDirectory();
         _importCandidates.SelectionChanged += (_, _) => _useCandidate.IsEnabled = _importCandidates.SelectedItem != null;
         _useCandidate.Click += (_, _) => UseSelectedMojanRole();
-        _refresh.Click+=(_,_)=>Run(null);
+        _refresh.Click += (_, _) => { _roomSettings.Refresh(force: true); Run(null); };
         _online.Click+=(_,_)=>Run(true);
         _offline.Click+=(_,_)=>Run(false);
         _offlineAll.Click += (_, _) => RunOwnedOffline();
@@ -812,11 +812,11 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         if (seat is { } current && access != null) seat = access.CurrentLeaseRole(current);
         bool ownOnline=seat is {} selected && _latest.Any(m=>m.Seat==selected.Seat);
         bool hasNameImage = seat is { } role && access?.HasRoleImage(role) == true;
-        _online.IsEnabled = _rosterKnown && !ownOnline && hasNameImage;
+        _online.IsEnabled = !_roomSettings.MaintenanceActive && _rosterKnown && !ownOnline && hasNameImage;
         _online.ToolTip = seat.HasValue && !hasNameImage ? "请在角色设置添加自己的游戏昵称截图。" : null;
         _offline.IsEnabled=_rosterKnown && ownOnline;
         _offlineAll.IsEnabled = _rosterKnown && !_roomRefreshing && _latest.Any(member => member.IsMine);
-        _depart.IsEnabled=_rosterKnown && ownOnline && seat?.Role==LocalRole.Main && _latest.Count(m=>m.Role=="alternate")>=3;
+        _depart.IsEnabled=!_roomSettings.MaintenanceActive && _rosterKnown && ownOnline && seat?.Role==LocalRole.Main && _latest.Count(m=>m.Role=="alternate")>=3;
         RenderWorkspace(seat);
     }
 
@@ -950,6 +950,11 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         if (_loadedOrigin.Length==0) { Render(); return; }
         var chosen = target ?? BoundRole?.Selection;
         if ((online.HasValue || depart) && !chosen.HasValue) return;
+        if ((online == true || depart) && _roomSettings.MaintenanceActive)
+        {
+            _roomSettings.Refresh(force: true);
+            return;
+        }
         if (online == true && chosen is { } join && access.ReadRoleImage(join) == null)
         {
             _status.Text = "角色的昵称图片缺失或无效，请在「角色与配置组」检查截图。";
@@ -964,6 +969,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
         RenderService();
         RenderRoleHeader();
         var origin=_loadedOrigin;
+        bool readingRoster = false;
         try
         {
             string message="";
@@ -979,6 +985,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 if (online.Value)
                 {
                     var result = await access.JoinOnlineAsync(s, Guid.NewGuid(), () => access.IsAuthorized(s), ct);
+                    if (result == CoopWriteOutcome.Rejected) _roomSettings.Refresh(force: true);
                     bool standby = access.ReadRoleSettings(s)?.Main == true && access.CurrentLeaseRole(s).Role == LocalRole.Alternate;
                     message = result == CoopWriteOutcome.Confirmed ? standby ? "已上线，本次为占位角色。" : "已上线。"
                         : ReadHostModerationReason?.Invoke(access, s) == "frozen" ? "当前角色或账号的联机资格已冻结，解冻后可重新上线。"
@@ -1001,32 +1008,47 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                 _status.Text = message;
                 if (ownedTargets == null) CoopModuleActivity.Write(accountId, seat, operation, message);
             }
+            // The following read is retried by the room tick. It does not change
+            // the outcome of a preceding join, departure or offline operation.
+            readingRoster = true;
             var members=await access.MembersAsync(ct);
             if(ct.IsCancellationRequested || origin!=CoopPresenceAccess.Origin) return;
             _latest = members;
             _rosterKnown = true;
             _lastRoomSuccess = DateTimeOffset.Now;
-            if (_roomFailure != null) CoopModuleActivity.Write(accountId, null, "后端", "连接已恢复");
+            if (_roomFailure != null) CoopModuleActivity.Write(accountId, null, "房间列表", "刷新已恢复");
             _roomFailure = null;
         }
         catch(Exception) when(ct.IsCancellationRequested) {}
         catch(Exception e)
         {
+            if (origin != CoopPresenceAccess.Origin) return;
             string reason = e switch
             {
                 System.Net.Http.HttpRequestException { StatusCode: System.Net.HttpStatusCode.Unauthorized } => "请登录 SoulLink 远程账号。",
                 System.Net.Http.HttpRequestException { StatusCode: System.Net.HttpStatusCode.Forbidden } => "当前账号未获联机狗粮授权。",
                 System.Net.Http.HttpRequestException { StatusCode: { } code } => $"请求被拒绝（HTTP {(int)code}）",
+                System.Net.Http.HttpRequestException { HttpRequestError: System.Net.Http.HttpRequestError.NameResolutionError } => "无法解析联机服务器地址",
+                System.Net.Http.HttpRequestException { HttpRequestError: System.Net.Http.HttpRequestError.ConnectionError } => "联机服务器连接中断",
                 System.Net.Http.HttpRequestException => "联机服务器暂时无法连接或响应无法验证",
                 OperationCanceledException => "联机服务器响应超时",
                 InvalidDataException or System.Text.Json.JsonException => "联机服务器返回格式无效",
                 _ => "未能完成联机请求"
             };
-            if (_roomFailure != reason && ownedTargets == null) CoopModuleActivity.Write(accountId, seat, operation ?? "后端", "失败", reason);
-            _roomFailure = reason;
+            if (readingRoster)
+            {
+                if (_roomFailure != reason) CoopModuleActivity.Write(accountId, null, "房间列表", "刷新未成功，将自动重试", reason);
+                _roomFailure = reason;
+            }
+            else
+            {
+                _status.Text = $"{operation}结果待核对。{reason}";
+                if (ownedTargets == null) CoopModuleActivity.Write(accountId, seat, operation ?? "联机操作", "结果待核对", reason);
+            }
             _rosterKnown=false;
             _latest=[];
-            ApplicationLog.Write("app",$"feature=coop_presence phase=room result=unconfirmed error={e.GetType().Name}");
+            string detail = e is System.Net.Http.HttpRequestException http ? $" kind={http.HttpRequestError} http={(int?)http.StatusCode}" : "";
+            ApplicationLog.Write("app",$"feature=coop_presence phase={(readingRoster ? "roster" : "room_action")} result=unconfirmed error={e.GetType().Name}{detail}");
         }
         finally
         {

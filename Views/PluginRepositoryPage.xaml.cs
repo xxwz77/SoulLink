@@ -38,7 +38,7 @@ namespace SoulLink.Views
             InitializeComponent();
             RefreshAutoUpdateButton();
             MobileClientCards.ItemsSource = _mobileClients;
-            _categoryTabs = [SoulLinkTab, ClientTab, OfficialTab, BgiTab, CommunicationsTab];
+            _categoryTabs = [SoulLinkTab, ClientTab, OfficialTab, BgiTab, ExecutorTab, CommunicationsTab];
             foreach (var tab in _categoryTabs)
             {
                 tab.ToolTip = "拖动调整顺序，或按 Ctrl 加方向键移动";
@@ -136,9 +136,10 @@ namespace SoulLink.Views
 
         private string[] OrderedCategoryIds() => ModuleLayoutSettings.Order(CategoryRegion, _categoryTabs.Select(tab => (string)tab.Tag));
 
-        private static string CategoryFor(DesktopPluginInfo info) => info.Category switch
+        private static string CategoryFor(DesktopPluginInfo info) => DesktopModuleEntries.RepositoryCategory(info) switch
         {
-            "soullink" or "official-data" or "bgi" or "communications" => info.Category,
+            "executor" => "executor",
+            "soullink" or "official-data" or "bgi" or "communications" => info.Category!,
             _ => info.Id switch
             {
                 DesktopPlugins.PrimarySessionRemoteId or BgiTrust.ModuleId or MessageSubscriptions.ModuleId or

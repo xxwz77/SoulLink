@@ -263,6 +263,9 @@ namespace SoulLink.Models
         // SHA-256 of this account's LAN pairing credential. Only the exported B-side file holds the token.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
         public string? LanAgentBinding { get; set; }
+        // 仅用于数据中心只读展示。留空时跟随该会话当前的 BetterGI。
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public string? CollectionScriptDirectory { get; set; }
         public string Id { get; set; } = Guid.NewGuid().ToString("N");
         public string UserName { get; set; } = "";
         /// <summary>DPAPI 加密后的密码（Base64）</summary>
@@ -653,6 +656,27 @@ namespace SoulLink.Models
         /// 空 = 使用当前登录用户。
         /// </summary>
         public string AutoStartUser { get; set; } = "";
+
+        public bool CheckUpdatesBeforeAutoConnect { get; set; }
+
+        internal const int MinimumStartupUpdateTimeoutSeconds = 3;
+        internal const int MaximumStartupUpdateTimeoutSeconds = 120;
+        internal const int MinimumStartupRdpSpacingSeconds = 0;
+        internal const int MaximumStartupRdpSpacingSeconds = 60;
+        private int _startupUpdateTimeoutSeconds = 15;
+        private int _startupRdpSpacingSeconds = 5;
+
+        public int StartupUpdateTimeoutSeconds
+        {
+            get => _startupUpdateTimeoutSeconds;
+            set => _startupUpdateTimeoutSeconds = Math.Clamp(value, MinimumStartupUpdateTimeoutSeconds, MaximumStartupUpdateTimeoutSeconds);
+        }
+
+        public int StartupRdpSpacingSeconds
+        {
+            get => _startupRdpSpacingSeconds;
+            set => _startupRdpSpacingSeconds = Math.Clamp(value, MinimumStartupRdpSpacingSeconds, MaximumStartupRdpSpacingSeconds);
+        }
 
         /// <summary>
         /// 启动后自动连接 RDP 的账号 Id 列表（可多选）。

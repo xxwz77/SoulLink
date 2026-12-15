@@ -41,7 +41,9 @@ void CopyTemplate(string path)
     Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
     File.Copy(Path.Combine(source, path + ".png"), dest);
 }
-foreach (var name in new[]{"MapScaleButtonFastDrag","MapScaleButton","MapCloseButtonWhite","GoTeleport","StatueOfTheSeven","TeleportWaypoint"})
+foreach (var name in new[]{"MapScaleButtonFastDrag","MapScaleButton","MapCloseButtonWhite","GoTeleport","StatueOfTheSeven","TeleportWaypoint",
+    "MapUndergroundSwitchButton", "MapUndergroundSwitchButtonFastDrag",
+    "MapUndergroundToGroundButton", "MapUndergroundToGroundButtonFastDrag"})
     CopyTemplate(quick + name);
 foreach (var region in new[]{"liyue","daozhi","xumi","nata","nuodekalai","zhidong"})
     foreach (var suffix in new[]{"","b"}) CopyTemplate(quick + "switch/" + region + suffix);
@@ -77,8 +79,8 @@ foreach (string key in PotRoutes.Hashes.Keys)
 foreach (var area in new[] { "度假村", "智障厅", "踏鞴砂" })
 {
     var folder = Path.Combine(source, GuestScriptResources.DirectoryName, "assets/ArtifactsPath", area, "占位");
-    var files = Directory.GetFiles(folder, "*.json");
-    if (files.Length != (area == "度假村" ? 3 : 2)) throw new InvalidDataException("占位路线数不符。");
+    var files = Directory.GetFiles(folder, "*多人狗粮踩点2.json");
+    if (files.Length != 1) throw new InvalidDataException("占位路线数不符。");
     var bundled = Path.Combine(output, Path.GetRelativePath(source, folder));
     Directory.CreateDirectory(bundled);
     foreach (var file in files)
@@ -87,9 +89,12 @@ foreach (var area in new[] { "度假村", "智障厅", "踏鞴砂" })
         File.Copy(file, Path.Combine(bundled, Path.GetFileName(file)));
     }
 }
-if (nodes != 103) throw new InvalidDataException("占位与盗罐路线节点数不符。");
+// The four reviewed pot routes have 73 positions and the three final guest files have 18.
+if (nodes != 73 + 18) throw new InvalidDataException("占位与盗罐路线节点数不符。");
 // Preflight / recovery statue of the original guest script.
 Include(2297.3, -823.8);
+Include(-256.0605, 628.7695);
+anchors.Add((-256.0605, 628.7695));
 // Keep the two closest candidates for each request, preserving ambiguity detection.
 using (var index = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(source, tp))))
 {
@@ -136,7 +141,7 @@ for (int i=0;i<keep.Count;i++)
     src.CopyTo(dst);
 }
 File.WriteAllBytes(Path.Combine(mapOut,stem+".mat.png"),compact.ImEncode(".png"));
-Console.WriteLine($"12 条路线，{nodes} 个节点，小地图保留 {keep.Count}/{descriptors.Rows} 个特征点。");
+Console.WriteLine($"{PotRoutes.Hashes.Count + 3} 条路线，{nodes} 个节点，小地图保留 {keep.Count}/{descriptors.Rows} 个特征点。");
 CopyGuestRuntime(source, output);
 
 static void RequireSeparateOutput(string source, string output)

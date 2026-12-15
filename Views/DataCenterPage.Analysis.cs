@@ -47,6 +47,7 @@ public partial class DataCenterPage
     private void DataTabs_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (!_analysisReady || e.Source != DataTabs || !_refreshTick.Visible || !IsVisible) return;
+        CancelCollection();
         _dataScopeGeneration++;
         _lastBgiSnapshotAt = _lastSqliteQuery = DateTime.MinValue;
         MarkTodayRunsDirty();

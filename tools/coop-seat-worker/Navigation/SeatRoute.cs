@@ -12,7 +12,13 @@ internal readonly record struct WorldPoint(double X, double Y)
 internal sealed record SeatWaypoint(int Id, WorldPoint Point, string Type, string Mode,
     string Action, string SyncPoint, int LandingDelay, IReadOnlyList<SeatCommand> Commands, bool DirectGlide = false)
 {
+    [System.Text.Json.Serialization.JsonInclude]
     internal string? Strategy { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    internal string? RouteLog { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    internal bool LandingDelaySpecified { get; init; }
+    internal TravelInterruptProfile? TravelInterrupt { get; init; }
 }
 
 internal readonly record struct SeatCommand(string Name, string Key = "", int A = 0, int B = 0);
@@ -29,19 +35,85 @@ internal static partial class SeatRoute
         if (!Path.IsPathFullyQualified(fullPath))
             throw new ArgumentException("路线必须使用绝对路径。", nameof(fullPath));
 
+        if (ExecutionData.Route(fullPath) is { } edited)
+            return ReadFileRoute(edited, avatar, out _);
         var bytes = File.ReadAllBytes(fullPath);
-        using var json = JsonDocument.Parse(bytes);
-        if (json.RootElement.TryGetProperty("format", out _))
-            return SoulRoute.Parse(bytes).Compile(avatar);
-        return ReadBgi(json.RootElement, avatar, bytes);
+        if (SharedCompute.Current is { } shared)
+            return shared.Route(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)), avatar);
+        return Parse(bytes, avatar);
     }
 
-    internal static SeatWaypoint[] ReadBgi(JsonElement root, string avatar, byte[] bytes)
+    internal static SeatWaypoint[] Parse(byte[] bytes, string avatar)
+    {
+        using var json = Document(bytes);
+        if (json.RootElement.TryGetProperty("format", out _))
+            return SoulRoute.Parse(bytes).Compile(avatar);
+        return ParseOriginal(json.RootElement, bytes, avatar, out _, null);
+    }
+
+    internal static JsonDocument Document(byte[] bytes)
+    {
+        // Preserve the original bytes for package/route identity checks.
+        int start = bytes.AsSpan().StartsWith(System.Text.Encoding.UTF8.Preamble) ? 3 : 0;
+        return JsonDocument.Parse(bytes.AsMemory(start), new JsonDocumentOptions { AllowDuplicateProperties = false });
+    }
+
+    internal static void CheckFileMap(SeatWaypoint[] nodes, SeatTeleportCatalog catalog,
+        IMapFeatures mini, CancellationToken ct, Action<int>? inspect = null)
+    {
+        bool underground = false;
+        foreach (var node in nodes)
+        {
+            ct.ThrowIfCancellationRequested();
+            inspect?.Invoke(node.Id);
+            var at = node.Point;
+            if (node.Type == "teleport")
+            {
+                var target = catalog.Resolve(at, node.Action == "force_tp");
+                if (!SeatMapDrag.Regions.ContainsKey(target.Country))
+                    throw new NotSupportedException($"节点 {node.Id} 的区域入口不受支持");
+                at = target.Arrival;
+                underground = target.Layer != null;
+            }
+            if (!underground && node.Type != "orientation" && !mini.ContainsFeatures(at))
+                throw new NotSupportedException($"节点 {node.Id} 缺少地图特征");
+        }
+    }
+
+    internal static SeatWaypoint[] ReadFileRoute(byte[] bytes, string avatar, out bool needsAvatar)
+        => ParseFile(bytes, avatar, out needsAvatar, null);
+
+    internal static SeatWaypoint[] ParseFile(byte[] bytes, string avatar, out bool needsAvatar, Action<int>? inspect)
+    {
+        using var document = Document(bytes);
+        return ParseOriginal(document.RootElement, bytes, avatar, out needsAvatar, inspect);
+    }
+
+    private static SeatWaypoint[] ParseOriginal(JsonElement root, byte[] bytes, string avatar,
+        out bool needsAvatar, Action<int>? inspect)
+    {
+        var nodes = ReadBgi(root, avatar, bytes, file: true, inspect: inspect);
+        inspect?.Invoke(0);
+        var scripts = root.GetProperty("positions").EnumerateArray().Where(item => GetString(item, "action") == "combat_script")
+            .Select(item => GetString(item, "action_params")).ToArray();
+        needsAvatar = scripts.Any(BgiScriptNeedsAvatar);
+        if (needsAvatar && scripts.Any(s => BgiSwitchPattern().IsMatch(s)))
+            throw new NotSupportedException("具名路线策略不能自行切换队伍槽位，否则后续角色无法核验。");
+        return nodes;
+    }
+
+    internal static SeatWaypoint[] ReadBgi(JsonElement root, string avatar, byte[] bytes, bool collection = false,
+        bool file = false, Action<int>? inspect = null)
     {
         var info = root.GetProperty("info");
+        var interrupt = file ? TravelInterruptProfile.Read(info) : null;
         var method = GetString(info, "map_match_method");
-        if (GetString(info, "map_name") != "Teyvat" || method is not ("" or "SIFT"))
+        var map = GetString(info, "map_name");
+        if ((collection || file) && map.Length == 0) map = "Teyvat";
+        if (map != "Teyvat" || method is not ("" or "SIFT"))
             throw new NotSupportedException("仅支持提瓦特地表 SIFT 路线。");
+        if ((collection || file) && info.TryGetProperty("enable_monster_loot_split", out var split) && split.ValueKind != JsonValueKind.False)
+            throw new NotSupportedException("不支持分离战斗拾取。");
 
         avatar = avatar.Trim();
         if (avatar == "枫原万叶")
@@ -51,20 +123,37 @@ internal static partial class SeatRoute
         var points = new List<SeatWaypoint>();
         foreach (var item in root.GetProperty("positions").EnumerateArray())
         {
+            inspect?.Invoke(0);
             var id = item.GetProperty("id").GetInt32();
+            inspect?.Invoke(id);
             var point = new WorldPoint(item.GetProperty("x").GetDouble(), item.GetProperty("y").GetDouble());
             var type = GetString(item, "type");
             var mode = GetString(item, "move_mode");
             var action = GetString(item, "action");
             var parameters = GetString(item, "action_params");
             var sync = GetString(item, "sync_point_id");
+            if (collection || file)
+            {
+                if (collection && sync.Length > 0 || item.TryGetProperty("point_ext_params", out var ext) && ext.ValueKind != JsonValueKind.Null)
+                    throw new NotSupportedException($"路线节点 {id} 需要额外的同步或异常处理规则。");
+                if (action is "" or "force_tp" && parameters.Length > 0)
+                    throw new NotSupportedException($"路线节点 {id} 含无法解释的动作参数。");
+                if (item.TryGetProperty("pickup_target_count", out var pickup) && pickup.ValueKind != JsonValueKind.Null)
+                    throw new NotSupportedException($"路线节点 {id} 使用拾取达标和跳点规则。");
+                if (item.TryGetProperty("locked", out var flag) && flag.ValueKind != JsonValueKind.False)
+                    throw new NotSupportedException($"路线节点 {id} 使用了锁定行为。");
+                var pixel = SeatMapFeatures.ImagePoint(point, 2048);
+                if (pixel.X < 0 || pixel.Y < 0 || pixel.X >= 22 * 2048 || pixel.Y >= 19 * 2048)
+                    throw new InvalidDataException($"路线节点 {id} 的坐标超出提瓦特范围。");
+            }
             if (!ids.Add(id) || id <= 0 || !double.IsFinite(point.X) || !double.IsFinite(point.Y))
                 throw new InvalidDataException($"路线节点 {id} 的编号或坐标无效。");
             if (type is not ("teleport" or "orientation" or "path" or "target") ||
                 mode is not ("walk" or "run" or "dash" or "jump" or "climb" or "fly"))
                 throw new NotSupportedException($"路线节点 {id} 的类型或移动方式不受支持。");
-            if (type == "teleport" && (action is not ("" or "force_tp") || sync.Length > 0) ||
-                type != "teleport" && action is not ("" or "log_output" or "stop_flying" or "combat_script"))
+            bool ordinaryAction = action is "" or "log_output" or "stop_flying" or "combat_script";
+            bool importedAction = (collection || file) && action is ("pick_around" or "use_gadget");
+            if (type == "teleport" ? action is not ("" or "force_tp") || sync.Length > 0 : !ordinaryAction && !importedAction)
                 throw new NotSupportedException($"路线节点 {id} 的动作 {action} 不受支持。");
             if (sync.Length > 0 && (!SyncPattern().IsMatch(sync) || !syncIds.Add(sync) || sync.StartsWith("tp_", StringComparison.Ordinal)))
                 throw new InvalidDataException($"路线节点 {id} 的同步标识无效。");
@@ -80,29 +169,44 @@ internal static partial class SeatRoute
                     throw new NotSupportedException($"路线节点 {id} 要求仅在飞行途中收起风之翼。");
             }
 
-            IReadOnlyList<SeatCommand> commands = action == "combat_script" ? Compile(parameters, avatar) : [];
+            IReadOnlyList<SeatCommand> commands = action switch
+            {
+                "combat_script" => Compile(parameters, avatar, collection, file),
+                "pick_around" or "use_gadget" => BgiAfterCommands(action, parameters, type),
+                _ => []
+            };
+            if (action == "combat_script" && commands.Count == 0 &&
+                (collection || file && !BgiScriptNeedsAvatar(parameters)))
+                throw new NotSupportedException($"路线节点 {id} 没有可执行动作。");
             points.Add(new SeatWaypoint(id, point, type, mode, action, sync, delay, commands)
             {
-                Strategy = action == "combat_script" && sync.StartsWith("fight_", StringComparison.Ordinal) &&
-                    !parameters.StartsWith("wait(", StringComparison.Ordinal) ? parameters : null
+                RouteLog = action == "log_output" ? BgiLog(parameters) : null,
+                LandingDelaySpecified = action == "stop_flying" && parameters.Length > 0,
+                Strategy = action == "combat_script" && (BgiScriptNeedsAvatar(parameters) ||
+                    sync.StartsWith("fight_", StringComparison.Ordinal) && !parameters.StartsWith("wait(", StringComparison.Ordinal))
+                    ? parameters : null
             });
         }
 
+        inspect?.Invoke(0);
         if (points.Count == 0 || points[0].Type != "teleport")
             throw new InvalidDataException("路线必须以传送点开始。");
-        // This route goes directly from the island statue to the resort with no intervening
-        // movement or synchronization. Keep the original IDs, actions and final destination.
-        if (points is [{ Id: 1, Type: "teleport", Action: "" }, { Id: 2, Type: "teleport" }, ..] &&
-            GuestScriptAssets.IsResortIntro(bytes))
-            points.RemoveAt(0);
-        // The route specifies the launch bearing and landing. Never substitute
-        // the following ground target for either of these coordinates.
-        if (points is [{ Type: "teleport" }, { Type: "orientation" },
-            { Type: "path", Mode: "fly", Action: "stop_flying", SyncPoint: "" },
-            { Type: "target", Mode: "dash", Action: "", SyncPoint: "" }, ..] &&
-            GuestScriptAssets.IsHallGlide(bytes))
+        if (interrupt != null)
         {
-            points[2] = points[2] with { DirectGlide = true };
+            if (interrupt.Key is "1" or "2" or "3" or "4" && points.Any(p => p.Action == "combat_script"))
+                throw new NotSupportedException("切换赶路角色不能与简易策略共用一份路线。");
+            points[0] = points[0] with { TravelInterrupt = interrupt };
+        }
+        // An orientation wait at the flight destination supplies an
+        // explicit launch bearing. Derive the handoff from adjacent actions
+        // only, independent of the route identity and position in the file.
+        for (int i = 1; i + 1 < points.Count; i++)
+        {
+            if (points[i] is { Type: "path", Mode: "fly", Action: "stop_flying", SyncPoint: "" } flight &&
+                points[i - 1] is { Type: "orientation", Commands: [{ Name: "wait" }] } face &&
+                face.Point == flight.Point &&
+                points[i + 1] is { Type: "target", Mode: "dash" or "walk" or "run", Action: "", SyncPoint: "" })
+                points[i] = flight with { DirectGlide = true };
         }
         return points.ToArray();
     }
@@ -110,12 +214,14 @@ internal static partial class SeatRoute
     private static string GetString(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value) ? value.GetString()?.Trim() ?? "" : "";
 
-    internal static SeatCommand[] Compile(string script, string avatar)
+    internal static SeatCommand[] Compile(string script, string avatar, bool collection = false, bool file = false,
+        IReadOnlySet<string>? team = null)
     {
         var result = new List<SeatCommand>();
-        // BGI path scripts are ordered. A bare instruction applies to the current
-        // avatar. Only compile that avatar's lines, never switch for another line.
+        // The route supplies the order. The verified local lineup only filters
+        // membership. Never sort by slot or group two visits to the same actor.
         var current = PotRoutes.AvatarKey(avatar);
+        HashSet<string> held = new(StringComparer.Ordinal);
         foreach (var line in script.Split(['\r', '\n'], StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries))
         {
             if (line.StartsWith('#') || line.StartsWith("//", StringComparison.Ordinal)) continue;
@@ -124,16 +230,49 @@ internal static partial class SeatRoute
             {
                 var role = AvatarPattern().Match(part);
                 if (role.Success && role.Value is not ("当前角色" or "通用" or "通用角色") &&
-                    PotRoutes.AvatarKey(role.Value) != current) continue;
-                result.AddRange(ReadCommands(part[role.Length..]));
+                    PotRoutes.AvatarKey(role.Value) != current)
+                {
+                    string target = PotRoutes.AvatarKey(role.Value);
+                    if (team != null)
+                    {
+                        if (!team.Contains(target)) continue;
+                        if (held.Count != 0) throw new NotSupportedException("简易策略切换角色前须先松开按键。");
+                        result.Add(new("strategy-avatar", target));
+                        current = target;
+                    }
+                    else
+                    {
+                        if (collection) throw new NotSupportedException($"采集动作需核对指定角色或切队，首个未匹配角色为{role.Value}。");
+                        if (file)
+                        {
+                            var other = ReadCommands(part[role.Length..], true);
+                            ValidateBgiSkillWait(other, target, allowUnknown: false);
+                        }
+                        continue;
+                    }
+                }
+                var row = ReadCommands(part[role.Length..], collection || file);
+                if (collection || file) ValidateBgiSkillWait(row, current, allowUnknown: file);
+                if ((collection || file) && row.Any(c => c.Name == "bgi-charge") &&
+                    (current is "那维莱特" or "恰斯卡" or "桑多涅" || collection && current.Length == 0))
+                    throw new NotSupportedException("重击动作需要已核验的角色，暂不支持需要特殊镜头控制的重击。");
+                result.AddRange(row);
+                if (team != null)
+                    foreach (var command in row)
+                    {
+                        if (command.Name is "keydown" or "mousedown") held.Add(command.Key);
+                        if (command.Name is "keyup" or "mouseup") held.Remove(command.Key);
+                    }
                 if (result.Count > 100) throw new InvalidDataException("路线单个动作的指令数过多。");
             }
         }
+        if (collection || file) ValidateBgiSkillSequence(result);
         return result.ToArray();
     }
 
-    private static SeatCommand[] ReadCommands(string text)
+    private static SeatCommand[] ReadCommands(string text, bool collection)
     {
+        if (collection) text = text.TrimEnd().TrimEnd(',').TrimEnd();
         var result = new List<SeatCommand>();
         int cursor = 0;
         while (cursor < text.Length)
@@ -142,11 +281,14 @@ internal static partial class SeatRoute
             if (!match.Success || match.Index != cursor)
                 throw new InvalidDataException("路线动作脚本语法无效。");
             var command = match.Groups[1].Value.ToLowerInvariant();
-            var args = match.Groups[2].Success ? match.Groups[2].Value.Split(',', StringSplitOptions.TrimEntries) : [];
-            result.Add(command switch
+            string arguments = match.Groups[2].Value;
+            var args = string.IsNullOrWhiteSpace(arguments) ? [] : arguments.Split(',', StringSplitOptions.TrimEntries);
+            result.Add((collection ? BgiScriptCommand(command, args) : null) ?? (command switch
             {
                 "wait" or "attack" when args.Length == 1 => new(command, A: Delay(args[0])),
-                "keydown" or "keyup" or "keypress" when args.Length == 1 => new(command, Key(args[0])),
+                "keydown" or "keyup" or "keypress" when args.Length == 1 => new(command, Key(args[0], collection)),
+                "w" or "a" or "s" or "d" when collection && args.Length == 1 =>
+                    new("hold", command.ToUpperInvariant(), Delay(args[0])),
                 "dash" when args.Length == 0 => new("click", "right"),
                 "j" when args.Length == 0 => new("keypress", "SPACE"),
                 "e" when args is ["hold"] => new("hold", "E", 1000),
@@ -154,7 +296,7 @@ internal static partial class SeatRoute
                 "click" when args is ["left" or "right" or "middle"] => new("click", args[0]),
                 "moveby" when args.Length == 2 => new(command, A: Offset(args[0]), B: Offset(args[1])),
                 _ => throw new NotSupportedException($"路线动作 {command} 不受支持。"),
-            });
+            }));
             if (result.Count > 100)
                 throw new InvalidDataException("路线单个动作的指令数过多。");
             cursor += match.Length;
@@ -164,11 +306,16 @@ internal static partial class SeatRoute
         return result.ToArray();
     }
 
-    private static string Key(string text)
+    private static string Key(string text, bool collection)
     {
         var key = text.ToUpperInvariant();
         if (key.StartsWith("VK_", StringComparison.Ordinal))
             key = key[3..];
+        if (collection)
+        {
+            if (key == "X") return key;
+            key = key switch { "LCONTROL" or "CONTROL" => "CTRL", "LSHIFT" => "SHIFT", _ => key };
+        }
         if (!MovementKeys.Contains(key))
             throw new NotSupportedException($"路线按键 {key} 不受支持。");
         return key;

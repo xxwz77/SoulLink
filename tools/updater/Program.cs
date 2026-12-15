@@ -14,7 +14,7 @@ internal static class Program
     {
         string? pidText = null, rootDir = null, package = null;
         string exeName = "SoulLink.exe";
-        bool recoverOnly = false, quiet = false;
+        bool recoverOnly = false, quiet = false, loginUpdate = false, restored = false;
         for (int i = 0; i < args.Length; i++)
         {
             switch (args[i])
@@ -25,6 +25,7 @@ internal static class Program
                 case "--exe" when i + 1 < args.Length: exeName = args[++i]; break;
                 case "--rollback": recoverOnly = true; break;
                 case "--quiet": quiet = true; break;
+                case "--login-update": loginUpdate = true; break;
             }
         }
         if (string.IsNullOrWhiteSpace(rootDir) || !recoverOnly && string.IsNullOrWhiteSpace(package))
@@ -42,7 +43,13 @@ internal static class Program
             ApplicationLog.Write("updater", recoverOnly ? $"检查 {exeName} 的更新恢复。" : $"开始更新 {exeName}。");
             if (!int.TryParse(pidText, out int pid) || pid <= 0 || !WaitForExit(pid, TimeSpan.FromSeconds(30)))
                 return ShowError("SoulLink 尚未退出，请关闭主程序后重新检查更新。", quiet);
-            new UpdateTransaction(rootDir, exeName).Apply(package, recoverOnly);
+            var transaction = new UpdateTransaction(rootDir, exeName);
+            try { transaction.Apply(package, recoverOnly); }
+            catch (Exception ex) when (loginUpdate && quiet && !recoverOnly && transaction.CanRestartOriginal)
+            {
+                restored = true;
+                ApplicationLog.Write("updater", $"自启动更新失败，保留原版本继续启动。error={ex.GetType().Name}");
+            }
         }
         catch (Exception ex)
         {
@@ -56,7 +63,8 @@ internal static class Program
             string mainExe = Path.Combine(rootDir, exeName);
             using var restarted = Process.Start(UpdateRestartContext.CreateMainStartInfo(mainExe, rootDir));
             if (restarted == null) throw new IOException("无法启动 SoulLink。");
-            ApplicationLog.Write("updater", recoverOnly ? $"恢复检查完成并启动 {exeName}。" : $"已完成更新并启动 {exeName}。");
+            ApplicationLog.Write("updater", restored ? $"已重新启动原版 {exeName}。" :
+                recoverOnly ? $"恢复检查完成并启动 {exeName}。" : $"已完成更新并启动 {exeName}。");
         }
         catch (Exception ex)
         {

@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+    <Compile Include="../ExecutorShared/ExecutorFiles.cs" Link="ExecutorFiles.cs" />
+    <EmbeddedResource Include="$(SeatAssetRoot)/Assets/Map/Teyvat/PotsMinimap.zip" LogicalName="PotsMinimap.zip" />
+  </ItemGroup>
+  <Target Name="RequireSeatAssets" BeforeTargets="BeforeBuild" Condition="!Exists('$(SeatAssetRoot)/Assets/Map/Teyvat/PotsMinimap.zip')">
+    <Error Text="请用 SeatAssetRoot 指定已验证的执行资源目录。" />
+  </Target>
+</Project>

@@ -56,7 +56,7 @@ internal sealed partial class CoopAlternateScheduleControl : StackPanel
         var holdingTimeout = new TextBlock
         {
 #if COOP_DOGFOOD_MODULE
-            Text = "轻量节能占位每分钟检查一次。支持逐席超时的房间按历史平均踢人时间加 8 分钟，2P、3P、4P 分别为 22 分 54 秒、30 分 07 秒、42 分 40 秒。到期后按通知离队。房主本车继续运行，北京时间次日零点恢复上线资格。",
+            Text = "轻量节能占位每分钟检查一次。支持新规则的房间按游戏内席位计时，2P、3P、4P 分别限时 26、35、48 分钟，从小号到位和队伍就绪中较晚的时间算起。超时只释放该小号，房主继续跑图，配置组正常结束后记为成功。",
 #else
             Text = "轻量节能占位每分钟检查一次。2P、3P、4P 分别限时 20、35、50 分钟。超时由联机服务通知离队，房主冻结至次日零点。",
 #endif

@@ -202,6 +202,12 @@ namespace SoulLink.Views
         private void RefreshVisibleData(bool catchUp)
         {
             if (!_refreshTick.Visible || !IsVisible) return;
+            if (CollectionTab.IsSelected)
+            {
+                UpdateAccountScopeSummary();
+                RefreshCollection(force: catchUp);
+                return;
+            }
             if (AnalysisTab.IsSelected)
             {
                 UpdateAccountScopeSummary();
@@ -271,6 +277,7 @@ namespace SoulLink.Views
                 {
                     _dataScopeGeneration++;
                     CancelAnalysis();
+                    CancelCollection();
                     BgiLogCenter.Changed -= MarkTodayRunsDirty;
                 }
                 return;
@@ -286,10 +293,9 @@ namespace SoulLink.Views
         public void Activate()
         {
             if (!_refreshTick.Visible || !IsVisible) return;
-            if (AnalysisTab.IsSelected)
+            if (CollectionTab.IsSelected || AnalysisTab.IsSelected)
             {
-                UpdateAccountScopeSummary();
-                RefreshAnalysis(force: true);
+                RefreshVisibleData(catchUp: true);
                 return;
             }
             _ = RefreshBgiSnapshotsAsync();
@@ -311,6 +317,11 @@ namespace SoulLink.Views
             BtnRefresh.IsEnabled = false;
             try
             {
+                if (CollectionTab.IsSelected)
+                {
+                    RefreshCollection(force: true);
+                    return;
+                }
                 if (AnalysisTab.IsSelected)
                 {
                     RefreshAnalysis(force: true);
@@ -318,7 +329,7 @@ namespace SoulLink.Views
                 }
                 int generation = _dataScopeGeneration;
                 await RefreshBgiSnapshotsAsync(force: true);
-                if (generation != _dataScopeGeneration || !_refreshTick.Visible || AnalysisTab.IsSelected) return;
+                if (generation != _dataScopeGeneration || !_refreshTick.Visible || !AccountDataTab.IsSelected) return;
                 _lastSqliteQuery = DateTime.MinValue;
                 ScheduleTodayRunsRefresh(AccountScope.Accounts(App.Config));
                 _lastSignature = "";
@@ -427,7 +438,7 @@ namespace SoulLink.Views
                 return;
             try
             {
-                if (generation != _dataScopeGeneration || !_refreshTick.Visible || AnalysisTab.IsSelected) return;
+                if (generation != _dataScopeGeneration || !_refreshTick.Visible || !AccountDataTab.IsSelected) return;
                 _lastBgiSnapshotAt = DateTime.UtcNow;
                 var config = App.Config;
                 string[] users = AccountScope.Accounts(config).Where(a => !AccountScope.IsLanAgentPaired(a)).Select(a => a.UserName)
@@ -437,7 +448,7 @@ namespace SoulLink.Views
                     if (force) AccountStateCenter.RefreshNow(config);
                     return users.Select(user => force ? BgiDataCenter.Refresh(user) : BgiDataCenter.Get(user)).ToArray();
                 });
-                if (generation != _dataScopeGeneration || !_refreshTick.Visible || !IsVisible || AnalysisTab.IsSelected) return;
+                if (generation != _dataScopeGeneration || !_refreshTick.Visible || !IsVisible || !AccountDataTab.IsSelected) return;
                 var allowed = AccountScope.Accounts(App.Config).Select(account => account.UserName)
                     .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 snapshots = snapshots.Where(snapshot => allowed.Contains(snapshot.UserName)).ToArray();
@@ -457,7 +468,7 @@ namespace SoulLink.Views
             finally
             {
                 _bgiSnapshotGate.Release();
-                if (generation != _dataScopeGeneration && _refreshTick.Visible && IsVisible && !AnalysisTab.IsSelected)
+                if (generation != _dataScopeGeneration && _refreshTick.Visible && IsVisible && AccountDataTab.IsSelected)
                     _ = RefreshBgiSnapshotsAsync();
             }
         }
@@ -634,7 +645,7 @@ namespace SoulLink.Views
 
         private void ScheduleTodayRunsRefresh(IEnumerable<Account> accounts)
         {
-            if (!_refreshTick.Visible || !IsVisible || AnalysisTab.IsSelected || _sqliteLoading) return;
+            if (!_refreshTick.Visible || !IsVisible || !AccountDataTab.IsSelected || _sqliteLoading) return;
             DateTime now = DateTime.UtcNow;
             TimeSpan sinceLast = now - _lastSqliteQuery;
             if (sinceLast.TotalMilliseconds < SqliteQueryMinIntervalMs) return;
@@ -705,7 +716,7 @@ namespace SoulLink.Views
             finally
             {
                 _sqliteLoading = false;
-                if (generation != _dataScopeGeneration && _refreshTick.Visible && IsVisible && !AnalysisTab.IsSelected)
+                if (generation != _dataScopeGeneration && _refreshTick.Visible && IsVisible && AccountDataTab.IsSelected)
                     ScheduleTodayRunsRefresh(AccountScope.Accounts(App.Config));
             }
         }

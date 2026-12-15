@@ -1464,7 +1464,7 @@ namespace SoulLink.Views
                     {
                         // Agent delivery and native preview have separate clocks.
                         // A missing agent/session must not report native startup skipped.
-                        if(!RdpBackendPolicy.UsesLegacy(row.Account))continue;
+                        if(!RdpBackendPolicy.UsesLegacy(row.Account) || App.LoginSequence is { Waiting: true })continue;
                         if (_sessionSeen.Remove(row.Account.Id))
                             Debug("会话监控：「" + caption + "」会话不可用，计时清零");
 
@@ -1491,11 +1491,17 @@ namespace SoulLink.Views
                                     //   InvokeAsync 立刻返回，ok/msg 还没赋值就打了日志，
                                     //   于是出现 "自动连接失败：A2 → " 后面空着（用户反馈）。
                                     var (ok, msg) = await Dispatcher
-                                        .InvokeAsync(() =>
+                                        .InvokeAsync(async () =>
                                         {
                                             bool Allowed() => CanAutoDeliver(row) && RdpBackendPolicy.UsesLegacy(row.Account);
+                                            if (App.LoginSequence is { } login && Allowed())
+                                            {
+                                                await login.WaitForTurnAsync(RdpSessionOperation.DesktopExitToken);
+                                                if (row.Console is { IsConnected: true } or { IsRdpConnecting: true })
+                                                    return (false, "已有连接或正在连接。");
+                                            }
                                             if (Allowed()) LogRdpIntent(row.Account, "session-monitor", "submitted");
-                                            return ConnectOnUiAsync(row, Allowed);
+                                            return await ConnectOnUiAsync(row, Allowed);
                                         })
                                         .Task.Unwrap();
 

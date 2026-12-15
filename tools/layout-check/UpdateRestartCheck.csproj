@@ -9,5 +9,10 @@
     <Compile Include="UpdateRestartCheck.cs" />
     <Compile Include="../../Services/AppIdentity.cs" />
     <Compile Include="../updater/UpdateRestartContext.cs" />
+    <Compile Include="../updater/InstallLayout.cs" />
+    <Compile Include="../updater/UpdateTransaction.cs" />
+    <Compile Include="../../Services/ApplicationLog.cs" />
+    <Compile Include="../../Services/LoginStartup.cs" />
+    <Compile Include="LoginStartupCheck.cs" />
   </ItemGroup>
 </Project>

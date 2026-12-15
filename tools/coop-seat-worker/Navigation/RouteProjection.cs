@@ -1,16 +1,16 @@
 using OpenCvSharp;
-using Mark = SoulLink.CoopSeat.GameWindow.PotOverlay.Mark;
+using Mark = SoulLink.CoopSeat.GameWindow.NavigationOverlay.Mark;
 
 namespace SoulLink.CoopSeat;
 
 internal sealed partial class SeatNavigation
 {
-    internal GameWindow.PotOverlay? Overlay { get; init; }
-    private PotRouteMap? _routeMap;
+    internal GameWindow.NavigationOverlay? Overlay { get; private set; }
+    private RouteProjection? _routeMap;
 
     private readonly record struct RouteSegment(WorldPoint Start, WorldPoint End, double Tolerance)
     {
-        public WorldPoint Project(WorldPoint p) => PotRouteMap.Foot(p,Start,End);
+        public WorldPoint Project(WorldPoint p) => RouteProjection.Foot(p,Start,End);
         public double Offset(WorldPoint p) => p.DistanceTo(Project(p));
         public WorldPoint Ahead(WorldPoint p, double lookahead)
         {
@@ -43,12 +43,31 @@ internal sealed partial class SeatNavigation
     }
 
     // This segment is replaced on every teleport, including checkpoint replays.
-    private sealed class PotRouteMap
+    private sealed class RouteProjection
     {
-        private readonly List<(int Index, WorldPoint Point, GameWindow.PotOverlay.Mark Mark)> _line = [];
+        private readonly List<(int Index, WorldPoint Point, GameWindow.NavigationOverlay.Mark Mark)> _line = [];
         private readonly Queue<WorldPoint> _trail = new();
         private int _cursor;
         private long _lastPaint;
+        private int _progressIndex = -1;
+        private WorldPoint? _passed;
+
+        internal WorldPoint? Passed => _progressIndex == _cursor ? _passed : null;
+        private void ConfirmProgress(WorldPoint here)
+        {
+            if (ActiveSegment is not { } segment || segment.Offset(here) > segment.Tolerance) return;
+            var foot = segment.Project(here);
+            if (Passed is { } previous && segment.Start.DistanceTo(previous) >= segment.Start.DistanceTo(foot)) return;
+            _progressIndex = _cursor;
+            _passed = foot;
+        }
+
+        internal void ConfirmArrival(int index)
+        {
+            if (_cursor >= _line.Count || _line[_cursor].Index != index) return;
+            _progressIndex = _cursor;
+            _passed = _line[_cursor].Point;
+        }
         private readonly Dictionary<WorldPoint,SoulRoute.Vertex> _paces = [];
         public string? Pace(WorldPoint goal, double distance) =>
             _paces.TryGetValue(goal,out var v) ? v.MotionAt(distance) : null;
@@ -63,7 +82,7 @@ internal sealed partial class SeatNavigation
         private readonly WorldPoint _origin;
         private readonly Dictionary<WorldPoint, WorldPoint[]> _ground = [];
         private readonly Dictionary<WorldPoint, SoulRoute.Corridor> _limits = [];
-        public PotRouteMap(SeatWaypoint[] nodes, int first, bool descending, WorldPoint? arrival = null, bool reviewed = true, SoulRoute.Leg? plan = null)
+        public RouteProjection(SeatWaypoint[] nodes, int first, bool descending, WorldPoint? arrival = null, bool reviewed = true, SoulRoute.Leg? plan = null, NavigationMap? navigationMap = null)
         {
             _origin = arrival ?? nodes[first-1].Point;
             if (plan != null)
@@ -93,7 +112,8 @@ internal sealed partial class SeatNavigation
                 {
                     var marker = LootArrival(nodes,j) ? Mark.Pickup :
                         n.Mode is "jump" or "climb" or "fly" || n.Action != "" ? Mark.Strategy : Mark.None;
-                    _line.Add((j+1,n.Point,marker));
+                    var target = navigationMap?.Segment(j)?.End ?? n.Point;
+                    _line.Add((j+1,target,marker));
                     continue;
                 }
                 if (j > first && n.Mode is "dash" or "walk" &&
@@ -233,12 +253,12 @@ internal sealed partial class SeatNavigation
         {
             var (sin, cos) = Math.SinCos(rotation * Math.PI / 180);
             double x = (here.X - other.X) / scale, y = (here.Y - other.Y) / scale;
-            return new(168 + (int)Math.Round(x*cos + y*sin),125 + (int)Math.Round(y*cos - x*sin));
+            var center = SeatVision.MiniMapCenter;
+            return new(center.X + (int)Math.Round(x*cos + y*sin),center.Y + (int)Math.Round(y*cos - x*sin));
         }
 
-        public void Observe(GameWindow.PotOverlay? overlay, WorldPoint here, double scale, double rotation)
+        public void Observe(GameWindow.NavigationOverlay? overlay, WorldPoint here, double scale, double rotation)
         {
-            Point Pixel(WorldPoint p) => Project(here,p,scale,rotation);
             if (_trail.Count == 0 || _trail.Last().DistanceTo(here) >= .55) _trail.Enqueue(here);
             if (_trail.Count > 48) _trail.Dequeue();
             while (_cursor+1 < _line.Count && _line[_cursor].Index == _line[_cursor+1].Index &&
@@ -248,11 +268,33 @@ internal sealed partial class SeatNavigation
                 if (here.DistanceTo(a) > 2.4 && here.DistanceTo(b) >= here.DistanceTo(a)) break;
                 ++_cursor;
             }
+            ConfirmProgress(here);
+            Paint(overlay, here, scale, rotation);
+        }
+
+        internal Point[] ProjectRoute(WorldPoint here, double scale, double rotation)
+        {
+            var plan = new Point[_line.Count + 1];
+            plan[0] = Project(here, _origin, scale, rotation);
+            for (int i = 0; i < _line.Count; ++i)
+                plan[i + 1] = Project(here, _line[i].Point, scale, rotation);
+            return plan;
+        }
+
+        // Projection is display-only. A terrain estimate must never move
+        // the route cursor or append to the measured trail.
+        internal void Paint(GameWindow.NavigationOverlay? overlay, WorldPoint here, double scale, double rotation,
+            bool estimate = false)
+        {
             if (overlay == null || Environment.TickCount64 - _lastPaint < 145) return;
+            Point Pixel(WorldPoint p) => Project(here,p,scale,rotation);
             _lastPaint = Environment.TickCount64;
-            // Draw the fixed ground track from its perpendicular foot. A
-            // route that always starts at the arrow hides the lateral error.
-            WorldPoint start = ActiveSegment?.Project(here) ?? here;
+            // Split only the display at the last confirmed progress.
+            // No map vertex moves. Future overlapping legs remain visible.
+            var plan = ProjectRoute(here, scale, rotation);
+            WorldPoint start = Passed ?? ActiveSegment?.Start ?? _origin;
+            var done = plan.Take(_cursor + 1).ToList();
+            if (Passed is { } passed) done.Add(Pixel(passed));
             var line = new List<Point> { Pixel(start) };
             var targets = new List<(Point,Mark)>();
             var colors = new List<string>();
@@ -281,7 +323,8 @@ internal sealed partial class SeatNavigation
                 // A return leg can lie directly on top of the incoming line.
                 if (_line[j].Mark == Mark.Pickup && j > _cursor) break;
             }
-            overlay.Draw(line.ToArray(), _trail.Select(Pixel).ToArray(), targets.ToArray(),colors.ToArray());
+            overlay.Draw(line.ToArray(), _trail.Select(Pixel).ToArray(), targets.ToArray(), colors.ToArray(),
+                plan, done.ToArray(), estimate);
         }
 
         // Do not chase isolated noisy fixes. Use the confirmed arrow and

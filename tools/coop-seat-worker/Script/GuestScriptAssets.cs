@@ -15,16 +15,12 @@ internal sealed class GuestScriptAssets(string workerRoot)
     private static readonly (string Path, string Hash)[][] Routes =
     [
         [
-            ("assets/ArtifactsPath/度假村/占位/纳塔-度假村多人狗粮踩点.json", "547106A22EEA3E14BA68E7F5A5B66E141DE8303C43350D3E2B5C102549585B82"),
-            ("assets/ArtifactsPath/度假村/占位/纳塔-度假村多人狗粮踩点1.json", "5FB529DD37252409CDE602CCA06F4A21BF2F3E5EC92BC253CE0C4E232681B7B2"),
             ("assets/ArtifactsPath/度假村/占位/纳塔-度假村多人狗粮踩点2.json", "BAE6C86C91F9F0CC1F28CE972B046348196EAE57417329BF5C110E78F20FBFC5")
         ],
         [
-            ("assets/ArtifactsPath/智障厅/占位/须弥-智障厅多人狗粮踩点.json", "64891D586787F3B09D470A970777BDE704DE3D08A881F94BB4D8FCE783A65371"),
             ("assets/ArtifactsPath/智障厅/占位/须弥-智障厅多人狗粮踩点2.json", "DF3D607B552A58A1837AF58BBB8178C219920E5261A89AD23FDF771CA83EDC3C")
         ],
         [
-            ("assets/ArtifactsPath/踏鞴砂/占位/稻妻-踏鞴砂多人狗粮踩点.json", "53C2DBD62327C6DBE9F467B4AC3457848DF05319EAF659A7B786346743BFB0A3"),
             ("assets/ArtifactsPath/踏鞴砂/占位/稻妻-踏鞴砂多人狗粮踩点2.json", "5529E84BB432680DFE79FFF89EB856FE5F6962B1298B9586C73F6122C146893B")
         ]
     ];
@@ -62,13 +58,12 @@ internal sealed class GuestScriptAssets(string workerRoot)
 
     internal int RouteCount(int position) => Routes[position - 2].Length;
 
-    // Only the reviewed 2P resort introduction has a redundant first teleport.
-    // Bind the exception to the exact bytes parsed by navigation, never a filename.
-    internal static bool IsResortIntro(ReadOnlySpan<byte> bytes) =>
-        Convert.ToHexString(SHA256.HashData(bytes)) == Routes[0][0].Hash;
-
-    internal static bool IsHallGlide(ReadOnlySpan<byte> bytes) =>
-        Convert.ToHexString(SHA256.HashData(bytes)) == Routes[1][1].Hash;
+    internal byte[] ReadReviewedRoute(string hash)
+    {
+        var route = Routes.SelectMany(group => group).FirstOrDefault(item => item.Hash == hash);
+        if (route.Path == null) throw new InvalidDataException("未知占位路线。");
+        return GuestScriptResources.ReadChecked(Resolve(route.Path), hash);
+    }
 
     internal (string Path, double X, double Y)[] TestRoutes(int position)
     {
@@ -81,34 +76,24 @@ internal sealed class GuestScriptAssets(string workerRoot)
         }).ToArray();
     }
 
-    internal (string Path, double X, double Y)[] SoloRoutes(int position)
+    internal (string Path, double X, double Y)[] SoloRoutes(int position) => TestRoutes(position);
+
+    internal sealed class RouteStream(string name, byte[] bytes) : MemoryStream(bytes, false)
     {
-        // Verify every signed segment before selecting the solo route.
-        var routes = TestRoutes(position);
-        if (position == 2) return routes[^1..];
-        if (routes.Length != 2) return routes;
-        var intro = SeatRoute.Read(routes[0].Path, "");
-        var start = SeatRoute.Read(routes[1].Path, "")[0];
-        return intro is [
-            { Type: "teleport", Action: "" },
-            { Type: "orientation", Action: "log_output", SyncPoint: "" },
-            { Type: "path", Action: "", SyncPoint: "" }] &&
-            intro[1].Point == intro[2].Point && start.Type == "teleport" &&
-            start.Action == "" && start.Point == intro[0].Point ? routes[1..] : routes;
+        internal string Name => name;
     }
 
-    internal FileStream OpenRoute(string input, int position, int index, out double x, out double y)
+    internal RouteStream OpenRoute(string input, int position, int index, out double x, out double y)
     {
         string path = Normalize(input);
         var route = Routes[position - 2][index];
         if (path != route.Path) throw new InvalidDataException("占位路线不符合当前游戏队伍编号和原路线顺序。");
-        var stream = File.Open(Resolve(path), FileMode.Open, FileAccess.Read, FileShare.Read);
+        var full = Path.Combine(_root, path);
+        var bytes = ExecutionData.Route(full) ?? GuestScriptResources.ReadChecked(Resolve(path), route.Hash);
+        var stream = new RouteStream(full, bytes);
         try
         {
-            if (!Convert.ToHexString(SHA256.HashData(stream)).Equals(route.Hash, StringComparison.Ordinal))
-                throw new InvalidDataException($"团购路线资源校验失败（{Path.GetFileName(path)}）。");
-            stream.Position = 0;
-            using var document = JsonDocument.Parse(stream);
+            using var document = SeatRoute.Document(bytes);
             var points = document.RootElement.GetProperty("positions");
             var last = points[points.GetArrayLength() - 1];
             x = last.GetProperty("x").GetDouble();

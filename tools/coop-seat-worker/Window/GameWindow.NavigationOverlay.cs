@@ -6,7 +6,7 @@ namespace SoulLink.CoopSeat;
 internal sealed partial class GameWindow
 {
     // A separate non-activating window. WGC captures only the game.
-    internal sealed class PotOverlay : IDisposable
+    internal sealed class NavigationOverlay : IDisposable
     {
         private readonly GameWindow _owner;
         private readonly AutoResetEvent _wake = new(false);
@@ -14,19 +14,20 @@ internal sealed partial class GameWindow
         private readonly Thread _thread;
         private volatile bool _stop;
         internal enum Mark { None, Turn, Strategy, Finish, Pickup }
-        private record Frame(string Title, string[] Rows, Point[] Line, Point[] Trail, (Point At, Mark Kind)[] Targets, string[] Speeds);
+        private record Frame(string Title, string[] Rows, Point[] Line, Point[] Trail, (Point At, Mark Kind)[] Targets, string[] Speeds,
+            Point[]? Plan = null, Point[]? Done = null, bool Estimated = false, bool Stale = false);
         private Frame _frame = new("", [], [], [], [], []);
-        public PotOverlay(GameWindow owner)
+        public NavigationOverlay(GameWindow owner)
         {
             _owner = owner;
-            _thread = new Thread(Run) { IsBackground = true, Name = "A3 route overlay" };
+            _thread = new Thread(Run) { IsBackground = true, Name = "Navigation overlay" };
             _thread.Start();
         }
-        public void Begin(string id, string avatar = "")
+        private volatile bool _pathRendered;
+        internal bool PathRendered => _pathRendered;
+        public void Begin(string title)
         {
-            var name = id switch { "07" => "城西", "08" => "城东", "09" => "城东北",
-                "10" => "城西南", "99" => "明蕴镇神像", _ => "" };
-            lock (_gate) _frame = new($"{id}  /  {name}   {avatar}", ["准备路线"], [], [], [], []);
+            lock (_gate) _frame = new(string.IsNullOrWhiteSpace(title) ? "地图追踪" : title, ["准备路线"], [], [], [], []);
             _wake.Set();
         }
         public void Log(string value)
@@ -47,11 +48,21 @@ internal sealed partial class GameWindow
         public void ClearPath()
         {
             lock (_gate) if (_frame.Line.Length == 0) return;
-            Draw([],[],[],[]);
+            Draw([], [], [], [], [], [], false);
         }
-        public void Draw(Point[] line, Point[] trail, (Point,Mark)[] targets,string[] speeds)
+        public void HoldPath()
         {
-            lock (_gate) _frame = _frame with { Line = line, Trail = trail, Targets = targets, Speeds = speeds };
+            lock (_gate)
+            {
+                if (_frame.Line.Length == 0 || _frame.Stale) return;
+                _frame = _frame with { Stale = true };
+            }
+            _wake.Set();
+        }
+        public void Draw(Point[] line, Point[] trail, (Point,Mark)[] targets, string[] speeds, Point[] plan, Point[] done, bool estimate)
+        {
+            lock (_gate) _frame = _frame with { Line = line, Trail = trail, Targets = targets, Speeds = speeds,
+                Plan = plan, Done = done, Estimated = estimate, Stale = false };
             _wake.Set();
         }
         public void Dispose()
@@ -78,6 +89,8 @@ internal sealed partial class GameWindow
             _dc = _old = _bitmap = _pixels = 0;
             _width = _height = 0;
         }
+        [DllImport(User)] private static extern bool IsWindowVisible(nint hwnd);
+
         private void Run()
         {
             nint hwnd = 0;
@@ -99,7 +112,7 @@ internal sealed partial class GameWindow
                         DispatchMessageW(ref msg);
                     }
                     if (signal == 1) continue;
-                    if (signal != 0 || _owner._focusLost || _owner._disposed || _owner._ct.IsCancellationRequested ||
+                    if (signal is not (0 or 258) || _owner._focusLost || _owner._disposed || _owner._ct.IsCancellationRequested ||
                         GetForegroundWindow() != _owner._window || IsIconic(_owner._window))
                     {
                         ShowWindow(hwnd,0);
@@ -107,12 +120,29 @@ internal sealed partial class GameWindow
                         continue;
                     }
                     Frame view;
-                    lock (_gate) view = _frame;
+                    lock (_gate)
+                    {
+                        if (signal == 258 && _frame.Line.Length > 0)
+                        {
+                            // No fresh fix during an action. Keep the last projection
+                            // visible, but never present it as a live location.
+                            if (_frame.Stale) { expires = Environment.TickCount64 + 2400; continue; }
+                            _frame = _frame with { Stale = true };
+                        }
+                        view = _frame;
+                    }
+                    if (signal == 258 && view.Line.Length == 0)
+                    {
+                        ShowWindow(hwnd, 0);
+                        expires = 0;
+                        continue;
+                    }
                     var (rect,origin) = _owner.ClientBounds();
                     if (view.Title.Length == 0 || rect.Width < 480 || rect.Height < 270) continue;
                     if (Render(hwnd, origin, rect.Width / 1920d, rect.Height / 1080d, view))
                     {
                         ShowWindow(hwnd, 8);
+                        if (view.Line.Length > 1 && IsWindowVisible(hwnd)) _pathRendered = true;
                         expires = Environment.TickCount64 + 2400;
                     }
                 }
@@ -140,8 +170,8 @@ internal sealed partial class GameWindow
                 if (_bitmap == 0) return false;
                 _old = SelectObject(_dc,_bitmap);
                 _mask = new Mat(h,w,MatType.CV_8UC1,Scalar.White);
-                Cv2.Circle(_mask,Scale(new(168,125)),Stroke(96),Scalar.Black,-1);
-                Cv2.Circle(_mask,Scale(new(168,125)),Stroke(13),Scalar.White,-1);
+                Cv2.Circle(_mask,Scale(SeatVision.MiniMapCenter),Stroke(96),Scalar.Black,-1);
+                Cv2.Circle(_mask,Scale(SeatVision.MiniMapCenter),Stroke(13),Scalar.White,-1);
                 _width=w; _height=h;
             }
             var dc = _dc;
@@ -157,13 +187,21 @@ internal sealed partial class GameWindow
                 static Scalar Ink(string speed) => speed switch
                 {
                     "sprint" => new Scalar(255,155,99,255),
+                    "estimate" => new Scalar(75,184,255,255),
+                    "stale" => new Scalar(120,190,244,230),
                     "precise" => new Scalar(61,152,255,255),
                     _ => new Scalar(227,240,43,255)
                 };
-                PathLine(frame.Trail,2,new(145,121,92,163));
+                if (frame.Plan != null) PathLine(frame.Plan, 3, new(178, 152, 87, 193));
+                PathLine(frame.Trail, 2, new(185, 90, 176, 201));
+                if (frame.Done != null)
+                {
+                    PathLine(frame.Done, 6, new(41, 41, 41, 208));
+                    PathLine(frame.Done, 4, new(170, 170, 170, 240));
+                }
                 PathLine(frame.Line,7,new(48,28,9,221));
                 for (int j=1;j<frame.Line.Length;j++)
-                    Cv2.Line(mat,Scale(frame.Line[j-1]),Scale(frame.Line[j]),Ink(frame.Speeds[j-1]),Stroke(4),LineTypes.AntiAlias);
+                    Cv2.Line(mat,Scale(frame.Line[j-1]),Scale(frame.Line[j]),Ink(frame.Stale ? "stale" : frame.Estimated ? "estimate" : frame.Speeds[j-1]),Stroke(4),LineTypes.AntiAlias);
                 double next = 24;
                 for (int i=1;i<frame.Line.Length;i++)
                 {
@@ -189,9 +227,9 @@ internal sealed partial class GameWindow
                         _ => new Scalar(107,245,69,255)
                     };
                     int radius = kind is Mark.Finish or Mark.Pickup ? 6 : 5;
-                    if (kind == Mark.Pickup && Math.Abs(target.X-168) <= 10 && Math.Abs(target.Y-125) <= 10)
+                    if (kind == Mark.Pickup && Math.Abs(target.X-SeatVision.MiniMapCenter.X) <= 10 && Math.Abs(target.Y-SeatVision.MiniMapCenter.Y) <= 10)
                     {
-                        Cv2.Circle(mat,Scale(new(168,125)),Stroke(16),color,Stroke(3),LineTypes.AntiAlias);
+                        Cv2.Circle(mat,Scale(SeatVision.MiniMapCenter),Stroke(16),color,Stroke(3),LineTypes.AntiAlias);
                         continue;
                     }
                     var center = Scale(target);
@@ -208,7 +246,7 @@ internal sealed partial class GameWindow
                 }
                 mat.SetTo(Scalar.All(0),_mask!);
                 int top = Y(243), end = Y(283+frame.Rows.Length*28);
-                var pace = frame.Speeds.FirstOrDefault() ?? "";
+                var pace = frame.Stale ? "stale" : frame.Estimated ? "estimate" : frame.Speeds.FirstOrDefault() ?? "";
                 var accent = Ink(pace);
                 var navy = new Scalar(38,22,10,206);
                 // Clipped corners, slim header and a single live pace readout.
@@ -236,7 +274,7 @@ internal sealed partial class GameWindow
                     finally { SelectObject(dc,prev); }
                 }
                 Label(frame.Title,245,21,700,0xfff7eb,36,258);
-                Label(pace switch { "sprint"=>"冲刺","precise"=>"精准靠近","run"=>"跑步",_=>"定位" },
+                Label(pace switch { "stale"=>"上次定位","estimate"=>"沿线推算","sprint"=>"冲刺","precise"=>"精准靠近","run"=>"跑步",_=>"定位" },
                     246,18,700,(uint)(accent.Val0*65536+accent.Val1*256+accent.Val2),289,375);
                 for (int i=0;i<frame.Rows.Length;i++)
                     Label(frame.Rows[i],278+28*i,19,500,i==frame.Rows.Length-1 ? 0xfff9ecu : 0xcbb39bu);

@@ -6,7 +6,7 @@ namespace SoulLink.CoopSeat;
 
 // Route-scoped local template matching. Scale and position are never inferred from
 // a missing frame, nor is this used to acquire an unknown region.
-internal sealed class PotMinimapWeather(string assets, string area = "snow") : IDisposable
+internal sealed partial class PotMinimapWeather(string assets, string area = "snow") : IDisposable
 {
     private const int Size = 156;
     private const double MinScore = 0.42;
@@ -24,8 +24,16 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
     private long lastScan = -10_000;
     private int alternate;
     internal bool CanTryFeatures { get; private set; }
+    internal bool DeferredSurface { get; private set; }
+    internal bool AwaitingConfirmation => !tracking && pending != null;
 
     internal readonly record struct Match(WorldPoint Point, double Scale, double Rotation, string Layer, double Score);
+
+    internal bool CoversPosition(WorldPoint point)
+    {
+        EnsureIndex();
+        return index!.Any(p => Covers(p, point, 0));
+    }
 
     internal bool HasLayer(WorldPoint anchor, string layer)
     {
@@ -42,17 +50,37 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         alternate = 0;
     }
 
-    internal Match? Observe(Mat frame, WorldPoint anchor, double? scale, double rotation, double radius, long now)
+    internal Match? Observe(Mat frame, WorldPoint anchor, double? scale, double rotation, double radius, long now,
+        double travelSpeed = 0, bool deferRescan = false, bool repeated = false)
     {
         CanTryFeatures = false;
+        DeferredSurface = false;
         if (!tracking && now - lastScan < 180) return null;
         if (now - lastScan > 1200) pending = null;
+        long gap = now - lastScan;
         lastScan = now;
         bool hall = area == SeatMapLayer.ScepterHall.Area;
         double guess = Math.Clamp(pending?.Scale ?? scale ?? (hall ? HallScale : 0.55), 0.34, MaxScale);
         bool surface = tracking && pending is { } last && SamePositionLayer(last.Layer, "City_6104");
-        var match = Find(frame, anchor, [guess], rotation, radius, out bool obscured, surface);
+        // Under an established surface lock, let visible quadrants vote
+        // first. Reacquire locally on an inconclusive or conflicting layer.
+        bool obscured = false;
+        var match = surface
+            ? Find(frame, anchor, [guess], rotation, radius, out obscured, true, blocks: true)
+            : null;
+        if (!obscured && (match == null || !SamePositionLayer(match.Value.Layer, "City_6104")))
+            match = Find(frame, anchor, [guess], rotation, radius, out obscured, surface);
         if (obscured) { pending = null; tracking = false; return null; }
+        // A single weak frame on a verified straight must not discard
+        // the last good pair and then force a 180 ms cold acquisition.
+        // No position is returned. The next fresh frame must match again.
+        if (deferRescan && surface && gap is > 0 and <= 300 &&
+            (match == null || !repeated && gap <= 155 && OverlappingFloor(match.Value, anchor, guess)))
+        {
+            DeferredSurface = true;
+            lastScan = now - gap;
+            return null;
+        }
         if (match == null)
         {
             var scales = new List<double> { guess * 0.88, guess * 1.12 };
@@ -76,10 +104,21 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         }
         var prior = pending;
         pending = match;
+        double step = tracking && gap is > 0 and <= 450 ? travelSpeed * gap / 1000 : 0;
         tracking = match is { } current && prior is { } earlier && SamePositionLayer(current.Layer, earlier.Layer) &&
-            current.Point.DistanceTo(earlier.Point) <= 5 && Math.Abs(current.Scale - earlier.Scale) <= 0.08;
+            Math.Abs(current.Scale - earlier.Scale) <= 0.08 &&
+            (current.Point.DistanceTo(earlier.Point) <= 5 ||
+             step > 0 && current.Point.DistanceTo(earlier.Point) <= Math.Min(28, step * 1.35 + 1) &&
+             current.Point.DistanceTo(anchor) <= 3 + step * .3);
         return tracking ? match : null;
     }
+
+    // At a street shared by two floors the best template can alternate.
+    // Retain the last confirmed pair for one fresh-frame retry only. Never
+    // report this candidate as a fix, even if its XY exactly matches.
+    internal static bool OverlappingFloor(Match candidate, WorldPoint projected, double scale) =>
+        !SamePositionLayer(candidate.Layer, "City_6104") && candidate.Score >= .62 &&
+        Math.Abs(candidate.Scale - scale) <= .01 && candidate.Point.DistanceTo(projected) <= 1.5;
 
     // The city and outdoor atlas overlap on the same surface. Underground
     // patches can share XY with the surface or another floor but are distinct.
@@ -112,7 +151,7 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         Find(frame, anchor, scales, rotation, radius, out _);
 
     private Match? Find(Mat frame, WorldPoint anchor, IEnumerable<double> scales, double rotation, double radius, out bool obscured,
-        bool surfaceReference = false)
+        bool surfaceReference = false, bool blocks = false)
     {
         obscured = false;
         EnsureIndex();
@@ -129,6 +168,18 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         using var mask = new Mat(Size, Size, MatType.CV_8UC1, Scalar.Black);
         Cv2.CvtColor(crop, gray, ColorConversionCodes.BGR2GRAY);
         CreateMask(crop, gray, mask);
+        // On a pale minimap the normal fog mask can remove genuine faint
+        // ridges. Recover local contrast while retaining the original icon
+        // mask, and demand a stronger, unambiguous match on these frames.
+        bool enhanced = Cv2.CountNonZero(mask) < MinimumVisible && SeatNavigation.HasIceContours(frame);
+        if (enhanced)
+        {
+            using var background = new Mat();
+            Cv2.GaussianBlur(gray, background, new Size(21,21), 0);
+            Cv2.AddWeighted(gray, 3, background, -3, 128, gray);
+            mask.SetTo(Scalar.Black);
+            CreateMask(crop, gray, mask);
+        }
         if (Math.Abs(rotation) > 1.5)
         {
             using var transform = Cv2.GetRotationMatrix2D(new Point2f(Size / 2, Size / 2), -rotation, 1);
@@ -162,7 +213,7 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
                         template = PrepareTemplate(gray, mask, new Size(width, height));
                         templates.Add((width, height), template);
                     }
-                    if (Search(layer, source, template, anchor, searchRadius, scale, rotation) is { } hit)
+                    if (Search(layer, source, template, anchor, searchRadius, scale, rotation, blocks) is { } hit)
                         hits.Add(hit);
                 }
             }
@@ -177,6 +228,7 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         }
         if (hits.Count == 0) return null;
         var best = hits.MaxBy(x => x.Score);
+        if (enhanced && best.Score < .57) return null;
         // In the old city, the underground tile also contains outdoor streets.
         // Only retain a confirmed surface (or a SIFT reference) when both
         // surface maps agree independently, including with competing peaks.
@@ -211,7 +263,7 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         anchor.Y - radius <= patch.Top && anchor.Y + radius >= patch.Top - patch.Height / patch.ScaleY;
 
     private static Match? Search(Mat image, PotMinimapPatch source, (Mat Data, Mat Mask) template,
-        WorldPoint anchor, double radius, double scale, double rotation)
+        WorldPoint anchor, double radius, double scale, double rotation, bool blocks)
     {
         var width = template.Data.Width;
         var height = template.Data.Height;
@@ -230,13 +282,13 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
             var roi = new Rect(trimX, trimY, width - 2 * trimX, height - 2 * trimY);
             using var data = new Mat(template.Data, roi);
             using var mask = new Mat(template.Mask, roi);
-            return MatchRegion(image, source, (data, mask), anchor, radius, scale, rotation);
+            return MatchRegion(image, source, (data, mask), anchor, radius, scale, rotation, blocks);
         }
-        return MatchRegion(image, source, template, anchor, radius, scale, rotation);
+        return MatchRegion(image, source, template, anchor, radius, scale, rotation, blocks);
     }
 
     private static Match? MatchRegion(Mat image, PotMinimapPatch source, (Mat Data, Mat Mask) template,
-        WorldPoint anchor, double radius, double scale, double rotation)
+        WorldPoint anchor, double radius, double scale, double rotation, bool blocks)
     {
         var width = template.Data.Width;
         var height = template.Data.Height;
@@ -255,7 +307,12 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         // contours are immutable and shared across zoom candidates.
         using var high = new Mat(image, lookup);
         using var scores = new Mat();
-        Cv2.MatchTemplate(high, template.Data, scores, TemplateMatchModes.CCoeffNormed, template.Mask);
+        Point blockPeak = default;
+        if (blocks)
+        {
+            if (!MatchBlocks(high, template.Data, template.Mask, scores, out blockPeak)) return null;
+        }
+        else Cv2.MatchTemplate(high, template.Data, scores, TemplateMatchModes.CCoeffNormed, template.Mask);
         using var valid = new Mat();
         Cv2.InRange(scores, new Scalar(-1.005), new Scalar(1.005), valid);
         // The rectangular OpenCV search contains corners outside the safe radius.
@@ -264,7 +321,7 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
             0, 0, 360, Scalar.White, -1);
         Cv2.BitwiseAnd(valid, local, valid);
         Cv2.MinMaxLoc(scores, out _, out double best, out _, out var peak, valid);
-        if (best < MinScore || !double.IsFinite(best)) return null;
+        if (best < MinScore || !double.IsFinite(best) || blocks && blockPeak != peak) return null;
 
         var position = new WorldPoint(source.Left - (lookup.X + peak.X + width / 2.0) / source.ScaleX,
             source.Top - (lookup.Y + peak.Y + height / 2.0) / source.ScaleY);
@@ -354,10 +411,10 @@ internal sealed class PotMinimapWeather(string assets, string area = "snow") : I
         if (index != null) return;
         index = [];
         var path = Path.Combine(assets, "Assets/Map/Teyvat", PotMinimapPatch.FileName);
-        if (!File.Exists(path)) return;
+        if (!ExecutionData.HasMaps && !File.Exists(path)) return;
         try
         {
-            archive = ZipFile.OpenRead(path);
+            archive = new ZipArchive(new MemoryStream(ExecutionData.MapBytes(path), false), ZipArchiveMode.Read);
             if (archive.Entries.Count is < 4 or > 13 ||
                 archive.GetEntry(PotMinimapPatch.IndexName) is not { Length: <= 16_384 } entry) return;
             using var stream = entry.Open();

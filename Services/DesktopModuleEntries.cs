@@ -109,10 +109,17 @@ internal static class DesktopModuleEntries
         _ => null,
     };
 
+    // Previous signed releases of these official modules predate this
+    // repository category. Never rewrite signed metadata on disk.
+    internal static string? RepositoryCategory(DesktopPluginInfo plugin) =>
+        plugin.Category is (null or "bgi") && plugin.Id is ("game-automation" or "gathering" or "coop-dogfood")
+            ? "executor" : plugin.Category;
+
     private static string RepositoryLocation(DesktopPluginInfo plugin)
     {
-        string? category = plugin.Category switch
+        string? category = RepositoryCategory(plugin) switch
         {
+            "executor" => "轻量执行器",
             "soullink" => "SoulLink拓展",
             "official-data" => "官方数据接口",
             "bgi" => "BGI功能拓展",

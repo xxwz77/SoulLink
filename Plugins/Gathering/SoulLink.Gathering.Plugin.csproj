@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.1</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../ExecutorShared/ExecutorFiles.cs" Link="ExecutorFiles.cs" />
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+  </ItemGroup>
+  <Target Name="PackGatheringModule" AfterTargets="Build">
+    <MakeDir Directories="$(IntermediateOutputPath)module/" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(IntermediateOutputPath)module/plugin.dll" />
+    <ZipDirectory SourceDirectory="$(IntermediateOutputPath)module" DestinationFile="$(TargetDir)gathering-$(Version).zip" Overwrite="true" />
+  </Target>
+</Project>

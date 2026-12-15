@@ -605,10 +605,35 @@
                             </StackPanel>
                             <TextBlock x:Name="AutoStartStatus" Style="{StaticResource Caption}"
                                        Margin="0,10,0,0" TextWrapping="Wrap" />
+
+                            <CheckBox x:Name="StartupUpdateCheck" Content="自启动时优先检查更新"
+                                      Style="{StaticResource GlassCheckBox}" Margin="0,14,0,0" />
+                            <TextBlock Style="{StaticResource Caption}" Margin="24,5,0,0" TextWrapping="Wrap"
+                                       Text="先检查主程序和已勾选自动更新的模块，随后按间隔打开下方勾选的 RDP。更新检查超过限时后继续启动。" />
+                            <WrapPanel Margin="24,8,0,0" IsEnabled="{Binding IsChecked, ElementName=StartupUpdateCheck}">
+                                <StackPanel Margin="0,0,18,6">
+                                    <TextBlock x:Name="StartupUpdateTimeoutLabel" Text="更新检查限时（3–120 秒）"
+                                               Style="{StaticResource Caption}" />
+                                    <TextBox x:Name="StartupUpdateTimeoutBox" Width="75" HorizontalAlignment="Left"
+                                             Margin="0,4,0,0" Style="{StaticResource GlassTextBox}"
+                                             AutomationProperties.LabeledBy="{Binding ElementName=StartupUpdateTimeoutLabel}" />
+                                </StackPanel>
+                                <StackPanel Margin="0,0,0,6">
+                                    <TextBlock x:Name="StartupRdpSpacingLabel" Text="RDP 启动间隔（0–60 秒）"
+                                               Style="{StaticResource Caption}" />
+                                    <TextBox x:Name="StartupRdpSpacingBox" Width="75" HorizontalAlignment="Left"
+                                             Margin="0,4,0,0" Style="{StaticResource GlassTextBox}"
+                                             AutomationProperties.LabeledBy="{Binding ElementName=StartupRdpSpacingLabel}" />
+                                </StackPanel>
+                            </WrapPanel>
+                            <Button x:Name="StartupUpdateSaveButton" Content="保存自启更新设置" Style="{StaticResource GhostButton}"
+                                    HorizontalAlignment="Left" Margin="24,4,0,0" Click="StartupUpdateSave_Click" />
+                            <TextBlock x:Name="StartupUpdateStatus" Style="{StaticResource Caption}" Margin="24,6,0,0"
+                                       TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
                         </StackPanel>
                     </Border>
 
-                    <!-- ══════════ ② 启动后自动连接（独立区域，与开机自启无关）══════════ -->
+                    <!-- ══════════ ② 启动后自动连接 ══════════ -->
                     <TextBlock Text="启动后自动连接" Style="{StaticResource Label}" Margin="0,18,0,6" />
                     <Border Style="{StaticResource GlassPanel}" Padding="14,12">
                         <StackPanel>

@@ -61,6 +61,7 @@ internal sealed partial class CoopRoomSettingsApi
         // Only known service codes may be displayed or written to the application log.
         string? reason = code switch
         {
+            "coop_maintenance" => "维护期间已禁止联机，请等待管理员解除。",
             "invalid_version" => "联机服务尚未支持当前盗罐匹配版本。",
             "invalid_routes" => "请在角色配置中核对出战角色，并至少选择一条 07 至 10 路线。",
             "room_routes_changed" => "房间路线已变化，请刷新房间。",
@@ -303,7 +304,7 @@ internal sealed partial class CoopRoomSettingsApi
         }
         catch (Exception error)
         {
-            if (recording && activeRound > 0)
+            if (recording && activeRound > 0 && error.Data["PotCode"] is not "coop_maintenance")
             {
                 using var limit = new CancellationTokenSource(3000);
                 string failure = ct.IsCancellationRequested ? "cancelled" : incident ??

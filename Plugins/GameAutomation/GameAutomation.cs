@@ -1,5 +1,9 @@
 using Advisor = System.Func<string, byte[]?, System.Threading.CancellationToken, System.Threading.Tasks.Task<string>>;
+using PublicTask = System.Func<string, string, string, System.Action<string>, System.Func<bool>, System.Threading.CancellationToken, System.Threading.Tasks.Task>;
 using RegisterAdvisor = System.Func<string, System.Func<string, byte[]?, System.Threading.CancellationToken, System.Threading.Tasks.Task<string>>, System.IDisposable>;
+using SharedDispatch = System.Func<string, System.Func<bool>,
+    System.Func<System.IO.Stream, int, string, System.Threading.CancellationToken, System.Threading.Tasks.Task>,
+    System.Threading.CancellationToken, System.Threading.Tasks.Task>;
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -26,7 +30,8 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
     public void SetLobbyViewActive(FrameworkElement view, bool active) { }
     public object? GetService(Type serviceType) =>
         serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature =>
-            feature is Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
+            feature is Job.FileRouteCapability or Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
+        serviceType == typeof(PublicTask) ? (PublicTask)ExecuteFileAsync :
         serviceType == typeof(RunMatchedV1) ? (RunMatchedV1)ExecuteMatchedAsync :
         serviceType == typeof(RunRoutesV1) ? (RunRoutesV1)ExecuteRoutesAsync :
         serviceType == typeof(ObserveExecutionV1) ? (ObserveExecutionV1)ObserveActivity :
@@ -65,6 +70,55 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
         }
         catch (Exception) when (!token.IsCancellationRequested) { return "offline"; }
         finally { if (image != null) Array.Clear(image); }
+    }
+
+    private readonly SemaphoreSlim fileLaunch = new(1, 1);
+    private sealed class LaunchSlot(SemaphoreSlim gate) : IDisposable
+    {
+        private int released;
+        public void Dispose()
+        {
+            if (Interlocked.Exchange(ref released, 1) == 0) gate.Release();
+        }
+    }
+
+    private static Job ReadFileTask(string operation, string request)
+    {
+        if (operation != Job.FileRouteCapability) throw new NotSupportedException("当前执行器不支持此任务。");
+        if (request.Length > Job.FileLimit * 2 ||
+            JsonSerializer.Deserialize<Job>(request) is not { FileRoute: not null, GamePath: null,
+                Coordinator: null, SaveScreenshots: false, Watch: false } job || !PotRoutes.ValidJob(job))
+            throw new InvalidDataException("请核对本地路线和角色 UID。");
+        return job;
+    }
+
+    private Task ExecuteFileAsync(string id, string operation, string request, Action<string> progress,
+        Func<bool> authorized, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        if (!authorized()) throw new UnauthorizedAccessException();
+#if !LEGACY_EXECUTOR_HOST
+        if (operation == "local-pots-v1")
+        {
+            var jobs = JsonSerializer.Deserialize<Dictionary<string,Job>>(request);
+            if (jobs == null || !jobs.ContainsKey(id) || !PotRoutes.ValidGroup(jobs) ||
+                jobs.Values.Any(j => j.TestGuest || j.ExitOnly || j.FileRoute != null ||
+                    j.GamePath != null || j.MapData != null || j.RouteData != null))
+                throw new InvalidDataException("请核对队伍、UID 和相同的路线顺序。");
+            bool Allowed() => authorized() && jobs.Keys.All(key => AccountScope.Accounts().Any(a => a.Id == key));
+            return ExecuteRoutesAsync(request, (key,message) => progress(message), Launch, Allowed, ct);
+        }
+#endif
+        var job = ReadFileTask(operation, request);
+        var profile = ModuleMessaging.ProfileKey;
+        async Task<IDisposable> Launch(CancellationToken token)
+        {
+            await fileLaunch.WaitAsync(token).ConfigureAwait(false);
+            return new LaunchSlot(fileLaunch);
+        }
+        var path = GameSettings.Read(profile).GetValueOrDefault(id)?.GamePath;
+        return RunAsync(id, job with { GamePath = path }, null, progress,
+            () => ModuleMessaging.ProfileKey == profile && authorized(), ct, Launch);
     }
 
     private Task ExecuteMatchedAsync(string id, string request, Action<string> progress,
@@ -179,7 +233,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 return false;
             }
             if (!Current()) throw new OperationCanceledException();
-            async Task Communicate(Stream pipe, CancellationToken token)
+            async Task Communicate(Stream pipe, int central, string endpoint, CancellationToken token)
             {
                 activity.Stage("worker");
                 var resolved = job.IsGuestRelease ? null :
@@ -188,7 +242,30 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 // The host invokes this callback only for the worker verified against the bound account.
                 string? verifiedUser = App.Config.Accounts.SingleOrDefault(account => account.Id == id)?.UserName;
                 using var stopRegistration = token.Register(() => Interlocked.Exchange(ref authorizationLost, 1));
-                await Wire.Write(pipe, job with { GamePath = resolved, Diagnostics = true }, token).ConfigureAwait(false);
+#if LEGACY_EXECUTOR_HOST
+                ResourceCopy? maps = null;
+                Dictionary<string,byte[]>? routes = null;
+#else
+                var maps = job.IsGuestRelease ? null :
+                    JsonSerializer.Deserialize<ResourceCopy>(ModuleMessaging.ModuleData("executor-maps", "maps-v1", id))
+                        ?? throw new InvalidDataException("请先导入地图资源。");
+                Dictionary<string,byte[]>? routes = null;
+                if (!job.IsGuestRelease && job.FileRoute == null && !job.ExitOnly)
+                {
+                    bool guest = job.TestGuest || job.Seat != 0;
+                    var snapshot = ModuleMessaging.ModuleData(guest ? "coop-dogfood" : "coop-pots",
+                        guest ? "guest-routes-v1" : "pot-routes-v1", id);
+                    routes = JsonSerializer.Deserialize<Dictionary<string,byte[]>>(snapshot);
+                    if (routes == null || routes.Count == 0 || routes.Values.Sum(v => (long)v.Length) > Job.FileLimit)
+                        throw new InvalidDataException("请核对路线文件及大小。");
+                }
+#endif
+                if (!Current()) throw new OperationCanceledException();
+                await Wire.Write(pipe, job with
+                {
+                    GamePath = resolved, Diagnostics = true, MapData = maps, RouteData = routes,
+                    Coordinator = central > 0 ? new CoordinatorTicket(central, endpoint) : null
+                }, token).ConfigureAwait(false);
                 activity.Dispatched(verifiedUser);
                 while (true)
                 {
@@ -265,7 +342,10 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 if (!Current()) throw new OperationCanceledException(life.Token);
                 try
                 {
-                    await worker.RunAsync(id, Current, Communicate, life.Token).ConfigureAwait(false);
+                    if (!job.ExitOnly && (worker as IServiceProvider)?.GetService(typeof(SharedDispatch)) is SharedDispatch shared)
+                        await shared(id, Current, Communicate, life.Token).ConfigureAwait(false);
+                    else
+                        await worker.RunAsync(id, Current, (pipe, token) => Communicate(pipe, 0, "", token), life.Token).ConfigureAwait(false);
                     break;
                 }
                 catch (InvalidOperationException error) when (!activity.Connected && attempt < 3 &&

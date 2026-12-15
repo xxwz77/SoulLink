@@ -25,6 +25,7 @@ internal sealed partial class CoopWaitRoomControl
         var key = (account, guest);
         if (_routePanels.TryGetValue(key, out var existing)) return existing;
         var panel = new RoutePanel(guest, System.IO.Path.Combine(AppIdentity.DataDir, "coop-debug")) { Finished = UpdatePotSection };
+        panel.SetMaintenance(_roomSettings.MaintenanceActive);
         if (!guest)
         {
             panel.Rooms = (payload, ct) => LightEngine != null
@@ -39,11 +40,23 @@ internal sealed partial class CoopWaitRoomControl
     private readonly ContentControl _seatDebug = new() { Focusable = false, HorizontalContentAlignment = HorizontalAlignment.Stretch };
     private readonly ListBox _potSections = new()
     {
-        ItemsSource = new[] { "房间与匹配", "房间管理", "角色配置", "单人调试", "日志", "发车记录" },
+        Items = { "房间与匹配", "房间管理", "角色配置", "单人调试", "日志", "发车记录" },
         SelectedIndex = 0, Visibility = Visibility.Collapsed
     };
     private readonly TextBlock _potTitle = Text("", "TextPrimary");
     private FrameworkElement _potWorkspace = null!;
+    private const string PotAdminTitle = "联机管理";
+    private FrameworkElement? _potAdministration;
+    private void SetPotAdministration(bool allowed)
+    {
+        if (allowed == _potSections.Items.Contains(PotAdminTitle)) return;
+        if (allowed) _potSections.Items.Add(PotAdminTitle);
+        else
+        {
+            if (Equals(_potSections.SelectedItem, PotAdminTitle)) _potSections.SelectedIndex = 0;
+            _potSections.Items.Remove(PotAdminTitle);
+        }
+    }
     private bool _showPots;
     private RoutePanel? _visibleRoomPanel;
 
@@ -100,7 +113,12 @@ internal sealed partial class CoopWaitRoomControl
         _potSections.SetResourceReference(StyleProperty, "GlassListBox");
         AutomationProperties.SetName(_potSections, "联机盗罐功能");
         System.Windows.Input.KeyboardNavigation.SetTabNavigation(_potSections, System.Windows.Input.KeyboardNavigationMode.Once);
-        _potSections.SelectionChanged += (_, _) => { if (_showPots) UpdatePotSection(); };
+        _potSections.SelectionChanged += (_, _) =>
+        {
+            if (!_showPots) return;
+            if (Equals(_potSections.SelectedItem, PotAdminTitle)) _roomSettings.Refresh(force: true);
+            UpdatePotSection();
+        };
         _potTitle.FontSize = 17;
         _potTitle.FontWeight = FontWeights.SemiBold;
         return Section(_potTitle, _potInfo, _potGamePicker, _potContent);
@@ -128,17 +146,21 @@ internal sealed partial class CoopWaitRoomControl
         bool ready = Executor(engine) != null;
         bool log = pots && PotLogSelected;
         bool history = ViewingPotHistory;
+        bool administration = pots && Equals(_potSections.SelectedItem, PotAdminTitle);
         bool configure = pots && _potSections.SelectedIndex == (int)RoutePanel.Page.Configuration;
         if (pots)
         {
-            var content = history ? (_potHistoryWorkspace ??= BuildPotHistoryWorkspace()) :
+            var content = administration ? (_potAdministration ??= Section("联机管理",
+                "狗粮和盗罐共用管理员权限。可管理队伍、私人房间、账号权限及冻结记录，也可预约禁止联机。",
+                _roomSettings.BuildAdminActions())) :
+                history ? (_potHistoryWorkspace ??= BuildPotHistoryWorkspace()) :
                 log ? _workspaces[LogPage] : _potWorkspace;
             ShowWorkspace(content);
             _potTitle.Text = _potSections.SelectedItem as string ?? "";
         }
         _potGamePicker.SetAccount(configure && ready ? account : null);
         _scheduleGamePicker.SetAccount(guest && ready ? account : null);
-        var panel = account != null && (pots && !log && !history || guest) ? PanelFor(account, guest) : null;
+        var panel = account != null && (pots && !log && !history && !administration || guest) ? PanelFor(account, guest) : null;
         if (pots && panel != null) panel.SelectPage((RoutePanel.Page)_potSections.SelectedIndex);
         _potContent.Content = pots ? panel : null;
         _seatDebug.Content = guest ? panel : null;
@@ -147,7 +169,7 @@ internal sealed partial class CoopWaitRoomControl
         bool showsRooms = pots && ready && _potSections.SelectedIndex is (int)RoutePanel.Page.Match or (int)RoutePanel.Page.Rooms;
         if (!showsRooms || panel == null) TrackVisiblePotRooms(null);
         UpdatePotHistoryScope(history);
-        if (history) return;
+        if (history || administration) return;
         if (log) { RefreshEvents(); return; }
         if (!pots && !debug) return;
         var info = pots ? _potInfo : _seatInfo;
@@ -246,6 +268,7 @@ internal sealed partial class CoopWaitRoomControl
         var first = jobs.Values.First();
         PotRoom? room = authorization == null ? sender.SelectedRoom : scheduledRoom;
         if (!first.Solo && !SupportsCapability(engine, PotRoutes.RotationV2)) throw new NotSupportedException();
+        if (first.FileRoute != null && !SupportsCapability(engine, Job.FileRouteCapability)) throw new NotSupportedException();
         if (first.ExitOnly && !SupportsCapability(engine, PotRoutes.ExitProbe)) throw new NotSupportedException();
         if (first.SaveScreenshots && !first.Solo) throw new InvalidOperationException();
         if (first.SaveScreenshots && !SupportsCapability(engine, Job.DebugScreenshots))

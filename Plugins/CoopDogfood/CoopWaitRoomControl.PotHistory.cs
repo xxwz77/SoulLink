@@ -225,6 +225,8 @@ internal sealed partial class CoopWaitRoomControl
             "left" => "成员离开",
             "timeout" => "等待超时",
             "room-closed" => "房间已关闭",
+            "admin-offline" => "管理员已让角色下线",
+            "frozen" => "账号已被冻结",
             "role-unavailable" => "角色不可用",
             "protocol" => "匹配状态校验失败",
             _ => "原因未记录"

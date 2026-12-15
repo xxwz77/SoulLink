@@ -60,6 +60,22 @@ internal sealed partial class SeatTeleport
         return Cv2.CountNonZero(arrow) >= 150 ? new Marker(p, false) : null;
     }
 
+    // A pin hidden behind the player distorts the contour used by the
+    // precision calibration. This weaker cue is only a reason to inspect
+    // the projected map pin, never a location fix or teleport confirmation.
+    internal static bool PlayerOccludesPin(Mat frame, Point at)
+    {
+        if (!Safe(at.X,at.Y,48)) return false;
+        using var region = new Mat(frame, new Rect(at.X-48,at.Y-48,96,96));
+        using var mask = new Mat();
+        Cv2.InRange(region, new Scalar(190,168,0), new Scalar(255,255,75), mask);
+        if (Cv2.CountNonZero(mask) is < 360 or > 980) return false;
+        var box = Cv2.BoundingRect(mask);
+        if (box.Width is < 26 or > 44 || box.Height is < 26 or > 44) return false;
+        using var centre = new Mat(mask, new Rect(32,32,32,32));
+        return Cv2.CountNonZero(centre) >= 150;
+    }
+
     private static bool BlueCore(Mat frame, Point hit)
     {
         using var core = new Mat(frame, new Rect(hit.X - 7, hit.Y - 14, 16, 20));

@@ -21,11 +21,58 @@ internal readonly record struct MapTransform(double A, double B, double X, doubl
     }
 }
 
-internal sealed class SeatMapFeatures : IDisposable
+internal interface IMapFeatures : IDisposable
+{
+    bool ContainsFeatures(WorldPoint at);
+    MapTransform? Locate(Mat gray, Mat? mask, WorldPoint? prior);
+}
+
+// The active route only sees indexed blocks covered by its signed plan. Fall
+// back to the existing resource for excursions beyond it or a lost cache file.
+internal sealed class RouteMapFeatures(MapPack pack, Func<IMapFeatures> openFallback) : IMapFeatures
+{
+    private SeatMapFeatures? tiled = new(pack);
+    private IMapFeatures? fallback;
+
+    public bool ContainsFeatures(WorldPoint at)
+    {
+        try
+        {
+            if (tiled is { } selected && pack.CanSearchAt(at)) return selected.ContainsFeatures(at);
+        }
+        catch (Exception error) when (MapPack.IsUnavailable(error)) { DropTiled(); }
+        return (fallback ??= openFallback()).ContainsFeatures(at);
+    }
+
+    public MapTransform? Locate(Mat gray, Mat? mask, WorldPoint? prior)
+    {
+        try
+        {
+            if (prior is { } at && tiled is { } selected && pack.CanSearchAt(at)) return selected.Locate(gray, mask, at);
+        }
+        catch (Exception error) when (MapPack.IsUnavailable(error)) { DropTiled(); }
+        return (fallback ??= openFallback()).Locate(gray, mask, prior);
+    }
+
+    private void DropTiled()
+    {
+        tiled?.Dispose();
+        tiled = null;
+    }
+
+    public void Dispose()
+    {
+        DropTiled();
+        fallback?.Dispose();
+    }
+}
+
+internal sealed class SeatMapFeatures : IMapFeatures
 {
     private const int FeatureRecordBytes = 28;
     private const int DescriptorBytes = 128;
-    private const int Cell = 96;
+    private const int Cell = MapPack.Cell;
+    private readonly MapPack? _pack;
     private readonly Point2f[] _points;
     private readonly Mat _bytes;
     private readonly SIFT _sift;
@@ -37,13 +84,22 @@ internal sealed class SeatMapFeatures : IDisposable
     private (int X, int Y)? _localCenter;
     private FlannBasedMatcher? _global;
 
+    internal SeatMapFeatures(MapPack pack)
+    {
+        _pack = pack;
+        _layer = 2048;
+        _points = [];
+        _bytes = new Mat();
+        _sift = SIFT.Create(280, contrastThreshold: 0.013);
+    }
+
     public SeatMapFeatures(string bgiRoot, int layer)
     {
         _layer = layer;
         var packaged = Path.Combine(AppContext.BaseDirectory, "Assets", "Map", "Teyvat");
         var directory = Directory.Exists(packaged) ? packaged : Path.Combine(bgiRoot, "Assets", "Map", "Teyvat");
         string map = Path.Combine(directory, $"Teyvat_0_{layer}_SIFT");
-        var records = File.ReadAllBytes(map + ".kp.bin");
+        var records = ExecutionData.MapBytes(map + ".kp.bin");
         if (records.Length < FeatureRecordBytes || records.Length % FeatureRecordBytes != 0)
             throw new InvalidDataException("地图特征点记录损坏。");
 
@@ -65,7 +121,7 @@ internal sealed class SeatMapFeatures : IDisposable
                 list.Add(i);
             }
         }
-        _bytes = Cv2.ImDecode(File.ReadAllBytes(map + ".mat.png"), ImreadModes.Grayscale);
+        _bytes = Cv2.ImDecode(ExecutionData.MapBytes(map + ".mat.png"), ImreadModes.Grayscale);
         try
         {
             if (_bytes.Empty() || _bytes.Cols != DescriptorBytes || _bytes.Rows != _points.Length)
@@ -93,8 +149,14 @@ internal sealed class SeatMapFeatures : IDisposable
 
     public bool ContainsFeatures(WorldPoint at)
     {
-        EnsureLocal(ImagePoint(at, _layer));
-        return _localPoints.Length >= 30;
+        // A coverage check must not evict the active session's matcher or
+        // materialize floating-point descriptors for every point in a file.
+        if (_pack != null) return _pack.ContainsFeatures(at);
+        int count = 0;
+        var cell = CellAt(ImagePoint(at, _layer));
+        foreach (var indices in Neighborhood(cell))
+            if ((count += indices.Count) >= 30) return true;
+        return false;
     }
 
     public MapTransform? Locate(Mat gray, Mat? mask, WorldPoint? prior)
@@ -172,41 +234,70 @@ internal sealed class SeatMapFeatures : IDisposable
         _global.Train();
     }
 
+    private IEnumerable<List<int>> Neighborhood((int X, int Y) cell)
+    {
+        for (int y = cell.Y - 3; y <= cell.Y + 3; y++)
+            for (int x = cell.X - 3; x <= cell.X + 3; x++)
+                if (_cells.TryGetValue((x, y), out var indices))
+                    yield return indices;
+    }
+
     private void EnsureLocal(Point2f center)
     {
         var cell = CellAt(center);
         if (_localCenter == cell)
             return;
         var rows = new List<int>();
-        for (int y = cell.Y - 3; y <= cell.Y + 3; y++)
-            for (int x = cell.X - 3; x <= cell.X + 3; x++)
-                if (_cells.TryGetValue((x, y), out var indices))
-                    rows.AddRange(indices);
-
-        _localFloat?.Dispose();
-        _localFloat = null;
-        _localPoints = rows.Select(i => _points[i]).ToArray();
-        _localCenter = cell;
-        if (rows.Count == 0)
-            return;
-        using var bytes = new Mat(rows.Count, DescriptorBytes, MatType.CV_8UC1);
-        var buffer = new byte[DescriptorBytes];
-        for (var i = 0; i < rows.Count; i++)
+        if (_pack == null)
+            foreach (var indices in Neighborhood(cell)) rows.AddRange(indices);
+        var tiled = _pack?.Nearby(cell).SelectMany(group => group).ToArray();
+        int count = tiled?.Length ?? rows.Count;
+        var points = new Point2f[count];
+        Mat? next = null;
+        if (count > 0)
         {
-            Marshal.Copy(_bytes.Ptr(rows[i]), buffer, 0, DescriptorBytes);
-            Marshal.Copy(buffer, 0, bytes.Ptr(i), DescriptorBytes);
+            using var bytes = new Mat(count, DescriptorBytes, MatType.CV_8UC1);
+            var buffer = new byte[DescriptorBytes];
+            for (var i = 0; i < count; i++)
+            {
+                if (tiled != null)
+                {
+                    var row = tiled[i];
+                    points[i] = row.Point;
+                    Marshal.Copy(row.Bytes, row.Offset, bytes.Ptr(i), DescriptorBytes);
+                }
+                else
+                {
+                    points[i] = _points[rows[i]];
+                    Marshal.Copy(_bytes.Ptr(rows[i]), buffer, 0, DescriptorBytes);
+                    Marshal.Copy(buffer, 0, bytes.Ptr(i), DescriptorBytes);
+                }
+            }
+            next = new Mat();
+            try { bytes.ConvertTo(next, MatType.CV_32FC1); }
+            catch { next.Dispose(); throw; }
         }
-        _localFloat = new Mat();
-        bytes.ConvertTo(_localFloat, MatType.CV_32FC1);
+        _localFloat?.Dispose();
+        _localFloat = next;
+        _localPoints = points;
+        _localCenter = cell;
     }
 
     private static (int X, int Y) CellAt(Point2f p) => ((int)p.X / Cell, (int)p.Y / Cell);
+
+    internal void ClearLocalWindow()
+    {
+        _localFloat?.Dispose();
+        _localFloat = null;
+        _localCenter = null;
+        _localPoints = [];
+    }
 
     public void Dispose()
     {
         _global?.Dispose();
         _floatDescriptors?.Dispose();
-        _localFloat?.Dispose();
+        ClearLocalWindow();
         _sift.Dispose();
         _bytes.Dispose();
     }

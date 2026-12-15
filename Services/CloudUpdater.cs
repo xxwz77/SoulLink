@@ -185,7 +185,7 @@ namespace SoulLink.Services
             ? new Uri(origin, $"{ServerFeedPath(manifest.UsesExperimentalFeed)}/files/{manifest.Version}/{asset.Name}")
             : new Uri($"https://github.com/{Repository}/releases/download/v{manifest.Version}/{asset.Name}");
 
-        internal static string? StartInstaller(string package, Manifest manifest)
+        internal static string? StartInstaller(string package, Manifest manifest, bool loginUpdate = false)
         {
             if (IsDevelopmentBuild) return "DEV 版由开发构建更新。";
             if (!CanInstall(manifest)) return "此版本已不符合当前更新设置，请重新检查。";
@@ -213,6 +213,12 @@ namespace SoulLink.Services
 
                 var parsed = CommandLine.Parse(App.StartArgs);
                 var uiArguments = new List<string> { "--identity=" + AppIdentity.Name };
+                if (loginUpdate)
+                {
+                    start.ArgumentList.Add("--quiet");
+                    start.ArgumentList.Add("--login-update");
+                    uiArguments.Add("--autostart-resume");
+                }
                 if (parsed.WantsQuiet) uiArguments.Add("--quiet");
                 foreach (string option in new[] { "page", "show", "verbose-log" })
                     if (parsed.Options.TryGetValue(option, out string? value))

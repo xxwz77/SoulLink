@@ -43,6 +43,7 @@ namespace SoulLink
         /// <summary>启动阶段面包屑，出问题时第一手线索。</summary>
         public static void Breadcrumb(string step) => ApplicationLog.Write("boot", step);
         public static string[] StartArgs { get; private set; } = Array.Empty<string>();
+        internal static LoginStartup? LoginSequence { get; private set; }
         public static bool QuietStart { get; private set; }
         /// <summary>启动时要直接打开的页面（--page）. </summary>
         public static string StartupPage { get; private set; } = "";
@@ -373,6 +374,8 @@ namespace SoulLink
 
             bool uiOnly = parsed.Verb.Length == 0 && parsed.Options.Count > 0 &&
                           parsed.Options.Keys.All(k =>
+                              k.Equals("autostart", StringComparison.OrdinalIgnoreCase) ||
+                              k.Equals("autostart-resume", StringComparison.OrdinalIgnoreCase) ||
                               k.Equals("page", StringComparison.OrdinalIgnoreCase) ||
                               k.Equals("show", StringComparison.OrdinalIgnoreCase) ||
                               k.Equals("quiet", StringComparison.OrdinalIgnoreCase) ||
@@ -386,6 +389,9 @@ namespace SoulLink
 
             if (uiOnly)
             {
+                var boot = Config.Settings;
+                LoginSequence = LoginStartup.Create(StartArgs, boot.CheckUpdatesBeforeAutoConnect,
+                    boot.StartupUpdateTimeoutSeconds, boot.StartupRdpSpacingSeconds);
                 StartupPage = parsed.Options.TryGetValue("page", out var pg) ? pg.ToLowerInvariant() : "";
             }
 

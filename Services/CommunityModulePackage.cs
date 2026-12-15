@@ -22,7 +22,7 @@ internal static class CommunityModulePackage
     internal const int PackageLimit = 32 * 1024 * 1024;
     internal const int ExpandedLimit = 64 * 1024 * 1024;
     internal const int WorkerExpandedLimit = 192 * 1024 * 1024;
-    internal const int WorkerPackageLimit = 64 * 1024 * 1024;
+    internal const int WorkerPackageLimit = 128 * 1024 * 1024;
     internal const string WorkerEntry = "worker/SoulLink.Worker.exe";
     internal static bool ValidWorkerArchive(ZipArchive zip)
     {
@@ -56,7 +56,7 @@ internal static class CommunityModulePackage
     internal static string RequiredHostVersion(ModulePackageManifest manifest) => manifest.Author != null
         ? AuthoredMinimumHostVersion : manifest.UiPlacement == null ? MinimumHostVersion : ModuleUiPlacement.MinimumHostVersion;
 
-    internal static bool IsReservedId(string id) => id is "mojan" or "route-update" or "route-upload" or "game-automation"
+    internal static bool IsReservedId(string id) => id is "mojan" or "route-update" or "route-upload" or "game-automation" or "gathering" or "executor-maps" or "coop-pots"
         or "primary-session-remote" or "miyoushe" or "hoyolab" or "bgi-trusted-update" or "bgi-anomaly" or "bgi-js-repository" or "bgi-task-edit" or "coop-dogfood"
         or "experimental" or "freerdp" or "soullink-rdp" or "message-subscriptions" or "qq-bot" or "time-calibration" or "rdp-explorer" or "rdp-file-drop"
         or "notify-bark" or "notify-dingtalk" or "notify-discord-bot" or "notify-discord-webhook" or "notify-email"

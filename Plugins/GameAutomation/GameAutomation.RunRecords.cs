@@ -10,9 +10,9 @@ namespace SoulLink.Plugins.GameAutomation;
 
 public sealed partial class GameAutomation
 {
-    // Records from this worker have no BetterGI log file. Persist only terminal rows so the
-    // native collector cannot restore our in-flight runs as open BetterGI configuration groups.
-    private sealed class ExecutionRecords(string account, Job job, string run)
+    // Feed raw events live, but keep the final run/route projection terminal-only:
+    // the native BetterGI collector must never restore these as open groups.
+    private sealed partial class ExecutionRecords(string account, Job job, string run, string? session)
     {
         private const string Finished = "Finished";
         private const string Interrupted = "Interrupted";
@@ -63,6 +63,12 @@ public sealed partial class GameAutomation
                 return;
             }
 
+            if (job.FileRoute != null)
+            {
+                if (code == "route-file") StartRoute("BGI 文件路线");
+                if (code == "route-file-end") FinishRoute("BGI 文件路线");
+                return;
+            }
             if (job.TestGuest)
             {
                 RouteDiagnostic(code, "guest-route-", "guest-route-end-", " 占位路线");
@@ -100,9 +106,11 @@ public sealed partial class GameAutomation
         {
             long at = Now;
             string ordinal = (++routeOrdinal).ToString(CultureInfo.InvariantCulture);
+            Line(at, "INF", kind == Script ? $"→ 开始执行JS脚本: \"{name}\"" :
+                $"→ 开始执行地图追踪任务: \"{name}\"");
             return new()
             {
-                RunId = runId,
+                SrcFile = Source(at), RunId = runId,
                 RouteId = RunRecordStore.MakeRouteId(runId, kind, ordinal, at),
                 Kind = kind,
                 Name = name,
@@ -127,10 +135,14 @@ public sealed partial class GameAutomation
         }
 
         private void CloseRoute(RouteRecord row, long end, string status, string detail)
-            => closedRoutes.Add(row with
+        {
+            if (status == Finished) Line(end, "INF", $"→ 脚本执行结束: \"{row.Name}\"");
+            else Line(end, status == "Failed" ? "ERR" : "WRN", $"{row.Name} · {detail}");
+            closedRoutes.Add(row with
             {
                 EndAtMs = end, DurMs = end - row.StartAtMs, State = status, OutcomeDetail = detail
             });
+        }
 
         private bool AllRoutesConfirmed() => job.Seat != 0
             ? script != null && route == null && guestRoundSeat is >= '2' and <= '4' &&
@@ -151,16 +163,15 @@ public sealed partial class GameAutomation
             if (route != null) CloseRoute(route, end, status, detail);
             if (script != null) CloseRoute(script, end, status, detail);
 
-            string group = job.Seat != 0 ? "联机狗粮 · 轻量化正式占位" :
-                job.TestGuest ? "联机狗粮 · 占位调试" :
-                job.Solo ? "联机盗罐 · 单人调试" : "联机盗罐 · 正式";
+            End(end, status, detail);
             string role = job.Solo || job.Seat != 0 ? "" :
                 job.Self == job.Host ? " · 本轮房主" : " · 本轮队员";
             bool crossDay = DateTimeOffset.FromUnixTimeMilliseconds(startedAt).LocalDateTime.Date !=
                 DateTimeOffset.FromUnixTimeMilliseconds(end).LocalDateTime.Date;
             RunRecordStore.AddRun(new()
             {
-                RunId = runId, Account = account, GroupName = group, StartAtMs = startedAt, EndAtMs = end,
+                RunId = runId, Account = account, GroupName = Group, StartAtMs = startedAt, EndAtMs = end,
+                SrcFileStart = Source(startedAt), SrcFileEnd = Source(end),
                 State = status, ScriptCount = script == null ? 0 : 1, IsCrossDay = crossDay,
                 PlannedRoutes = job.Seat == 0 ? job.Routes.Length : 0, Detail = detail + role
             });
@@ -173,7 +184,7 @@ public sealed partial class GameAutomation
                 RunRecordStore.AddError(new()
                 {
                     RunId = runId, RouteId = offendingRoute?.RouteId, TsMs = end, Message = detail,
-                    ExceptionType = failureCode ?? "failed", Source = "game-automation", Detail = detail
+                    SrcFile = Source(end), ExceptionType = failureCode ?? "failed", Source = "game-automation", Detail = detail
                 });
         }
     }

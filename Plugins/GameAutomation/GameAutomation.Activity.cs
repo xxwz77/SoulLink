@@ -49,7 +49,9 @@ public sealed partial class GameAutomation
         internal void Dispatched(string? verifiedUser)
         {
             if (job.ExitOnly || string.IsNullOrWhiteSpace(verifiedUser)) return;
-            records ??= new(verifiedUser, job, run);
+            if (records != null) return;
+            records = new(verifiedUser, job, run, SessionTag);
+            records.Begin();
         }
 
         internal void Stage(string code)
@@ -61,6 +63,7 @@ public sealed partial class GameAutomation
             if (guestLeg != null || code.StartsWith("route-", StringComparison.Ordinal) ||
                 code.StartsWith("guest-route-", StringComparison.Ordinal)) node = nodeCode = null;
             if (code.StartsWith("node-", StringComparison.Ordinal)) { node = description; nodeCode = code; }
+            records?.Phase(code, description);
             phase = code;
             phaseDescription = description;
             Connected |= code == "worker";

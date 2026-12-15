@@ -35,6 +35,10 @@ internal static partial class Program
                 case ["pack-game-automation", var directory, var package, var authorKey]:
                     Pack(directory, package, authorKey, officialId: "game-automation");
                     break;
+                case ["pack-executor", var id, var directory, var package, var authorKey]
+                    when id is "game-automation" or "executor-maps" or "gathering" or "coop-pots" or "coop-dogfood":
+                    Pack(directory, package, authorKey, officialId: id, executor: true);
+                    break;
                 case ["pack-coop-dogfood", var directory, var package, var authorKey]:
                     Pack(directory, package, authorKey, officialId: "coop-dogfood");
                     break;
@@ -49,6 +53,7 @@ internal static partial class Program
                         pack-bgi-task-edit <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-bgi-anomaly <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-game-automation <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-executor <module-id> <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-coop-dogfood <module-output-directory> <package.zip> <author-private-key.pem>
                         inspect <package.zip>
                         """);
@@ -64,7 +69,7 @@ internal static partial class Program
         }
     }
 
-    private static void Pack(string directory, string package, string keyPath, string? officialId = null)
+    private static void Pack(string directory, string package, string keyPath, string? officialId = null, bool executor = false)
     {
         string source = Path.TrimEndingDirectorySeparator(Path.GetFullPath(directory));
         string output = Path.GetFullPath(package);
@@ -115,7 +120,7 @@ internal static partial class Program
                 throw new InvalidDataException($"The {officialId} staging directory contains unexpected files.");
             var proof = module.GetEntry(CommunityModulePackage.AuthorProofEntry)!;
             var identity = CommunityModulePackage.VerifyAuthor(module, proof, "SoulLink");
-            if (officialId is "bgi-task-edit" or "bgi-anomaly" or "game-automation" or "coop-dogfood")
+            if (executor || officialId is "bgi-task-edit" or "bgi-anomaly" or "game-automation" or "coop-dogfood")
             {
                 // Emit review input only. Repository signing and author binding are separate from author packaging.
                 using var stream = module.GetEntry("plugin.dll")!.Open();
@@ -128,6 +133,11 @@ internal static partial class Program
                 var (expected, title, minimum, overview) = officialId switch
                 {
                     "bgi-anomaly" => ("BgiAnomaly", "异常识别", "7.2.3", "在「模块仓库 → BGI功能拓展 → 异常识别」单次分析游戏截图、查看建议或执行已保存的规则。轻量化BGI执行器长时间无法恢复时可按需调用。"),
+                    "executor-maps" => ("ExecutorMaps", "地图资源", "7.6.0", "在侧栏「地图资源」选择会话，从绑定的本机 BetterGI 复制地图和传送点。相同地图只保存一份。"),
+                    "coop-pots" => ("CoopPots", "联机罐子", "7.6.0", "在侧栏「联机罐子」配置角色和路线，选择单人调试或本机四人联机。执行时需要执行器和地图资源。"),
+                    "gathering" => ("Gathering", "CD采集", "7.6.0", "在侧栏「CD采集」按会话导入 BetterGI 路线，设置冷却时间，运行到期任务。执行时需要执行器和地图资源。"),
+                    "game-automation" when executor => ("GameAutomation", "执行器", "7.6.0", "提供游戏采集和路线导航。在 CD采集、联机罐子或联机狗粮中启动任务。请同时安装地图资源。"),
+                    "coop-dogfood" when executor => ("CoopDogfood", "联机狗粮", "7.6.0", "在联机大厅的「SoulLink-联机狗粮」配置占位，并在「占位调试」按原文件验证。轻量任务需要执行器和地图资源，盗罐匹配另需联机罐子。"),
                     "game-automation" => ("GameAutomation", "轻量化BGI执行器", "7.2.3", "提供原神窗口采集、内置脚本、路线和识图资源。安装并启用后，在「联机大厅 → SoulLink-联机狗粮 → 角色与配置组」选择小号占位方式，可在「占位调试」验证路线，或在「联机盗罐」上线匹配。"),
                     "coop-dogfood" => ("CoopDogfood", "SoulLink-联机狗粮", "7.2.4", "在「联机大厅 → SoulLink-联机狗粮 → 角色与配置组」选择小号占位方式。在「占位调试」试跑，在「日志」筛选轻量执行器。无 BGI 配置组的独立小号需要主程序 7.2.8 及执行器 1.0.17。在「联机盗罐 → 角色配置」按会话设置原神位置、队伍、角色和路线，返回首页手动上线。支持公共厅、私人房和固定车队。保存后可在自动化中添加「联机罐子上线」。"),
                     _ => ("BgiTaskEdit", "BGI 任务编辑", "6.16.20", "按账号编辑 BetterGI 一条龙、配置组和拾取名单。启用后可从左侧栏和网页打开任务编辑器。")
@@ -139,7 +149,7 @@ internal static partial class Program
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     id = officialId, name = title, version, minimumHostVersion = minimum,
-                    category = "bgi", description = overview,
+                    category = executor ? "executor" : "bgi", description = overview,
                     author = identity.Name, authorFingerprint = identity.Fingerprint, size = bytes.Length,
                     sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes)),
                     downloadPath = CommunityModulePackage.RepositoryPath + "packages/" + officialId + "/" + version,

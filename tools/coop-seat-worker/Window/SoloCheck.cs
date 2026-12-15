@@ -578,6 +578,14 @@ internal sealed class SoloCheck : IGameWindow
         game.CheckInputs();
 
         progress.Clear();
+        game.Queue(["avatar-team", "avatar-team", "avatar-team", "avatar-team"], []);
+        var lineup = await party.StrategyPartyAsync(default);
+        if (lineup.Active != "迪希雅" || !lineup.Members.SequenceEqual(["迪希雅", "行秋", "枫原万叶", "罗莎莉亚"]))
+            throw new InvalidDataException("队伍识别丢失了当前角色或槽位。");
+        game.CheckInputs();
+        game.Queue(["avatar-team", "avatar-team", "avatar-active", "avatar-active"], ["2"]);
+        await party.SelectActiveAvatarAsync("行秋", _ => { }, default, retryBlocked: true);
+        game.CheckInputs();
         game.Queue(["avatar-dim", "avatar-dim"], []);
         await party.PreparePartyAsync("", "行秋", progress.Add, default);
         if (!progress.SequenceEqual(new[] { "pots-avatar" })) throw new InvalidDataException("已出战角色不应再次切换。");
@@ -682,7 +690,7 @@ internal sealed class SoloCheck : IGameWindow
             Paste("btn_white_confirm", 150, 989);
             return frame;
         }
-        if (state is "avatar-idle" or "avatar-active" or "avatar-dim")
+        if (state is "avatar-idle" or "avatar-active" or "avatar-dim" or "avatar-team")
         {
             Paste("MainUI", 20);
             if (state == "avatar-dim")
@@ -799,6 +807,9 @@ internal sealed class SoloCheck : IGameWindow
         partyFrame is "preset-list" && area == new Rect(25, 120, 440, 810) ? [new("目标队", 55, 255, 65, 20)] :
         partyFrame is "preset-page" or "preset-page-top" or "preset-page-stalled" && area == new Rect(25, 120, 440, 810)
             ? [new(partyFrame == "preset-page-top" ? "首页队" : "其他队", 55, 820, 65, 20)] :
+        partyFrame == "avatar-team" && area == new Rect(1490, 140, 315, 630)
+            ? [new("迪希雅", 1701, 284, 60, 20), new("行秋", 1701, 380, 44, 20),
+               new("枫原万叶", 1701, 476, 80, 20), new("罗莎莉亚", 1701, 572, 80, 20)] :
         partyFrame is "avatar-idle" or "avatar-active" or "avatar-dim" && area == new Rect(1490, 140, 315, 630)
             ? [new("行秋", 1701, 380, 44, 20)] :
         prompt == null && area.Width == 670 ? [new("查看资料", 430, 300, 100, 20)] :

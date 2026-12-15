@@ -1,8 +1,12 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
+using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading.Tasks;
+using System.Xml;
+using System.Xml.Linq;
 
 namespace SoulLink.Services
 {
@@ -18,6 +22,16 @@ namespace SoulLink.Services
     /// </summary>
     public static class AutoStart
     {
+        internal const string StartupArgument = "--autostart";
+        private const int TaskUpdate = 4;
+        private const int TaskDontAddPrincipalAce = 16;
+        private const int TaskIgnoreRegistrationTriggers = 32;
+        private const int InteractiveToken = 3;
+        private const int TaskNotFound = unchecked((int)0x80070002);
+        private static readonly XNamespace TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
+
+        internal enum MarkerStatus { Disabled, Current, Updated, Unverified }
+
         /// <summary>任务名按身份区分，两个版本各自独立。</summary>
         public static string TaskName => AppIdentity.Name + "AutoStart";
 
@@ -107,6 +121,111 @@ namespace SoulLink.Services
             catch (Exception ex) { return (false, "关闭自启失败：" + ex.Message); }
         }
 
+        internal static Task<MarkerStatus> EnsureLoginTaskMarkerAsync(string exePath) => Task.Run(() =>
+        {
+            object? scheduler = null, folder = null, task = null, updated = null;
+            try
+            {
+                var type = Type.GetTypeFromProgID("Schedule.Service");
+                if (type == null || (scheduler = Activator.CreateInstance(type)) == null) return MarkerStatus.Unverified;
+                dynamic service = scheduler;
+                service.Connect();
+                folder = service.GetFolder("\\");
+                dynamic root = folder;
+                try { task = root.GetTask(TaskName); }
+                catch (COMException error) when (error.HResult == TaskNotFound) { return MarkerStatus.Disabled; }
+                dynamic existing = task!;
+                if (!(bool)existing.Enabled) return MarkerStatus.Disabled;
+
+                string xml = existing.Xml;
+                var (status, replacement, account) = UpgradeLoginTaskXml(xml, exePath);
+                if (status != MarkerStatus.Updated) return status;
+                if (!(bool)existing.Enabled || !string.Equals(xml, (string)existing.Xml, StringComparison.Ordinal))
+                    return MarkerStatus.Unverified;
+                // Update only the existing task, preserving its principal and access control.
+                updated = root.RegisterTask(TaskName, replacement, TaskUpdate | TaskDontAddPrincipalAce | TaskIgnoreRegistrationTriggers,
+                    account, null, InteractiveToken, null);
+                return updated != null ? MarkerStatus.Updated : MarkerStatus.Unverified;
+            }
+            catch (Exception) { return MarkerStatus.Unverified; }
+            finally
+            {
+                ReleaseCom(updated);
+                ReleaseCom(task);
+                ReleaseCom(folder);
+                ReleaseCom(scheduler);
+            }
+        });
+
+        internal static (MarkerStatus Status, string? Xml, string? Account) UpgradeLoginTaskXml(string xml, string exePath)
+        {
+            XNamespace ns = TaskNamespace;
+            using var text = new StringReader(xml);
+            using var reader = XmlReader.Create(text, new XmlReaderSettings { DtdProcessing = DtdProcessing.Prohibit });
+            var document = XDocument.Load(reader, LoadOptions.PreserveWhitespace);
+            if (document.Root is not { } root || root.Name != ns + "Task")
+                return (MarkerStatus.Unverified, null, null);
+            if (!Enabled(root.Element(ns + "Settings")?.Element(ns + "Enabled")))
+                return (MarkerStatus.Disabled, null, null);
+            if (root.Element(ns + "Triggers")?.Elements().ToArray() is not [var trigger] || trigger.Name != ns + "LogonTrigger")
+                return (MarkerStatus.Unverified, null, null);
+            if (!Enabled(trigger.Element(ns + "Enabled")))
+                return (MarkerStatus.Disabled, null, null);
+
+            var actions = root.Element(ns + "Actions");
+            if (actions?.Elements().ToArray() is not [var exec] || exec.Name != ns + "Exec" ||
+                root.Element(ns + "Principals")?.Elements().ToArray() is not [var principal] || principal.Name != ns + "Principal" ||
+                (string?)principal.Element(ns + "LogonType") != "InteractiveToken" ||
+                (string?)principal.Element(ns + "UserId") is not { Length: > 0 } account ||
+                string.IsNullOrWhiteSpace((string?)trigger.Element(ns + "UserId")) ||
+                (string?)exec.Element(ns + "Command") is not { } command || !SameExecutable(command, exePath))
+                return (MarkerStatus.Unverified, null, null);
+
+            var arguments = exec.Element(ns + "Arguments");
+            string current = arguments?.Value ?? "";
+            if (HasStartupArgument(current)) return (MarkerStatus.Current, null, null);
+            string replacement = current.Length == 0 ? StartupArgument : current + " " + StartupArgument;
+            if (!HasStartupArgument(replacement)) return (MarkerStatus.Unverified, null, null);
+            if (arguments == null) exec.Element(ns + "Command")!.AddAfterSelf(new XElement(ns + "Arguments", replacement));
+            else arguments.Value = replacement;
+            return (MarkerStatus.Updated, document.ToString(SaveOptions.DisableFormatting), account);
+        }
+
+        private static bool Enabled(XElement? element) => element?.Value.Trim() is null or "true" or "1";
+
+        private static bool SameExecutable(string command, string exePath)
+        {
+            string path = command.Trim();
+            if (path.Length >= 2 && path[0] == '"' && path[^1] == '"') path = path[1..^1];
+            return Path.IsPathFullyQualified(path) && Path.IsPathFullyQualified(exePath) &&
+                string.Equals(Path.GetFullPath(path), Path.GetFullPath(exePath), StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool HasStartupArgument(string arguments)
+        {
+            IntPtr argv = CommandLineToArgvW("SoulLink.exe " + arguments, out int count);
+            if (argv == IntPtr.Zero) return false;
+            try
+            {
+                for (int i = 1; i < count; i++)
+                    if (string.Equals(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)), StartupArgument,
+                        StringComparison.OrdinalIgnoreCase)) return true;
+                return false;
+            }
+            finally { _ = LocalFree(argv); }
+        }
+
+        [DllImport("shell32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+        private static extern IntPtr CommandLineToArgvW(string command, out int count);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern IntPtr LocalFree(IntPtr memory);
+
+        private static void ReleaseCom(object? value)
+        {
+            if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value);
+        }
+
         private static string BuildXml(string userName, string exePath)
         {
             string domain = Environment.UserDomainName;
@@ -156,6 +275,7 @@ namespace SoulLink.Services
   <Actions Context=""Author"">
     <Exec>
       <Command>" + XmlEscape(exePath) + @"</Command>
+      <Arguments>" + StartupArgument + @"</Arguments>
       <WorkingDirectory>" + XmlEscape(workDir) + @"</WorkingDirectory>
     </Exec>
   </Actions>

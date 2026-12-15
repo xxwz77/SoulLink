@@ -128,10 +128,14 @@ internal static class ModuleLayoutCheck
                 var selection = typeof(PluginRepositoryPage).GetField("_category", BindingFlags.Instance | BindingFlags.NonPublic)!;
                 view.OnPageActivated();
                 var buttons = tabs.Children.OfType<Button>().ToArray();
-                Check(buttons.Select(button => (string)button.Tag).SequenceEqual(["communications", "soullink", "clients", "official-data", "bgi"])
+                Check(buttons.Select(button => (string)button.Tag).SequenceEqual(["communications", "soullink", "clients", "official-data", "bgi", "executor"])
                     && (string)selection.GetValue(view) == "communications", "仓库激活时显示并选中用户移到最前的分类");
                 Check(buttons.All(button => button.IsTabStop && button.AllowDrop && AutomationProperties.GetHelpText(button).Contains("Ctrl")),
                     "所有分类标签可用 Tab 到达、接受拖放并提供键盘排序提示");
+                var executor = buttons.Single(button => (string)button.Tag == "executor");
+                executor.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                Check((string)selection.GetValue(view) == "executor" && developerKit.Visibility == Visibility.Collapsed &&
+                    categoryUpdates.Visibility == Visibility.Visible, "轻量执行器可选中且保留分类更新");
                 var bgi = buttons.Single(button => (string)button.Tag == "bgi");
                 bgi.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Check((string)selection.GetValue(view) == "bgi", "拖动后的分类按 ID 响应点击");

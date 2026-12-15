@@ -33,6 +33,7 @@ public sealed partial class GameAutomation
     [STAThread]
     public static int Main(string[] args)
     {
+        if (args is ["--verify-journal"]) return VerifyJournal().GetAwaiter().GetResult();
         var plugin = new GameAutomation();
         const string userMessage = "SoulLink.GameAutomation.UserMessage";
         var stalled = new WorkerFailure("3P · 第 1/1 段 · 节点 1/7 · 换起点重拖 · 连续两次拖动后地图未移动");
@@ -77,6 +78,62 @@ public sealed partial class GameAutomation
         }
         if (args.Length > 1) VerifyQueue(args[1]).GetAwaiter().GetResult();
         if (args.Length > 2) VerifyPackage(args[2]);
+        return 0;
+    }
+
+    private static async Task<int> VerifyJournal()
+    {
+        var root = Directory.CreateTempSubdirectory("SoulLink-ExecutionLog-");
+        Environment.SetEnvironmentVariable("SOULLINK_DATA_DIR", root.FullName);
+        Environment.SetEnvironmentVariable("SOULLINK_CONFIG", Path.Combine(root.FullName, "config.json"));
+        ApplicationLog.Configure(root.FullName);
+        var store = typeof(RunRecordStore);
+        const BindingFlags flags = BindingFlags.NonPublic | BindingFlags.Static;
+        var parser = store.Assembly.GetType("SoulLink.Services.BgiLogParser", true)!;
+        var body = parser.GetMethod("Body", flags)!;
+        var group = parser.GetMethod("TryGroupEvent", flags)!;
+        var job = new Job("", 0, "", "", "", [], "万叶", ["07", "08"], null, Solo: true);
+        try
+        {
+            foreach (string status in new[] { "Finished", "Stopped", "Failed", "Interrupted" })
+            {
+                var records = new ExecutionRecords(status, job, status, "session-1");
+                records.Begin();
+                foreach (string code in new[] { "route-07", "node-1", "resume-387", "route-end-07", "route-08", "node-1" })
+                {
+                    records.Diagnostic(code);
+                    if (ExecutionDiagnostics.Phase(code) is { } description) records.Phase(code, description);
+                }
+                if (status == "Finished") records.Diagnostic("route-end-08");
+                records.Persist(status == "Interrupted" ? "Finished" : status, "测试", null);
+                await RunRecordStore.FlushAsync();
+                var run = await RunRecordStore.FindRunAsync("game-automation/" + status);
+                Check(run?.State == status && run.SrcFileStart.Length > 0);
+                var routes = await RunRecordStore.QueryRoutesAsync(run!.RunId);
+                var rows = (await RunRecordStore.QueryRawEventsAsync(status, run.SrcFileStart)).OrderBy(row => row.LineNo).ToArray();
+                Check(routes.Count == 2 && routes.All(row => row.SrcFile == run.SrcFileStart));
+                var texts = rows.Select(row => (string)body.Invoke(null, [row.RawText])!).ToArray();
+                Check(texts.Count(line => line == "执行路线节点 1") == 2 &&
+                      texts.Count(line => line.Contains("387 毫秒")) == 1 &&
+                      texts.Count(line => line.Contains("开始执行地图追踪任务")) == 2 &&
+                      texts.Count(line => line.Contains("脚本执行结束")) == (status == "Finished" ? 2 : 1));
+                foreach (var text in new[] { texts[0], texts[^1] })
+                    Check((bool)group.Invoke(null, [text, 0, null])!);
+                var read = store.GetMethod("ReadRunLogAsync", flags)!;
+                var page = (Task)read.Invoke(null, [status, run.RunId, null, rows[0].SourceDay,
+                    run.SrcFileStart, run.StartAtMs, run.EndAtMs!.Value + 1, 0, 100, null, Type.Missing])!;
+                await page;
+                object result = page.GetType().GetProperty("Result")!.GetValue(page)!;
+                var items = (System.Collections.IEnumerable)result.GetType().GetProperty("Items")!.GetValue(result)!;
+                Check(items.Cast<object>().Count() == texts.Length);
+                Console.WriteLine($"{status}: {rows.Length} events, two routes, parser and history passed.");
+            }
+        }
+        finally
+        {
+            await (Task)store.GetMethod("ShutdownAsync", flags)!.Invoke(null, null)!;
+            try { root.Delete(true); } catch (IOException) { }
+        }
         return 0;
     }
 
@@ -148,8 +205,9 @@ public sealed partial class GameAutomation
 
     private void VerifyModes()
     {
-        var job = new Job("", 0, "", "100000001", "", [], "万叶", ["99"], null, true);
-        Check(PotRoutes.ValidJob(job) && PotRoutes.ValidJob(job with { Routes = ["07", "09", "99"] }));
+        var job = new Job("", 0, "", "100000001", "", [], "万叶", ["10"], null, true);
+        Check(PotRoutes.ValidJob(job) && PotRoutes.ValidJob(job with { Routes = ["07", "09", "10"] }));
+        Check(!PotRoutes.ValidJob(job with { Routes = ["99"] }));
         Check(!PotRoutes.ValidJob(job with { Members = ["100000001"] }));
         Check(!PotRoutes.ValidJob(job with { Host = "100000001" }));
         Check(!PotRoutes.ValidJob(job with { Routes = ["08", "07"] }));
@@ -160,7 +218,8 @@ public sealed partial class GameAutomation
             !PotRoutes.ValidJob(party with { Members = ["100000001", "100000002", "100000003"] }));
         Check(GetService(typeof(RunMatchedV1)) is RunMatchedV1);
         var rotation = party with { Rotation = true, TeamName = "小队", Avatar = "行秋", Members = ["100000002", "100000001"] };
-        Check(PotRoutes.ValidJob(rotation) && !PotRoutes.ValidJob(rotation with { TeamName = "" }) &&
+        Check(PotRoutes.ValidJob(rotation) && PotRoutes.ValidJob(rotation with { TeamName = "" }) &&
+            !PotRoutes.ValidJob(rotation with { TeamName = " " }) &&
             !PotRoutes.ValidJob(rotation with { Members = ["100000001", "100000001"] }));
         Check(!PotRoutes.ValidGroup(new Dictionary<string, Job> { ["one"] = rotation with { Solo = true, Host = "", Members = [] } }));
         Check(GetService(typeof(Func<string,bool>)) is Func<string,bool> feature && feature(PotRoutes.RotationV2));
@@ -172,7 +231,10 @@ public sealed partial class GameAutomation
             !PotRoutes.ValidJob(seat with { Routes = ["07"] }) && !PotRoutes.ValidJob(seat with { Routes = [] }));
         Check(GetService(typeof(RunRoutesV1)) is RunRoutesV1 && GetService(typeof(string)) == null);
         var legacy = System.Text.Json.JsonSerializer.Deserialize<GameConfig>("""{"Uid":"100000001","Avatar":"琴","GamePath":"test"}""");
-        Check(legacy is { Avatar: "琴", GamePath: "test" } && !System.Text.Json.JsonSerializer.Serialize(legacy).Contains("Uid"));
+        Check(legacy is { Avatar: "琴", GamePath: "test", SoloUid: "" } &&
+            !System.Text.Json.JsonSerializer.SerializeToElement(legacy).TryGetProperty("Uid", out _));
+        Check(PotRoutes.ValidGroup(new Dictionary<string, Job>
+            { ["one"] = job with { Avatar = "琴", Routes = ["07"] } }));
         var image = System.Windows.Media.Imaging.BitmapSource.Create(1, 1, 96, 96,
             System.Windows.Media.PixelFormats.Gray8, null, new byte[1], 1);
         RouteRole[] roles = [new("one", "A", "测试甲", "100000001", image, "万叶", "甲队"), new("two", "B", "测试乙", "100000002", null, "万叶", "乙队")];
@@ -212,13 +274,13 @@ public sealed partial class GameAutomation
                     ++requests;
                     return Task.FromResult(new[] { fixedRoom with { Id = null, Participants = [new("100000003", "行秋")] }, fixedRoom, privateRoom });
                 };
-                panel.LoadRoomsOnce();
-                panel.LoadRoomsOnce();
+                panel.RefreshVisibleRooms(default);
+                panel.RefreshVisibleRooms(new CancellationToken(true));
                 Check(requests == 1 && Items(panel).OfType<TextBlock>().Any(t => Displayed(t) && t.Text.Contains("行秋")));
                 Check(Displayed(Button("手动上线")) && !Displayed(Button("保存角色配置")) &&
                     !Items(panel).Where(Displayed).Any(t => t is TextBox or CheckBox));
-                var roomBox = Items(panel).OfType<ComboBox>().Single();
-                roomBox.SelectedItem = privateRoom;
+                var roomBox = Items(panel).OfType<ListBox>().Single();
+                roomBox.SelectedIndex = 2;
                 Check(panel.SelectedRoom == privateRoom);
                 Check(Items(panel).OfType<TextBlock>().Any(t => Displayed(t) && t.Text.Contains("100000002")));
                 panel.SelectPage(RoutePanel.Page.Configuration);
@@ -257,7 +319,7 @@ public sealed partial class GameAutomation
             Click("全选路线");
             Click(start);
             Check(received?.Count == 1 && received["one"].Self == "100000001" && received["one"].Solo &&
-                received["one"].TestGuest == guest && received["one"].Routes.Length == (guest ? 3 : 5));
+                received["one"].TestGuest == guest && received["one"].Routes.Length == (guest ? 3 : 4));
             panel.SetRole(roles[1]);
             Click(start);
             Check(received != null && received.Single().Key == "two" && received["two"].Self == "100000002");
@@ -339,7 +401,7 @@ public sealed partial class GameAutomation
         }
         stop.Cancel();
         try { await waiting; throw new InvalidDataException(); } catch (OperationCanceledException) { }
-        Check(PotRoutes.Valid(["07", "09", "99"]) && !PotRoutes.Valid(["99"]) && !PotRoutes.Valid(["07", "07"]));
+        Check(PotRoutes.Valid(["07", "09", "10"]) && !PotRoutes.Valid(["99"]) && !PotRoutes.Valid(["07", "07"]));
         Console.WriteLine("four-member synchronization, cancellation, order, duplicates and outsider checks passed");
     }
 
@@ -378,8 +440,10 @@ public sealed partial class GameAutomation
             input.Position = 0;
             using var zip = new ZipArchive(input, ZipArchiveMode.Read, true);
             Check(CommunityModulePackage.ValidWorkerArchive(zip));
-            Check(zip.Entries.Count(e => e.FullName.Contains("/占位/") && e.FullName.EndsWith(".json")) == 7);
-            Check(zip.Entries.Count(e => e.FullName.StartsWith("worker/Assets/routes/") && e.FullName.EndsWith(".json")) == 5);
+            Check(!zip.Entries.Any(e => e.FullName.Contains("/占位/") ||
+                e.FullName.StartsWith("worker/Assets/routes/", StringComparison.Ordinal) ||
+                e.FullName.StartsWith("worker/Assets/Map/", StringComparison.Ordinal) ||
+                e.FullName.EndsWith("/tp.json", StringComparison.Ordinal)));
             CommunityModulePackage.VerifyAuthor(zip, zip.GetEntry(CommunityModulePackage.AuthorProofEntry)!, "SoulLink");
         }
         Verify(bytes);

@@ -28,6 +28,9 @@ public partial class ConsolePage
     private bool _startupIntentLogged;
     private CancellationTokenSource? _nativeStartupWait;
 
+    internal bool HasOpenOrConnectingRdp => _nativeTabs.Count != 0 ||
+        _rows.Any(row => row.Console is { IsConnected: true } or { IsRdpConnecting: true });
+
     private void NotifyNativeStartupViewportChanged()
     {
         if (_nativeStartupWait != null) _nativeStartup.ViewportChanged();
@@ -160,6 +163,20 @@ public partial class ConsolePage
             if (HasStartupGpuPreference(account, exact.Target) &&
                 owner is not { IsVisible: true, WindowState: not WindowState.Minimized })
                 return NativeStartupDecision.PicturePageBusy;
+            if (App.LoginSequence is { } login)
+            {
+                await login.WaitForTurnAsync(wait.Token);
+                if (!Current() || CommandBlocksAutoRdp(id) || !OpensAutomatically(id) ||
+                    !_rows.Contains(row) || !ReferenceEquals(row.Account, account) ||
+                    !App.Config.Accounts.Any(a => ReferenceEquals(a, account)) ||
+                    account.RdpBackend != RdpClientBackend.SoulLink || ManualDevTarget(account) != target ||
+                    !TryReadVerifiedTarget(account, target, true, out _, out _)) return NativeStartupDecision.ScopeChanged;
+                if (HasNativeTab(row)) return NativeStartupDecision.ExistingPreview;
+                if (row.Console is { IsConnected: true } or { IsRdpConnecting: true }) return NativeStartupDecision.ExistingLegacy;
+                if (HasStartupGpuPreference(account, exact.Target) &&
+                    owner is not { IsVisible: true, WindowState: not WindowState.Minimized })
+                    return NativeStartupDecision.PicturePageBusy;
+            }
             await OpenNativeTabAsync(row, automatic:true, startupPrepared:true);
             return _nativeTabs.TryGetValue(id,out var opened) && OwnsNativeTab(opened) && opened.Live!=null
                 ?NativeStartupDecision.Submitted:NativeStartupDecision.CouldNotPrepare;

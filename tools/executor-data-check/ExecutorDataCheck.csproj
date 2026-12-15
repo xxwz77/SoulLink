@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Plugins/ExecutorShared/ExecutorFiles.cs" Link="ExecutorFiles.cs" />
+    <Compile Include="../../Plugins/ExecutorMaps/MapLibrary.cs" Link="MapLibrary.cs" />
+    <EmbeddedResource Include="$(SeatAssetRoot)/Assets/Map/Teyvat/PotsMinimap.zip" LogicalName="PotsMinimap.zip" />
+  </ItemGroup>
+</Project>

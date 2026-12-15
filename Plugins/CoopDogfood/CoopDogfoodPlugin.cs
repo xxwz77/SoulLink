@@ -10,7 +10,7 @@ using SoulLink.Views;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopModuleUpdateGuard, IServiceProvider
+public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopDataSource, IDesktopModuleUpdateGuard, IServiceProvider
 {
     private CoopPresenceAccess? _access;
     private CoopWaitRoomControl? _view;
@@ -45,8 +45,17 @@ public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopModuleUpdateG
             return ((CoopWaitRoomControl)CreateLobbyView()).OnlineAsync(account, authorized, ct);
         }).Task.Unwrap();
 
+    private static string RoutesFolder() => SoulLink.CoopSeat.ExecutorFiles.Folder(AppIdentity.DataDir, "联机狗粮", "路线文件");
+
+    public byte[] Snapshot(string operation, string accountId)
+    {
+        if (operation != "guest-routes-v1") throw new NotSupportedException();
+        return SoulLink.CoopSeat.ExecutorFiles.RouteSnapshot(typeof(CoopDogfoodPlugin).Assembly, RoutesFolder());
+    }
+
     public void Start()
     {
+        SoulLink.CoopSeat.ExecutorFiles.SeedRoutes(typeof(CoopDogfoodPlugin).Assembly, RoutesFolder());
         _rules ??= new CoopRideRules(BetterGiGroupLaunchHost.Instance, _launchSettings, _manualHostTasks);
         _access ??= LobbyPage.StartCoopWaitRoomAccess(_rules);
         CoopMainOnlineRuntime.Start(LobbyPage.ResolveCoopWaitRoomAccess());

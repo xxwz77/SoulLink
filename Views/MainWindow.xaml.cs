@@ -183,7 +183,7 @@ namespace SoulLink.Views
                 _updateCheck?.Lifetime.Cancel();
                 PluginRepositoryView.OnPageDeactivated();
             };
-            SilentUpdateCheck();
+            if (App.LoginSequence == null) SilentUpdateCheck();
             // ★ 非默认身份（如挂机验证版 SoulLink-Stable.exe）在标题上加标识，
             //   避免两个窗口标题完全相同、分不清哪个是哪个。
             try
@@ -639,7 +639,8 @@ namespace SoulLink.Views
         {
             if (_windowServicesStarted) return;
             _windowServicesStarted = true;
-            ConsoleView.QueueNativeStartupFromMainWindow();
+            if (App.LoginSequence is { Waiting: true } login) _ = PrepareLoginAsync(login);
+            else ConsoleView.QueueNativeStartupFromMainWindow();
             _ = System.Threading.Tasks.Task.Run(async () =>
             {
                 await EnsureEngineAsync().ConfigureAwait(false);

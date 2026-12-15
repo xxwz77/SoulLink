@@ -18,6 +18,8 @@ using System.Threading.Tasks;
 
 namespace SoulLink.CoopSeat;
 
+internal sealed record CoordinatorTicket(int Pid, string Endpoint);
+
 internal sealed record Job(string Root, int Seat, string Settings, string Self, string Host, string[] Members,
     string Avatar, string[] Routes, string? GamePath, bool Solo = false, bool NotifyLaunch = false, bool TestGuest = false,
     bool ExitOnly = false, bool Watch = false, string TeamName = "", bool Rotation = false, bool SaveScreenshots = false)
@@ -28,11 +30,19 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
     public bool Diagnostics { get; init; }
     public bool RideEvents { get; init; }
     public bool ReloginUsed { get; init; }
+    public CoordinatorTicket? Coordinator { get; init; }
+    internal const string FileRouteCapability = "bgi-file-route-v1";
+    internal const int FileLimit = 4 * 1024 * 1024;
+    public byte[]? FileRoute { get; init; }
+    // Bound exclusively by the desktop after validating the submitted job.
+    public ResourceCopy? MapData { get; init; }
+    public Dictionary<string, byte[]>? RouteData { get; init; }
 
-    internal bool IsGuestRelease => Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
+    internal bool IsGuestRelease => FileRoute == null && Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
         Host is { Length: 9 or 10 } && Host[0] != '0' && Host.All(char.IsAsciiDigit) &&
         Root == "" && Settings == "" && Self == "" && Members is [] && Routes is [] && GamePath == null;
 }
+internal sealed record ResourceCopy(string Directory, Dictionary<string, string> Files);
 internal sealed record Signal(string Kind, string Value = "");
 
 internal static class DebugScreenshotPath
@@ -126,6 +136,20 @@ internal static class ExecutionDiagnostics
         "guest-route-2P" => "正在验证 2P 占位路线",
         "guest-route-3P" => "正在验证 3P 占位路线",
         "guest-route-4P" => "正在验证 4P 占位路线",
+        "navigation-start" => "开始地图追踪，按小地图圆心和固定导航线定位",
+        "navigation-rendered" => "地图追踪完成，已显示导航线",
+        "navigation-no-frame" => "地图追踪完成，未确认导航线显示",
+        "map-reject-layer" => "未确认地下图层，重新定位",
+        "map-reject-projection" => "详情页无法复核地图位置，重新定位",
+        "map-reject-badge" => "未确认锚点楼层标记，重新定位",
+        "map-reject-ring" => "未确认锚点选中圆环，重新定位",
+        "map-reject-action" => "未确认传送按钮，重新定位",
+        "map-reject-header" => "未确认锚点类型或区域，重新定位",
+        "map-reject-detail" => "目标详情未通过连续画面核验，重新定位",
+        "map-choice" => "按模板选择传送菜单中的目标行",
+        "climb-approach" => "对准攀爬方向",
+        "climb-icons" => "已识别攀爬图标",
+        "climb-front" => "已正面贴墙",
         "map-open" => "等待大地图稳定",
         "map-region" => "核对地图区域",
         "fly-detach" => "起飞时误攀墙，脱离后重新对准路线",
@@ -149,12 +173,39 @@ internal static class ExecutionDiagnostics
         "route-08" => "正在执行 08 线",
         "route-09" => "正在执行 09 线",
         "route-10" => "正在执行 10 线",
+        "route-file" => "正在执行本次选择的 BGI 路线",
+        "line-contact" => "地面持续受阻，按原路线转角和横向偏差调整站位",
+        "line-reanchor" => "重新确认路线位置和朝向",
+        "camera-recenter" => "视角回正",
+        "launch-trim" => "根据助跑实测方向修正起飞角度",
+        "launch-align" => "起飞前对准路线",
+        "flight-first-input" => "进入飞行段，已发出首次开翼按键",
+        "wall-trim-D" => "贴墙持续受阻，保持攀爬并向右微调",
+        "wall-trim-A" => "贴墙持续受阻，保持攀爬并向左微调",
+        "flight-wall" => "飞行触墙，向上攀爬",
+        "climb-wall" => "已贴墙，向上攀爬",
+        "heading-brake" => "偏航，停止并重新确认方向",
+        "map-miss" => "小地图定位中断，已暂停移动",
+        "arrow-miss" => "朝向识别中断，已暂停移动",
+        "hud-miss" => "游戏主界面识别中断，已暂停移动",
+        _ when code.StartsWith("resume-", StringComparison.Ordinal) && code.Length is >= 8 and <= 16 &&
+            code[7..].All(char.IsAsciiDigit) => $"恢复移动，本段松键 {code[7..]} 毫秒",
+        "route-recover" => "偏离路线，已松键并重新定位",
+        "air-correct" => "飞行偏离路线，正在调整方向",
+        "air-rejoined" => "飞行已回到路线",
+        "water-predict" => "小地图水面缺少特征，正在沿线推算位置",
+        "ice-predict" => "小地图冰雪轮廓较浅，正在短时推算位置",
+        "water-check" => "已松键，等待连续两帧确认真实位置",
+        "route-rejoined" => "已回到路线，继续当前节点",
         "pots-account" => "正在核对盗罐游戏账号",
         "pots-team" => "正在核对单人世界并打开队伍配置",
         "pots-team-list" => "正在队伍列表中查找指定队伍",
         "pots-team-select" => "正在确认预设队伍",
         "pots-team-deploy" => "正在确认指定队伍出战",
         "pots-team-return" => "正在核对切队后返回单人世界",
+        "switch-position" => "游戏拒绝切换角色，在原目标点微调站位",
+        "pots-avatar-retry" => "重新核对队伍并重试切换角色",
+        "strategy-switch" => "已确认路线策略角色出战",
         "pots-avatar" => "正在核对指定出战角色",
         "pots-avatar-activate" => "正在确认指定角色已出战",
         "pots-wait" => "等待联机队员就绪",
@@ -217,6 +268,9 @@ internal static class ExecutionDiagnostics
         "worker-exited" => "目标会话工作进程在连接前已退出",
         "worker-not-started" => "目标会话未确认工作进程启动",
         "party-page-stuck" => "管理队伍列表未翻页，请检查游戏窗口和输入",
+        "wall-exit" => "脱离墙面后未确认前进，停止持续按键",
+        "wall-timeout" => "路线攀爬超时，未确认翻过墙沿",
+        "no-progress" => "移动无进展",
         "teleport-locked" => "路线传送锚点未解锁",
         "arrival-unverified" => "已回到主界面，未核实预期落点",
         "arrival-loading" => "触发传送后未等到游戏主界面",
@@ -227,6 +281,21 @@ internal static class ExecutionDiagnostics
         "motion-stall" => "移动期间定位超时，已松开按键",
         "hall-landing" => "权杖厅落点未稳定，已停止前进",
         "hall-platform" => "权杖厅偏离平台路线，已停止前进",
+        "route-reach" => "重新定位后离路线过远，未确认可回线路径",
+        "route-unstable" => "回线时无法确认稳定地面与朝向",
+        "route-sliding" => "松键后仍在移动，未确认停稳",
+        "route-stall" => "回线无进展，已松开按键",
+        "route-worse" => "回线后偏移增大，已松开按键",
+        "route-repeated" => "反复偏离，三次回线后仍未稳定",
+        "rack-entry" => "木架起跳位置或方向未确认",
+        "rack-step" => "木架分段起跳未确认，未能登上板面",
+        "rack-deep" => "木箱落脚过深，取消第二跳",
+        "rack-snow" => "木架下方连续出现积雪，未确认上架",
+        "rack-frame" => "木架落点画面不可用，未确认上架",
+        "file-route" => "所选路线的格式、动作或地图资源不受支持",
+        "file-map" => "请核对传送点、地图层及所需地图分块",
+        "file-action" => "路线动作、移动方式或扩展参数尚不支持",
+        "file-avatar" => "请核对出战角色与该节点的角色策略",
         "motion-blocked" => "移动后与目标的距离未缩短",
         "fly-blocked" => "起飞时连续攀墙，未能脱离障碍",
         "map-menu-missing" => "无法确认大地图区域菜单或目标入口",
@@ -272,11 +341,11 @@ internal static class GuestDispatch
     internal const string V2 = "coop-guest-v2";
 
     internal static bool Accepts(string operation, Job? job) =>
-        job is { Seat: >= 2 and <= 4, TestGuest: false, Solo: false, ExitOnly: false, Root: { } root } &&
+        job is { Seat: >= 2 and <= 4, TestGuest: false, Solo: false, ExitOnly: false, Root: { } root, FileRoute: null } &&
         (operation == V2 ? root.Length == 0 : operation == V1 && Path.IsPathFullyQualified(root));
 }
 
-// Only these five reviewed AutoHoeing routes. The bundled JS has different commands under the same names.
+// Only the reviewed AutoHoeing routes below. The bundled JS has different commands under the same names.
 internal static class PotRoutes
 {
     internal static readonly string[] GuestGroups = ["2P", "3P", "4P"];
@@ -319,6 +388,10 @@ internal static class PotRoutes
         if (job.SaveScreenshots && !job.Solo) return false;
         static bool Uid(string uid) => uid is { Length: 9 or 10 } && uid[0] != '0' && uid.All(char.IsAsciiDigit);
         if (job.Seat != 0 || !Uid(job.Self) || job.Root != "" || job.Settings != "" || job.NotifyLaunch) return false;
+        if (job.FileRoute != null)
+            return job.FileRoute.Length is > 0 and <= Job.FileLimit && job.Routes is ["BGI"] && job.Solo &&
+                !job.TestGuest && !job.ExitOnly && !job.Rotation && job.Members is [] && job.Host == "" &&
+                job.Avatar == "" && job.TeamName == "";
         if (job.ExitOnly && !job.TestGuest || job.TestGuest && job.Rotation) return false;
         if (job.TestGuest) return job.Solo && (job.ExitOnly ? job.Routes.Length == 0 :
             job.Routes.Length > 0 && GuestGroups.Where(job.Routes.Contains).SequenceEqual(job.Routes)) &&
@@ -342,7 +415,6 @@ internal static class PotRoutes
         if (jobs.Count is < 1 or > 4 || jobs.Any(p => string.IsNullOrWhiteSpace(p.Key) || !ValidJob(p.Value))) return false;
         var first = jobs.Values.First();
         if (jobs.Values.Any(j => j.Rotation)) return false;
-        if (first.Routes.Contains("07") && !jobs.Values.Any(j => AvatarKey(j.Avatar) == "万叶")) return false;
         if (first.Solo) return jobs.Count == 1;
         var ids = jobs.Values.Select(j => j.Self).ToHashSet();
         return ids.Count == jobs.Count && jobs.Values.All(j => !j.Solo && j.Host == first.Host &&
@@ -353,10 +425,13 @@ internal static class PotRoutes
 // Framed messages bound peer memory even on premature EOF or an invalid length.
 internal static class Wire
 {
+    // Only host-to-worker jobs carry a bounded base64 snapshot. Keep the small
+    // control and compute frame limits in both directions.
+    private static int Limit<T>() => typeof(T) == typeof(Job) ? 6 * 1024 * 1024 : 65536;
     public static async Task Write<T>(Stream pipe, T message, CancellationToken ct)
     {
         byte[] body = JsonSerializer.SerializeToUtf8Bytes(message);
-        if (body.Length > 65536) throw new InvalidDataException();
+        if (body.Length > Limit<T>()) throw new InvalidDataException();
         await pipe.WriteAsync(BitConverter.GetBytes(body.Length), ct);
         await pipe.WriteAsync(body, ct);
         await pipe.FlushAsync(ct);
@@ -367,7 +442,7 @@ internal static class Wire
         var header = new byte[4];
         await pipe.ReadExactlyAsync(header, ct);
         int n = BitConverter.ToInt32(header);
-        if (n is <= 0 or > 65536) throw new InvalidDataException("无效工作进程消息。");
+        if (n <= 0 || n > Limit<T>()) throw new InvalidDataException("无效工作进程消息。");
         var body = new byte[n];
         await pipe.ReadExactlyAsync(body, ct);
         return JsonSerializer.Deserialize<T>(body) ?? throw new InvalidDataException();

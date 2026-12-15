@@ -1,9 +1,11 @@
+global using SoulLink.Services.CoopDispatch;
 using System.Collections.Concurrent;
 using System.Net;
 using System.Net.Http.Json;
 using Microsoft.Win32.SafeHandles;
 using SoulLink.CoopDogfood.Native;
 using SoulLink.Models;
+using SoulLink.Plugins.CoopDogfood;
 using SoulLink.Services;
 
 internal static class App
@@ -27,6 +29,26 @@ namespace SoulLink.Relay
 
 namespace SoulLink.Services
 {
+    internal sealed record CoopRideMember(Guid Seat, string Uid, int Position);
+    internal sealed record CoopRideRequest(string AccountId, string Group, Guid Ride, Guid Seat, CoopRideMember[] Members);
+    internal static class AccountScope
+    {
+        internal static bool IsPrimaryUser(CoopRideLaunch.LocalAccount account, object config) => false;
+    }
+    internal static class WtsSessionQuery
+    {
+        internal sealed record Login(long LogonTime);
+        internal static Login ReadIdentity(int sessionId) => new(42);
+    }
+    internal static class LanAgentLogs
+    {
+        internal static string RecordAccountFor(CoopRideLaunch.LocalAccount account) => account.UserName;
+    }
+    internal static class RunRecordStore
+    {
+        internal static Task<BgiCoopSeatEvidence> ReadNativeCoopSeatAsync(string user, string group, string uid,
+            DateTimeOffset start, DateTimeOffset end, CancellationToken ct) => Task.FromResult(default(BgiCoopSeatEvidence));
+    }
     internal static class CoopMainOnlineRuntime
     {
         internal static AutomationFlow? Flow;
@@ -53,6 +75,7 @@ namespace SoulLink.Services
     {
         internal static string Executable = "";
         internal static string GetPath(string user) => Executable;
+        internal static string GetBoundPath(string user) => Executable;
         internal static bool HasSharedBoundDirectory(string user, string executable) => false;
     }
 
@@ -80,7 +103,8 @@ namespace SoulLink.Services
 
     internal static class SystemLauncher
     {
-        internal sealed record Result(bool Ok, string Message, int Pid = 0);
+        internal sealed record Result(bool Ok, string Message, int Pid = 0, bool SessionMismatch = false, bool BgiAlreadyRunning = false,
+            string DispatchRoute = "", bool? BgiForegroundConfirmed = null);
         internal static readonly List<string> Launches = [];
         internal static Action? BeforeDispatch;
         internal static Task<Result> LaunchRoleBgiAsync(int sessionId, string ownerSid, string exe, string arguments,
@@ -102,6 +126,12 @@ namespace SoulLink.Services
 
     internal static class BgiProcessProbe
     {
+        internal static long StartedTicks;
+        internal static long ReadStartedTicks(SafeProcessHandle process) => StartedTicks;
+        internal static int ReadSessionId(int pid) => SessionService.CurrentSessionId;
+        internal static bool IsProcessReadError(Exception ex) => false;
+        internal static bool TryRead<T>(System.Diagnostics.Process candidate, Func<SafeProcessHandle, T> read, out T value)
+            => throw new NotSupportedException();
         internal static SafeProcessHandle TryOpenLive(int pid) => new(new IntPtr(pid), ownsHandle: false);
         internal static string ReadImage(SafeProcessHandle process) => BgiPathResolver.Executable;
         internal static bool MatchesLiveSession(SafeProcessHandle process, int pid, int session, long startedTicksUtc) => true;
@@ -157,7 +187,7 @@ namespace SoulLink.Views
         private CoopMainRoleWindow? RoleWindow(Profile profile) => Window;
         private bool RoleWindowManuallyStopped(Profile profile, CoopMainRoleWindow window, DateTime now) => StoppedWindow;
         private SemaphoreSlim RoleGate(CoopSelection selection) => _role;
-        private Task<OnlineReceipt?> ReadOnlineAsync(CoopSelection selection, OnlineCommand command, Func<bool> current, CancellationToken ct) =>
+        internal Task<OnlineReceipt?> ReadOnlineAsync(CoopSelection selection, OnlineCommand command, Func<bool> current, CancellationToken ct) =>
             ports.ReadOnlineAsync(selection, command, current, ct);
         private Task<HttpResponseMessage> SendAsync(Profile profile, string action, Guid command, Guid? lease,
             CancellationToken ct, LocalRole effectiveRole)
@@ -178,8 +208,9 @@ namespace SoulLink.Views
         internal LocalRoleSettings? ReadRoleSettings(CoopSelection selection) => IsAuthorized(selection) ? new(true, "local") : null;
         internal RoleStatus? ReadRoleStatus(CoopSelection selection) => ReadRoleSettings(selection) is { } settings
             ? new(settings, Host.GameSeats.ReadPresenceRide(selection), RideIsCurrent) : null;
-        internal bool HasCompletedHostedRide(CoopSelection selection, Guid command) => command != Guid.Empty &&
-            Host.GameSeats.ReadSettledHostedRide(selection, command)?.CompletedOnlineCommand == command;
+        internal CoopManualHostTasks? _rideRules;
+        private readonly bool _rideRulesSuspended = false;
+        internal string? ReadModerationReason(CoopSelection selection) => ReadSlot(selection)?.Online?.TerminalReason;
         internal CoopHostedRideFailure? ReadHostedRideSettlement(CoopSelection selection, string account, Guid command, bool refresh) =>
             Host.GameSeats.ReadSettledHostedRide(selection, command) is { } ride && ride.LocalAccountId == account &&
                 ride.CompletedOnlineCommand != command ? VerifiedFailure : CoopHostedRideFailure.None;

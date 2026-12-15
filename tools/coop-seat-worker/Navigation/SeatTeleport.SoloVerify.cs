@@ -5,6 +5,86 @@ namespace SoulLink.CoopSeat;
 
 internal sealed partial class SeatTeleport
 {
+    // Reuse the two-frame marker check with a window that never submits
+    // input to the game. Capture paths are supplied only by the local auditor.
+    internal static async Task VerifyOverlapsAsync(string folder)
+    {
+        var root = AppContext.BaseDirectory;
+        using var vision = new SeatVision(root);
+        var catalog = new SeatTeleportCatalog(root);
+        var originals = new GuestScriptAssets(root);
+        var frames = Directory.EnumerateFiles(folder, "*map-*.jpg", SearchOption.AllDirectories);
+        foreach (var path in frames.Where(p => Path.GetFileName(p).Contains("guest-route-3P_node-1_map-")).Order())
+        {
+            string name = Path.GetFileName(path);
+            bool details = name.Contains("map-detail");
+            if (!details && !name.Contains("map-target")) continue;
+            using var canvas = Cv2.ImRead(path);
+            var spec = SeatRoute.Read(originals.TestRoutes(3)[^1].Path, "")[0];
+            var target = catalog.Resolve(spec.Point, false);
+            var slider = vision.Slider(canvas);
+            var layer = ReadLayerControls(vision, canvas, details).Underground;
+            var mark = slider != null ? LocateHall(vision, canvas, target, slider.Value.Y, details)?
+                .ToScreen(SeatMapFeatures.ImagePoint(target.Marker, 256)) : null;
+            if (mark is not { } pin || slider is not { } scale) continue;
+            bool allowed = WithinLayerFocus(pin) && SelectionZooms(scale.Y, true)[0] == scale.Y;
+            Console.WriteLine($"{name[..10]} details={details} zoom={scale.Y} layer={layer} marker={pin} badge={HallLayerBadge(canvas,pin)} ring={SelectionRing(canvas,pin,true)} focus={allowed}");
+        }
+        foreach (var group in frames.GroupBy(p => Path.GetFileNameWithoutExtension(p).Split('_')[3]))
+        {
+            int tested = 0;
+            var rows = new List<Point>();
+            foreach (var path in group)
+            {
+                using var canvas = Cv2.ImRead(path);
+                tested++;
+                if (vision.TeleportChoice(canvas, "TeleportWaypoint") is not { } row) continue;
+                if (vision.Find(canvas, "MapCloseButtonWhite.png", SeatVision.MapClose, minimum: .85) != null ||
+                    vision.TeleportChoice(canvas, "Goddess") != null)
+                    throw new InvalidDataException("传送候选与详情或神像混淆。");
+                rows.Add(row);
+            }
+            Console.WriteLine($"{group.Key}: {rows.Count}/{tested} chooser hits {string.Join(",", rows.Distinct())}");
+        }
+        foreach (var file in Directory.EnumerateFiles(folder, "*map-target_failed.png", SearchOption.AllDirectories))
+        {
+            string name = Path.GetFileName(file);
+            int seat = Enumerable.Range(2,3).FirstOrDefault(n => name.Contains($"guest-route-{n}P_"));
+            if (seat == 0) continue;
+            var spec = SeatRoute.Read(originals.TestRoutes(seat)[^1].Path, "")[0];
+            var target = catalog.Resolve(spec.Point,false);
+            using var frame = Cv2.ImDecode(File.ReadAllBytes(file), ImreadModes.Color);
+            var replay = new SoloMapReplay(frame,frame,frame,frame);
+            using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+            using var worker = new SeatTeleport(root,replay,vision,timeout.Token);
+            int slider = vision.Slider(frame)?.Y ?? throw new InvalidDataException("无缩放标记");
+            if (worker.ReadMap(frame,slider,target) is not { } map)
+            {
+                Console.WriteLine($"{seat}P {name[..10]} missing projection: no input");
+                continue;
+            }
+            var at = map.ToScreen(SeatMapFeatures.ImagePoint(target.Marker,256));
+            var player = ReadPlayerMapFix(frame,map,slider,target.Marker,20);
+            var found = await worker.MarkerReadyAsync(target,at,slider,map);
+            Console.WriteLine($"{seat}P slider={slider} at={at} occluded={PlayerOccludesPin(frame,at)} crowded={worker.Crowded(target,map,at)} player={player?.Point} detected={found} frames={replay.CanvasFrames}");
+            if (replay.Clicks != 0 || found is not { Locked:false } hit || hit.Center.DistanceTo(at) > 9)
+                throw new InvalidDataException("遮挡锚点未被可靠识别");
+        }
+        foreach (var group in Directory.EnumerateFiles(folder,"*_x*.jpg",SearchOption.AllDirectories)
+            .Where(p => Path.GetFileName(p).Contains("guest-route-2P_"))
+            .GroupBy(p => Path.GetFileName(p).Split('_')[2]))
+        {
+            var modes = group.Select(p =>
+            {
+                using var image = Cv2.ImDecode(File.ReadAllBytes(p), ImreadModes.Color);
+                var mode = vision.Motion(image);
+                if (mode != SeatMotion.Normal && group.Key is "node-6" or "node-8") Console.WriteLine(Path.GetFileName(p));
+                return mode;
+            }).ToArray();
+            Console.WriteLine($"{group.Key}: {string.Join(", ", modes.GroupBy(m => m).Select(g => $"{g.Key}={g.Count()}"))}");
+        }
+    }
+
     // Replays the recorded Route 07 and 09 captures with a fake game window.
     internal static async Task VerifySoloWaypointAsync(string route07, string route09)
     {
@@ -27,7 +107,7 @@ internal sealed partial class SeatTeleport
             throw new InvalidDataException("07 线回放未重现被角色箭头覆盖并误判为灰色的锚点。");
         using var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15));
         var markerReplay = new SoloMapReplay(obscured, nextObscured, panel, nextPanel);
-        using var markerWorker = new SeatTeleport(root, markerReplay, vision, limit.Token) { SoloPots = true };
+        using var markerWorker = new SeatTeleport(root, markerReplay, vision, limit.Token);
         var markerWatch = Stopwatch.StartNew();
         var detected = await markerWorker.MarkerReadyAsync(target, obscuredMarker, obscuredSlider, obscuredView);
         if (detected is not { Locked: false } unlocked || unlocked.Center.DistanceTo(obscuredMarker) > 3 ||
@@ -74,7 +154,7 @@ internal sealed partial class SeatTeleport
         if (markerWorker.RefineMarker(empty, other, wideView, at, null) != null)
             throw new InvalidDataException("不能只凭角色颜色点选。");
         var wrong = new SoloMapReplay(wideCanvas, wideCanvas, neighborPanel, nextNeighborPanel);
-        using var wrongWorker = new SeatTeleport(root, wrong, vision, limit.Token) { SoloPots = true };
+        using var wrongWorker = new SeatTeleport(root, wrong, vision, limit.Token);
         var wanted = wideView.ToScreen(otherMapPoint);
         wrong.Click(wanted.X, wanted.Y);
         var rejection = Stopwatch.StartNew();
@@ -89,7 +169,7 @@ internal sealed partial class SeatTeleport
         Cv2.Rectangle(obscuredCanvas, new Rect(hidden.X - 64, hidden.Y - 64, 128, 128),
             new Scalar(137, 116, 88), -1);
         var unavailable = new SoloMapReplay(obscuredCanvas, obscuredCanvas, otherPanel, nextOtherPanel);
-        using var unavailableWorker = new SeatTeleport(root, unavailable, vision, limit.Token) { SoloPots = true };
+        using var unavailableWorker = new SeatTeleport(root, unavailable, vision, limit.Token);
         var absence = Stopwatch.StartNew();
         if (await unavailableWorker.MarkerReadyAsync(other, hidden, otherSlider, otherView) != null ||
             unavailable.Clicks != 0 || unavailable.PointerMoves != 1 || absence.Elapsed >= TimeSpan.FromSeconds(5))
@@ -100,7 +180,7 @@ internal sealed partial class SeatTeleport
             Mat nextDetails, MapTransform measured, int measuredSlider)
         {
             var replay = new SoloMapReplay(mapCanvas, mapCanvas, details, nextDetails);
-            using var worker = new SeatTeleport(root, replay, vision, limit.Token) { SoloPots = true };
+            using var worker = new SeatTeleport(root, replay, vision, limit.Token);
             var watch = Stopwatch.StartNew();
             await worker.SelectFromMapAsync(point, null, new(SeatMapDrag.Position(measured)), measuredSlider, measured);
             var expected = measured.ToScreen(SeatMapFeatures.ImagePoint(point.Marker, 256));

@@ -7,8 +7,35 @@ internal enum SeatMotion { Normal, Climbing, Flying }
 internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
 {
     internal static readonly Rect MiniMap = new(62, 19, 212, 212);
+    internal static readonly Point MiniMapCenter = new(MiniMap.X + MiniMap.Width / 2, MiniMap.Y + MiniMap.Height / 2);
     internal static readonly Rect TeleportButton = new(1440, 960, 100, 120);
-    internal static readonly Rect MapPointList = new(1270, 100, 66, 880);
+    internal static readonly Rect MapPointList = new(1250, 90, 100, 916);
+
+    // A map pin and a chooser row share the same icon. Require the white
+    // label on its right, with empty margins above and below the label.
+    // Refuse duplicate icons instead of guessing between two destinations.
+    internal Point? TeleportChoice(Mat frame, string kind)
+    {
+        if (frame.Width != 1920 || frame.Height != 1080 || Slider(frame) == null) return null;
+        string icon = kind == "Goddess" ? "StatueOfTheSeven.png" : "TeleportWaypoint.png";
+        if (Find(frame, icon, MapPointList, minimum: .83) is not { } hit ||
+            !ChoiceLabel(frame, hit)) return null;
+        foreach (var range in new[] { (MapPointList.Top, hit.Y - 33), (hit.Y + 33, MapPointList.Bottom) })
+        {
+            if (range.Item2 - range.Item1 < 40) continue;
+            var strip = new Rect(MapPointList.X, range.Item1, MapPointList.Width, range.Item2 - range.Item1);
+            if (Find(frame, icon, strip, minimum: .83) is { } other && ChoiceLabel(frame, other)) return null;
+        }
+        return new Point(hit.X + 86, hit.Y);
+    }
+
+    private static bool ChoiceLabel(Mat frame, Point icon)
+    {
+        if (Math.Abs(icon.X - 1299) > 12) return false;
+        int Bright(int y, int height) => Pixels(frame, new Rect(icon.X + 25, icon.Y + y, 125, height),
+            Scalar.All(202), Scalar.All(255));
+        return Bright(-15, 30) >= 220 && Bright(-24, 7) < 80 && Bright(17, 7) < 80;
+    }
     private static readonly Rect MotionKeys = new(1570, 1010, 200, 70);
 
     private readonly Mat _miniMapMask = CreateMiniMapMask();
@@ -167,8 +194,21 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
         Pixels(frame, new(1484, 984, 32, 32), new(155, 206, 220), Scalar.All(255)) >= 300 &&
         KeyCap(frame, 1485);
 
-    internal bool HasTransformedControls(Mat frame) =>
-        KeyCap(frame, 1292) && !KeyCap(frame, 1485) && Motion(frame) == SeatMotion.Flying;
+    // The key labels reappear while the transformation animation still locks
+    // movement. The exit glyph itself lights up only after control is returned.
+    internal bool CanLaunch(Mat frame) =>
+        KeyCap(frame, 1292) && !KeyCap(frame, 1397) && HasTransformedControls(frame) &&
+        Pixels(frame, new(1792, 960, 56, 56), Scalar.All(190), Scalar.All(255)) >= 500;
+
+    // On lift-off the secondary mouse action disappears and the R slot moves
+    // one position right. A lit Space ring alone is only input feedback.
+    internal bool Lifted(Mat frame) => KeyCap(frame, 1397) && HasTransformedControls(frame);
+
+    private bool HasTransformedControls(Mat frame) =>
+        GroundControls(frame) && Find(frame, "key_space.png", MotionKeys, element: true, minimum: 0.80) != null;
+
+    private static bool GroundControls(Mat frame) =>
+        (KeyCap(frame, 1292) || KeyCap(frame, 1397)) && !KeyCap(frame, 1485) && KeyCap(frame, 1807);
 
     private static bool KeyCap(Mat frame, int x) =>
         Pixels(frame, new(x, 1027, 28, 25), Scalar.All(200), Scalar.All(255)) >= 500;
@@ -182,14 +222,56 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
         return Cv2.CountNonZero(mask);
     }
 
-    public SeatMotion Motion(Mat frame)
+    // The X/Space labels are shared by other movement modes. Check both
+    // silhouettes above them on the same normalized frame, including the
+    // dark gaps between each arrow and the figure. No map or pose heuristic.
+    internal static bool ClimbIcons(Mat frame)
     {
-        if (Find(frame, "key_space.png", MotionKeys, element: true, minimum: 0.80) is null)
-            return SeatMotion.Normal;
-        return Find(frame, "key_x.png", MotionKeys, element: true, minimum: 0.80) is null ? SeatMotion.Flying : SeatMotion.Climbing;
+        if (frame.Width < 1740 || frame.Height < 1020) return false;
+        ReadOnlySpan<(int X, int Y)> down = [(1599,987),(1599,1001),(1616,974),(1614,992)];
+        ReadOnlySpan<(int X, int Y)> up = [(1702,987),(1701,996),(1720,974),(1715,993)];
+        ReadOnlySpan<(int X, int Y)> gaps = [(1588,985),(1606,991),(1609,1006),(1627,988),
+            (1695,999),(1710,994),(1730,1006),(1710,979)];
+        for (int dy = -2; dy <= 2; dy += 2)
+        for (int dx = -2; dx <= 2; dx += 2)
+        {
+            if (Hits(frame, down, dx, dy) == 4 && Hits(frame, up, dx, dy) == 4 &&
+                Hits(frame, gaps, dx, dy) <= 2) return true;
+        }
+        return false;
+
+        static int Hits(Mat image, ReadOnlySpan<(int X, int Y)> points, int dx, int dy)
+        {
+            int hits = 0;
+            foreach (var (x,y) in points)
+            {
+                int white = 0;
+                for (int j = -1; j <= 1; ++j)
+                for (int i = -1; i <= 1; ++i)
+                {
+                    var p = image.At<Vec3b>(y + dy + j, x + dx + i);
+                    if (Math.Min(p.Item0, Math.Min(p.Item1,p.Item2)) >= 158) white++;
+                }
+                if (white >= 5) hits++;
+            }
+            return hits;
+        }
     }
 
-    public MapTransform? LocateMinimap(SeatMapFeatures features, Mat frame, WorldPoint expected)
+    public SeatMotion Motion(Mat frame)
+    {
+        bool space = Find(frame, "key_space.png", MotionKeys, element: true, minimum: 0.80) != null;
+        // A transformed character can have Space on the ground. Its
+        // skill bar and jump glyph are distinct from a glider or a wall.
+        if (space && GroundControls(frame)) return SeatMotion.Normal;
+        bool icons = ClimbIcons(frame);
+        if (!space && !icons) return SeatMotion.Normal;
+        bool x = Find(frame, "key_x.png", MotionKeys, element: true, minimum: 0.80) != null;
+        if ((x || space) && icons) return SeatMotion.Climbing;
+        return space && !x ? SeatMotion.Flying : SeatMotion.Normal;
+    }
+
+    public MapTransform? LocateMinimap(IMapFeatures features, Mat frame, WorldPoint expected)
     {
         using var mini = new Mat(frame, MiniMap);
         using var gray = new Mat();
@@ -203,9 +285,12 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
         var doubled = new Size(gray.Width * 2, gray.Height * 2);
         Cv2.Resize(gray, enlarged, doubled, interpolation: InterpolationFlags.Cubic);
         Cv2.Resize(_miniMapMask, mask, doubled, interpolation: InterpolationFlags.Nearest);
-        return features.Locate(enlarged, mask, expected) is { } scaled
-            ? scaled with { A = scaled.A * 2, B = scaled.B * 2 }
-            : null;
+        if (features.Locate(enlarged, mask, expected) is { } scaled)
+            return scaled with { A = scaled.A * 2, B = scaled.B * 2 };
+        if (!SeatNavigation.HasIceContours(frame)) return null;
+        using var contrast = Cv2.CreateCLAHE(3, new Size(5, 5));
+        contrast.Apply(gray, gray);
+        return features.Locate(gray, _miniMapMask, expected);
     }
 
     public static double AngleDifference(double target, double actual) => Math.IEEERemainder(target - actual, 360);

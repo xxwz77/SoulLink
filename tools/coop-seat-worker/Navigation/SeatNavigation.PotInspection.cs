@@ -7,7 +7,7 @@ internal sealed partial class SeatNavigation
     internal bool InspectBundledPots { get; set; }
     internal bool GuardedSolo { get; set; }
     internal Func<string, CancellationToken, Task>? ChangeSoloAvatar { get; set; }
-    private bool GatherSolo => GuardedSolo && InspectBundledPots && SoloPots &&
+    private bool GatherSolo => GuardedSolo && InspectBundledPots && Rendezvous == null &&
         ChangeSoloAvatar != null && Avatar == "尼可";
 
     private static IReadOnlyList<SeatCommand> SoloGatherCommands(SeatWaypoint node)
@@ -19,9 +19,6 @@ internal sealed partial class SeatNavigation
         }
         return InspectionCommands(node.Commands);
     }
-
-    internal static bool PreservesPotsFor(string avatar) =>
-        PotRoutes.AvatarKey(avatar) is "万叶" or "那维莱特" or "茜特菈莉" or "尼可";
 
     private static IReadOnlyList<SeatCommand> InspectionCommands(IReadOnlyList<SeatCommand> commands, bool roleStrategy = false) =>
         commands.Where(command => command.Name == "wait" || !roleStrategy &&
@@ -83,6 +80,7 @@ internal sealed partial class SeatNavigation
     private async Task HoldPacedAsync(SeatMovement movement, WorldPoint goal, string first,
         string? second, bool sprint)
     {
+        sprint &= !movement.LimitSprint;
         if (!sprint || _routeMap?.HoldSprint(goal) == true)
         {
             movement.Hold(first,second,sprint);
@@ -169,7 +167,11 @@ internal sealed partial class SeatNavigation
             var last = origin;
             var best = origin.DistanceTo(goal);
             long progress = Environment.TickCount64;
-            var returnWatch = new LineReturnWatch();
+            var track = _routeMap?.ActiveSegment is { } active && active.End == goal
+                ? active : new RouteSegment(origin,goal,1.6);
+            var recovery = new GroundTrack(track);
+            double endRadius = goal == GateGround ? 3.6 : goal == DoorFoot ? 3.3 : 6.2;
+            var prediction = new MotionPrior(goal, endRadius, groundPace);
             bool aligned = false, carry = false;
             Shots?.Stage(goal == DoorFoot ? "main-road" : "straight-run");
             try
@@ -179,19 +181,21 @@ internal sealed partial class SeatNavigation
                     _ct.ThrowIfCancellationRequested();
                     string? pace = aligned ? _routeMap?.Pace(goal,best) : null;
                     await HoldPacedAsync(movement,goal,"W",null,pace is "sprint" or "dash");
-                    var sample = await ReadPositionAsync(false,movement,goal);
+                    var sample = await ReadPositionAsync(false,movement,goal, prediction: prediction);
                     double left = sample.Point.DistanceTo(goal);
                     Shots?.Pose(sample.Point,sample.Arrow,left,movement.Keys);
                     // Emergency release takes priority over an arrival, a
                     // straight hold, a pace transition and a progress retry.
-                    var track = _routeMap?.ActiveSegment ?? new RouteSegment(origin,goal,1.6);
-                    if (BrakeForHeading(sample.Arrow,bearing) || track.Offset(sample.Point) > 4.5)
+                    if (sample.Motion == SeatMotion.Normal && (BrakeForHeading(sample.Arrow,bearing) ||
+                        track.Offset(sample.Point) > 4.5 || recovery.NeedsCorrection(sample.Point,Environment.TickCount64)))
                     {
-                        StopForHeading(movement);
+                        await CorrectGroundAsync(recovery,movement);
                         break;
                     }
                     if (sample.Motion != SeatMotion.Normal) break;
-                    if (left <= (goal == GateGround ? 3.6 : goal == DoorFoot ? 3.3 : 6.2))
+                    if (left > endRadius && await BrakeAsync(prediction, sample, movement, goal, endRadius))
+                        return; // The regular approach resumes on a new fix.
+                    if (left <= endRadius)
                     {
                         if (goal == DoorFoot && movement.Moving && sample.Arrow is double roadAxis &&
                             CanAccelerate(roadAxis,bearing))
@@ -229,13 +233,6 @@ internal sealed partial class SeatNavigation
                         Shots?.Stage("straight-resume");
                         continue;
                     }
-                    if (returnWatch.Expired(track,sample.Point,Environment.TickCount64))
-                    {
-                        movement.Stop();
-                        Shots?.Stage("straight-line-retry");
-                        Overlay?.Log("偏离导航线 5 秒，重新对准直路");
-                        break;
-                    }
                     if (left > best+1.5) break;
                     if (left < best-.5) { best=left; progress=Environment.TickCount64; }
                     if (last.DistanceTo(sample.Point)<1.6) continue;
@@ -261,7 +258,7 @@ internal sealed partial class SeatNavigation
 
     // Align once on verified ground. The straight itself is W only.
     // Landing, shot evidence and the final short approach still use the original target.
-    private async Task StraightApproachAsync(SeatMovement movement, WorldPoint goal, bool stairs, int attempt = 0)
+    private async Task StraightApproachAsync(SeatMovement movement, WorldPoint goal, bool stairs)
     {
         movement.Stop();
         _bearing.Reset();
@@ -270,8 +267,15 @@ internal sealed partial class SeatNavigation
             throw new NavigationFailure("直行起点不在地面");
         var origin = start.Point;
         var foot = stairs ? EastStairTurn : new WorldPoint(2787,9452);
+        var track = new GroundTrack(new(foot, goal, 1.6));
+        var prediction = new MotionPrior(goal, stairs ? 1.6 : 2.45, groundPace);
         if (origin.DistanceTo(foot) > (stairs ? 3.3 : 4))
-            throw new NavigationFailure("直行起点偏离已复核区域");
+        {
+            origin = await CorrectGroundAsync(track, movement);
+            if (origin.DistanceTo(goal) <= (stairs ? 1.6 : 2.45)) return;
+            await FaceAsync(goal);
+            initial = _bearing.Forward ?? TargetHeading(origin,goal);
+        }
         double axis = initial;
         double straight = stairs ? 130 : TargetHeading(origin,goal);
         {
@@ -337,23 +341,28 @@ internal sealed partial class SeatNavigation
                 _ct.ThrowIfCancellationRequested();
                 bool fast = _routeMap?.Pace(goal,best) is null or "sprint";
                 await HoldPacedAsync(movement,goal,"W", null, fast && stairs && aligned >= 1 && best > 7 && last.X + last.Y <= 12100.1);
-                var sample = await ReadPositionAsync(false, movement, goal, 1.25);
+                var sample = await ReadPositionAsync(false, movement, goal, 1.25, prediction: prediction);
                 var here = sample.Point;
                 double distance = here.DistanceTo(goal);
                 Shots?.Pose(here, sample.Arrow, distance, movement.Keys);
-                if (BrakeForHeading(sample.Arrow,straight))
+                bool outside = stairs ? here.Y < 9436.5 || here.Y > 9450.5 || Math.Abs(here.X + here.Y - 12099.0) > 4.5
+                    : here.Y > 9466.5 || here.Y < 9449.5;
+                if (sample.Motion == SeatMotion.Normal && (BrakeForHeading(sample.Arrow,straight) || outside ||
+                    distance > best + 2.6 || Environment.TickCount64 - progress > 1600 ||
+                    track.NeedsCorrection(here,Environment.TickCount64)))
                 {
-                    StopForHeading(movement);
-                    await Task.Delay(230,_ct);
-                    var fresh = await ReadPositionAsync(true,checkpoint:true);
-                    if (attempt != 0 || fresh.Motion != SeatMotion.Normal ||
-                        fresh.Point.DistanceTo(foot) > (stairs ? 3.3 : 4))
-                        throw new NavigationFailure("直行严重偏航，重新定位后不在起点",stuck:true);
-                    await StraightApproachAsync(movement,goal,stairs,attempt+1);
-                    return;
+                    last = await CorrectGroundAsync(track,movement);
+                    best = last.DistanceTo(goal);
+                    if (best <= (stairs ? 1.6 : 2.45)) break;
+                    await FaceAsync(goal);
+                    straight = TargetHeading(last,goal);
+                    aligned = 0;
+                    progress = Environment.TickCount64;
+                    continue;
                 }
                 if (sample.Motion == SeatMotion.Climbing || sample.Motion == SeatMotion.Flying)
                     throw new NavigationFailure("直行路段出现攀爬或飞行");
+                if (await BrakeAsync(prediction, sample, movement, goal, stairs ? 1.6 : 2.45)) break;
                 if (GuardedSolo && stairs && CurrentShield is { } shield &&
                     shield.Needed(Environment.TickCount64, 9000))
                 {
@@ -367,10 +376,6 @@ internal sealed partial class SeatNavigation
                 if (!stairs && distance <= 3.25 && here.X >= goal.X - 3.1) break;
                 if (distance <= (stairs ? 1.6 : 2.45) || (stairs ? here.X >= 2661.6 || here.Y <= 9439.6 : here.X >= goal.X - 1.5)) break;
                 if (distance < best - .45) { best = distance; progress = Environment.TickCount64; }
-                if (distance > best + 2.6 || Environment.TickCount64 - progress > 1600 ||
-                    stairs && (here.Y < 9436.5 || here.Y > 9450.5 || Math.Abs(here.X + here.Y - 12099.0) > 4.5) ||
-                    !stairs && (here.Y > 9466.5 || here.Y < 9449.5))
-                    throw new NavigationFailure("直行偏离走廊，停止前进");
                 if (last.DistanceTo(here) < 1.9 || sample.Arrow is not double actual) continue;
                 var travel = TargetHeading(last, here);
                 last = here;
@@ -409,7 +414,14 @@ internal sealed partial class SeatNavigation
         var last = start;
         double direction = TargetHeading(start, DoorCenter);
         double trim = SeatVision.AngleDifference(direction, axis);
-        if (Math.Abs(trim) > 46) throw new NavigationFailure("门前偏离主路");
+        var track = new GroundTrack(new(start, DoorCenter, 1.4));
+        if (Math.Abs(trim) > 46)
+        {
+            movement.Stop();
+            _bearing.Reset();
+            await FaceAsync(DoorCenter);
+            trim = 0;
+        }
         if (Math.Abs(trim) > 4)
         {
             _game.Move((int)Math.Round(trim * 8.8), 0);
@@ -426,20 +438,27 @@ internal sealed partial class SeatNavigation
                 var pose = await ReadPositionAsync(false, movement, goal, 1.5);
                 var here = pose.Point;
                 Shots?.Pose(here, pose.Arrow, here.DistanceTo(goal), movement.Keys);
-                if (BrakeForHeading(pose.Arrow,inside ? insideBearing : direction))
+                bool doorway = !inside && here.X is >= 2664.2 and <= 2667.4 && here.Y is >= 9455 and <= 9459.1;
+                bool outside = here.X < 2663.5 || here.X > 2678 ||
+                    here.Y > 9470 || here.Y < 9437 || here.Y < 9454 && here.X >= 2668;
+                if (pose.Motion == SeatMotion.Normal && !doorway && (outside ||
+                    BrakeForHeading(pose.Arrow,inside ? insideBearing : direction) ||
+                    track.NeedsCorrection(here,Environment.TickCount64)))
                 {
-                    StopForHeading(movement);
-                    await Task.Delay(230,_ct);
-                    await ReadPositionAsync(true,checkpoint:true);
-                    throw new NavigationFailure("门口严重偏航，重新定位后退出穿门",stuck:true);
+                    last = await CorrectGroundAsync(track,movement);
+                    var aim = inside ? goal : DoorCenter;
+                    if (last.DistanceTo(aim) > 1.3) await FaceAsync(aim);
+                    if (inside) insideBearing = TargetHeading(last,aim);
+                    else direction = TargetHeading(last,aim);
+                    sprint = false;
+                    continue;
                 }
-                if (pose.Motion != SeatMotion.Normal || here.X < 2663.5 || here.X > 2678 ||
-                    here.Y > 9470 || here.Y < 9437 || here.Y < 9454 && here.X >= 2668)
-                    throw new NavigationFailure("门口偏离通道");
+                if (pose.Motion != SeatMotion.Normal) throw new NavigationFailure("门口未确认稳定地面");
                 if (inside && here.Y <= 9445) return;
-                if (!inside && here.X is >= 2664.2 and <= 2667.4 && here.Y is >= 9455 and <= 9459.1)
+                if (doorway)
                 {
                     inside = true;
+                    track = new GroundTrack(new(here,goal,1.4));
                     Overlay?.Log("已上平台，转向门内直道");
                     Shots?.Stage("door-inside");
                     var facing = pose.Arrow ?? axis;
@@ -1110,7 +1129,8 @@ internal sealed partial class SeatNavigation
             _ct.ThrowIfCancellationRequested();
             if (i > 0) await Task.Delay(145, _ct);
             using var frame = GameVision.CaptureIfAvailable(_game, true);
-            if (frame == null || !SnowUnderRack(frame)) return;
+            if (frame == null) throw new NavigationFailure("木架落点画面不可用，未确认上架");
+            if (!SnowUnderRack(frame)) return;
         }
         throw new NavigationFailure("木架下方连续出现积雪，未确认上架，停止绕行");
     }

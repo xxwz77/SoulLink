@@ -99,7 +99,7 @@ internal static partial class DesktopPlugins
     }
     private sealed record ActivePlugin(Bundle Bundle, object Session);
 
-    private enum AutoUpdateSource { Poll, RepositoryEvent }
+    private enum AutoUpdateSource { Poll, RepositoryEvent, Startup }
 
     private sealed class AutoUpdateSchedule
     {
@@ -161,6 +161,7 @@ internal static partial class DesktopPlugins
     private static object? lastReconciledSession;
     private static readonly ConditionalWeakTable<object, AutoUpdateSchedule> autoUpdateSchedules = new();
     private static int reconcileQueued;
+    private static int startupUpdateWaiters;
     private static bool started;
     private static volatile bool stopping;
     internal static bool IsReplacing => FindSlot(MojanId)!.Replacing;
@@ -315,6 +316,65 @@ internal static partial class DesktopPlugins
     internal static bool IsAutoUpdateSelected(string id) => App.Config.Settings.AutoUpdateDesktopModules &&
         (App.Config.Settings.AutoUpdateDesktopModuleIds?.Contains(id, StringComparer.Ordinal) ?? true);
 
+    internal static async Task UpdateSelectedAtStartupAsync(CancellationToken ct)
+    {
+        if (!started || stopping || !HasSelectedAutoUpdates()) return;
+        ct.ThrowIfCancellationRequested();
+        startupUpdateWaiters++;
+        try
+        {
+            // A hand-off that has already started must finish or roll back on the WPF dispatcher.
+            await UpdateSelectedAtStartupCoreAsync(ct).WaitAsync(ct);
+            ct.ThrowIfCancellationRequested();
+        }
+        finally
+        {
+            if (--startupUpdateWaiters == 0) AccountChanged();
+        }
+    }
+
+    private static bool HasSelectedAutoUpdates() => App.Config.Settings.AutoUpdateDesktopModules &&
+        Slots.Any(slot => IsAutoUpdateSelected(slot.Id) && slot.HasInstalledModule);
+
+    private static async Task UpdateSelectedAtStartupCoreAsync(CancellationToken ct)
+    {
+        try
+        {
+            if (RemoteLink.DesktopPluginSession == null)
+            {
+                // Give an asynchronous saved sign-in a short head start. Later sign-ins use normal reconciliation.
+                using var accountWait = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                accountWait.CancelAfter(TimeSpan.FromSeconds(2));
+                var ready = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+                void OnAccountChanged()
+                {
+                    if (RemoteLink.DesktopPluginSession != null) ready.TrySetResult();
+                }
+                RemoteLink.Changed += OnAccountChanged;
+                try
+                {
+                    OnAccountChanged();
+                    await ready.Task.WaitAsync(accountWait.Token);
+                }
+                catch (OperationCanceledException) when (accountWait.IsCancellationRequested) { return; }
+                finally { RemoteLink.Changed -= OnAccountChanged; }
+            }
+
+            await Changes.WaitAsync(ct);
+            bool notify = false;
+            try
+            {
+                if (stopping || RemoteLink.DesktopPluginSession is not { } session || !HasSelectedAutoUpdates()) return;
+                if (!ReferenceEquals(lastReconciledSession, session) && await ReconcileSlotsAsync(session))
+                    NotifyChanged();
+                notify = await CheckForAutoUpdatesAsync(session, ct, startup: true);
+            }
+            finally { ReleaseChange(notify); }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { App.AppendErrorLog("DesktopPlugins.StartupUpdate", ex); }
+    }
+
     private static async Task ReconcileAccountAsync()
     {
         if (stopping) return;
@@ -325,49 +385,69 @@ internal static partial class DesktopPlugins
         {
             if (stopping) return;
             var session = RemoteLink.DesktopPluginSession;
-            notify = !ReferenceEquals(lastReconciledSession, session);
-            lastReconciledSession = session;
-            if (session == null) catalog = null;
-            foreach (var slot in Slots)
-            {
-                var before = slot.ObservedState;
-                try { await slot.ReconcileAsync(session); }
-                catch (Exception ex) { slot.ReportFailure(ex); }
-                notify |= before != slot.ObservedState;
-            }
-            if (session != null) notify |= await CheckForAutoUpdatesAsync(session);
+            // Make installed modules available while repository I/O is still in progress.
+            if (await ReconcileSlotsAsync(session)) NotifyChanged();
+            if (session != null && startupUpdateWaiters == 0)
+                notify = await CheckForAutoUpdatesAsync(session);
         }
         finally { ReleaseChange(notify); }
     }
 
-    private static async Task<bool> CheckForAutoUpdatesAsync(object session)
+    private static async Task<bool> ReconcileSlotsAsync(object? session)
     {
-        if (!App.Config.Settings.AutoUpdateDesktopModules || !IsCurrentSession(session)
-            || autoUpdateSchedules.GetValue(session, static _ => new()).BeginCheck(Environment.TickCount64) is not { } source)
-            return false;
+        bool notify = !ReferenceEquals(lastReconciledSession, session);
+        lastReconciledSession = session;
+        if (session == null) catalog = null;
+        foreach (var slot in Slots)
+        {
+            var before = slot.ObservedState;
+            try { await slot.ReconcileAsync(session); }
+            catch (Exception ex) { slot.ReportFailure(ex); }
+            notify |= before != slot.ObservedState;
+        }
+        return notify;
+    }
 
+    private static async Task<bool> CheckForAutoUpdatesAsync(object session, CancellationToken ct = default,
+        bool startup = false)
+    {
+        if (!App.Config.Settings.AutoUpdateDesktopModules || !IsCurrentSession(session)) return false;
         var installed = Slots.Where(slot => slot.HasInstalledModule && IsAutoUpdateSelected(slot.Id)).ToArray();
         if (installed.Length == 0) return false;
+        ct.ThrowIfCancellationRequested();
+        var schedule = autoUpdateSchedules.GetValue(session, static _ => new());
+        if (schedule.BeginCheck(Environment.TickCount64) is not { } source) return false;
+        if (startup) source = AutoUpdateSource.Startup;
 
-        await RefreshCatalogAsync(session, CancellationToken.None);
-        if (!IsCurrentSession(session)) return false;
-        if (CurrentCatalog is not { Error: null } current)
+        try
         {
-            ApplicationLog.Write("app", $"[DesktopPlugins.AutoUpdate] source={source} catalog=unavailable selected={installed.Length}");
-            return true;
-        }
+            await RefreshCatalogAsync(session, ct);
+            ct.ThrowIfCancellationRequested();
+            if (!IsCurrentSession(session)) return false;
+            if (CurrentCatalog is not { Error: null } current)
+            {
+                ApplicationLog.Write("app", $"[DesktopPlugins.AutoUpdate] source={source} catalog=unavailable selected={installed.Length}");
+                return true;
+            }
 
-        int failures = 0;
-        foreach (var slot in installed)
-        {
-            if (!IsCurrentSession(session)) break;
-            if (!IsAutoUpdateSelected(slot.Id)) continue;
-            if (!current.Repository.Published.TryGetValue(slot.Id, out var offer)) continue;
-            try { await slot.AutoUpdateAsync(offer, session); }
-            catch (Exception ex) { failures++; slot.ReportFailure(ex); }
+            int failures = 0;
+            foreach (var slot in installed)
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!IsCurrentSession(session)) break;
+                if (!IsAutoUpdateSelected(slot.Id)) continue;
+                if (!current.Repository.Published.TryGetValue(slot.Id, out var offer)) continue;
+                try { await slot.AutoUpdateAsync(offer, session, ct); }
+                catch (Exception ex) when (!ct.IsCancellationRequested) { failures++; slot.ReportFailure(ex); }
+            }
+            if (IsCurrentSession(session))
+                ApplicationLog.Write("app", $"[DesktopPlugins.AutoUpdate] source={source} catalog=checked selected={installed.Length} errors={failures}");
         }
-        if (IsCurrentSession(session))
-            ApplicationLog.Write("app", $"[DesktopPlugins.AutoUpdate] source={source} catalog=checked selected={installed.Length} errors={failures}");
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Leave the repository eligible for the next regular check.
+            schedule.ResetPoll();
+        }
         return true;
     }
 
@@ -811,7 +891,7 @@ internal static partial class DesktopPlugins
             }
         }
 
-        internal async Task AutoUpdateAsync(Offer offer, object session)
+        internal async Task AutoUpdateAsync(Offer offer, object session, CancellationToken cancellationToken)
         {
             var settings = ReadState();
             var current = settings.Pending ?? settings.Installed;
@@ -819,11 +899,11 @@ internal static partial class DesktopPlugins
                 || !IsCompatible(offer) || failedAutoUpdate == offer || settings.SkippedAutoVersion == offer.Version
                 || Version.Parse(current.Version) >= Version.Parse(offer.Version)) return;
 
-            await DownloadAndInstallAsync(settings, offer, preview: null, session, CancellationToken.None);
+            await DownloadAndInstallAsync(settings, offer, preview: null, session, cancellationToken, automatic: true);
         }
 
         private async Task DownloadAndInstallAsync(Settings settings, Offer offer, BundledOffer? preview,
-            object session, CancellationToken cancellationToken)
+            object session, CancellationToken cancellationToken, bool automatic = false)
         {
             if (!IsCompatible(offer))
                 throw new InvalidOperationException($"此插件需要 SoulLink {offer.MinimumHostVersion} 或更高版本。");
@@ -833,7 +913,14 @@ internal static partial class DesktopPlugins
             if (current != null && Version.Parse(current.Version) >= Version.Parse(offer.Version)) return;
             ValidateAuthorForInstall(offer, settings);
             await DownloadAsync(offer, preview, cancellationToken);
-            if (!IsCurrentSession(session)) throw LoginRequired();
+            if (cancellationToken.IsCancellationRequested || !IsCurrentSession(session) || automatic && !IsAutoUpdateSelected(Id))
+            {
+                try { RemoveUnusedBundles(); }
+                catch (Exception ex) { App.AppendErrorLog("DesktopPlugins.UpdateCleanup", ex); }
+                cancellationToken.ThrowIfCancellationRequested();
+                if (!IsCurrentSession(session)) throw LoginRequired();
+                return;
+            }
             await InstallAsync(settings, offer, settings.AllowsOffline ? OfflineActivation : session);
         }
 
@@ -1549,7 +1636,7 @@ internal static partial class DesktopPlugins
             throw new InvalidDataException("插件发布签名验证失败。");
         if (item.IsCommunity || item.Category != null || item.Description != null || item.PresentationSignature != null)
         {
-            if (item.Category is not ("soullink" or "official-data" or "bgi" or "communications") ||
+            if (item.Category is not ("soullink" or "official-data" or "bgi" or "executor" or "communications") ||
                 item.Description is not { Length: > 0 and <= 240 } || item.Description.Any(char.IsControl) ||
                 item.PresentationSignature is not { Length: 88 } ||
                 !Convert.TryFromBase64String(item.PresentationSignature, signature, out written) || written != signature.Length ||
@@ -1558,7 +1645,8 @@ internal static partial class DesktopPlugins
                 throw new InvalidDataException("模块展示信息或签名无效。");
         }
         bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
-        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId or "game-automation";
+        bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id
+            or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId or "game-automation" or "gathering" or "executor-maps" or "coop-pots";
         if (item.Id == BgiTaskEditId && (!item.IsOfficial || item.Category != "bgi"))
             throw new InvalidDataException("BGI 任务编辑需要带展示签名的官方 BGI 功能拓展。");
         if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink"))

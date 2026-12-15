@@ -13,7 +13,7 @@ namespace SoulLink.Services;
 #if COOP_DOGFOOD_MODULE
 // Share the exact session, installation and configuration guards with the installed
 // launcher. The module needs the authenticated process receipt before the gate opens.
-internal sealed class TrackedGroupLaunch(Action<int, string, DateTimeOffset, FlowBgiRunReceipt> record)
+internal sealed class TrackedGroupLaunch(Func<int, string, DateTimeOffset, FlowBgiRunReceipt, bool> record)
 {
 #else
 internal interface IBetterGiGroupLaunchHost
@@ -178,8 +178,6 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                         .ConfigureAwait(false)
                     : await SystemLauncher.LaunchQuickActionAsync(session.Id, sid, false, fullExe, arguments, root, ct, owns)
                         .ConfigureAwait(false);
-                if (launched.Ok && launched.BgiForegroundConfirmed != true)
-                    return Fail("BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。");
 #elif COOP_STANDALONE_CLIENT
                 var launched = await Task.Run(() =>
                     SystemLauncher.LaunchCurrentSessionBgi(session.Id, sid, fullExe, arguments, root, owns, ct), ct);
@@ -188,6 +186,20 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                     arguments, root, ct, owns, false, ProgramLaunchMode.ChildProcess);
 #endif
                 launchMs = elapsed.ElapsedMilliseconds - began;
+#if COOP_DOGFOOD_MODULE
+                if (launched.Pid > 0)
+                {
+                    phase = "process_receipt";
+                    if (CoopHostLaunchReceipt.Verify(launched, session.Id, sid, fullExe, requestedAt, owns) is not { } started)
+                        return Fail("无法核实本次启动的 BetterGI 进程，未登记后续任务。");
+                    if (!record(session.Id, sid, requestedAt, new(fullExe, groupName, false, launched.Pid, started,
+                        baseline.Day, baseline.Offset, baseline.Identity, baseline.Fingerprint)))
+                        return Fail("BetterGI 已启动，但未能核实本车配置组归属，未登记后续任务。");
+                    phase = launched.Ok && launched.BgiForegroundConfirmed == true ? "launch_receipt" : "foreground_unconfirmed";
+                    return Result(true);
+                }
+                if (launched.Ok) return Fail("未收到本次 BetterGI 进程标识，未登记后续任务。");
+#endif
                 if (!launched.Ok)
                     return Fail(launched.Message switch
                     {
@@ -198,18 +210,6 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                         "未收到角色代理的 BetterGI 前台确认，请查看目标会话。" => "未收到角色代理的 BetterGI 前台确认。",
                         _ => "启动请求未收到成功回执，请核对该会话同时间段的代理日志。"
                     });
-#if COOP_DOGFOOD_MODULE
-                phase = "process_receipt";
-                using var process = Process.GetProcessById(launched.Pid);
-                var identity = BrokerSecurity.InspectProcess(launched.Pid);
-                var started = process.StartTime.ToUniversalTime();
-                if (identity.SessionId != session.Id || identity.Sid != sid || started < requestedAt.UtcDateTime ||
-                    !string.Equals(process.MainModule?.FileName, fullExe, StringComparison.OrdinalIgnoreCase) || process.HasExited)
-                    return Fail("无法核实本次启动的 BetterGI 进程，未登记后续任务。");
-                record(session.Id, sid, requestedAt, new(fullExe, groupName, false, launched.Pid, started,
-                    baseline.Day, baseline.Offset, baseline.Identity, baseline.Fingerprint));
-                phase = "launch_receipt";
-#endif
                 return Result(true);
             }
             finally { gate.Release(); }

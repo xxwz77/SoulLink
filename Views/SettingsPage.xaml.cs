@@ -279,6 +279,13 @@ namespace SoulLink.Views
             RemoteCheck.IsChecked = App.Config.Settings.AllowRemoteInvoke;
             FallbackCheck.IsChecked = App.Config.Settings.AllowCurrentSessionFallback;
             OnlyAutomationCheck.IsChecked = App.Config.Settings.OnlyAutomationAccounts;
+            if (!_startupUpdateSaving)
+            {
+                var startup = App.Config.Settings;
+                StartupUpdateCheck.IsChecked = startup.CheckUpdatesBeforeAutoConnect;
+                StartupUpdateTimeoutBox.Text = startup.StartupUpdateTimeoutSeconds.ToString(CultureInfo.InvariantCulture);
+                StartupRdpSpacingBox.Text = startup.StartupRdpSpacingSeconds.ToString(CultureInfo.InvariantCulture);
+            }
             ConfigPathText.Text = ConfigStore.ConfigPath;
             ShowDataDirInfo();
 
@@ -1179,6 +1186,68 @@ namespace SoulLink.Views
         // ── 开机自启 ────────────────────────────────────────────────────────
 
         private bool _autoStartBusy;
+        private bool _startupUpdateSaving;
+
+        private async void StartupUpdateSave_Click(object sender, RoutedEventArgs e)
+        {
+            if (_loading || _autoStartBusy || _startupUpdateSaving) return;
+            var config = App.Config;
+            var settings = config.Settings;
+            var previous = (settings.CheckUpdatesBeforeAutoConnect, settings.StartupUpdateTimeoutSeconds, settings.StartupRdpSpacingSeconds);
+            bool enabled = StartupUpdateCheck.IsChecked == true;
+            int timeout = previous.StartupUpdateTimeoutSeconds;
+            int spacing = previous.StartupRdpSpacingSeconds;
+            if (enabled && (!TryReadStartupSeconds(StartupUpdateTimeoutBox, AppSettings.MinimumStartupUpdateTimeoutSeconds,
+                    AppSettings.MaximumStartupUpdateTimeoutSeconds, "更新检查限时", out timeout) ||
+                !TryReadStartupSeconds(StartupRdpSpacingBox, AppSettings.MinimumStartupRdpSpacingSeconds,
+                    AppSettings.MaximumStartupRdpSpacingSeconds, "RDP 启动间隔", out spacing))) return;
+
+            _startupUpdateSaving = true;
+            try
+            {
+                if (previous != (enabled, timeout, spacing))
+                {
+                    StartupUpdateStatus.Text = "正在保存自启更新设置…";
+                    (settings.CheckUpdatesBeforeAutoConnect, settings.StartupUpdateTimeoutSeconds, settings.StartupRdpSpacingSeconds) =
+                        (enabled, timeout, spacing);
+                    try { await ConfigStore.SaveConfirmedAsync(config); }
+                    catch (Exception error)
+                    {
+                        (settings.CheckUpdatesBeforeAutoConnect, settings.StartupUpdateTimeoutSeconds, settings.StartupRdpSpacingSeconds) = previous;
+                        App.AppendErrorLog("StartupUpdatePreference", error);
+                        StartupUpdateStatus.Text = "未能保存自启更新设置。请检查配置目录权限后重试。";
+                        return;
+                    }
+                }
+
+                if (!ReferenceEquals(config, App.Config)) return;
+                if (!enabled)
+                {
+                    StartupUpdateStatus.Text = "已关闭自启动时优先检查更新。";
+                    return;
+                }
+
+                StartupUpdateStatus.Text = "正在核对登录计划任务…";
+                var marker = await AutoStart.EnsureLoginTaskMarkerAsync(Environment.ProcessPath ?? "");
+                if (!ReferenceEquals(config, App.Config)) return;
+                StartupUpdateStatus.Text = marker switch
+                {
+                    AutoStart.MarkerStatus.Current or AutoStart.MarkerStatus.Updated => "已保存。下次开机自启时生效。",
+                    AutoStart.MarkerStatus.Disabled => "已保存。启用开机自启后生效。",
+                    _ => "已保存。未能更新现有登录任务，请核对启动账户后重新启用开机自启。",
+                };
+            }
+            finally { _startupUpdateSaving = false; }
+        }
+
+        private bool TryReadStartupSeconds(TextBox input, int minimum, int maximum, string label, out int seconds)
+        {
+            if (int.TryParse(input.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out seconds) &&
+                seconds >= minimum && seconds <= maximum) return true;
+            StartupUpdateStatus.Text = $"{label}请输入 {minimum} 到 {maximum} 秒之间的整数。";
+            input.Focus();
+            return false;
+        }
 
         /// <summary>填充启动账户与自动连接列表，并回显当前自启状态。</summary>
         private async Task RefreshAutoStartAsync()
@@ -1342,7 +1411,7 @@ namespace SoulLink.Views
 
         private async void AutoStart_Click(object sender, RoutedEventArgs e)
         {
-            if (_autoStartBusy) return;
+            if (_autoStartBusy || _startupUpdateSaving) return;
             _autoStartBusy = true;
             try
             {

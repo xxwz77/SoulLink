@@ -63,13 +63,19 @@ internal static partial class DesktopPlugins
 
             stage = "install";
             await Changes.WaitAsync(lifetime);
+            PluginSlot? slot = null;
             try
             {
                 if (!IsCurrentSession(session)) return;
-                var slot = FindSlot(delivery.Id) ?? throw new InvalidOperationException("请先在模块仓库安装并启用此模块。");
+                slot = FindSlot(delivery.Id) ??
+                    InstalledModules.GetOrAdd(delivery.Id, new PluginSlot(new(delivery.Id, delivery.Name)));
                 outcome = await slot.StageDevModuleUpdateAsync(delivery, bytes, session);
             }
-            finally { ReleaseChange(outcome is not null); }
+            finally
+            {
+                if (slot is { IsGeneric: true, HasInstalledModule: false }) InstalledModules.TryRemove(delivery.Id, out _);
+                ReleaseChange(outcome is not null);
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex)
@@ -109,11 +115,19 @@ internal static partial class DesktopPlugins
         internal async Task<string?> StageDevModuleUpdateAsync(Offer offer, byte[] bytes, object session)
         {
             var settings = DiscardExpiredLocalUpdate(ReadState());
-            if (settings is not { Enabled: true, Installed: { IsOfficial: true, AuthorIdentity: { } author } existing })
-                throw new InvalidOperationException("本地热更新仅支持已启用、作者已核实的官方模块。");
-            if (settings.Pending != null || Version.Parse(offer.Version) <= Version.Parse(existing.Version))
-                throw new InvalidOperationException("已有待切换版本，或候选版本未递增。");
-            CommunityModulePackage.RequireAuthorContinuity(author, offer.AuthorIdentity);
+            if (settings.Installed is { } existing)
+            {
+                if (!settings.Enabled || !existing.IsOfficial || existing.AuthorIdentity is not { } author)
+                    throw new InvalidOperationException("本地热更新仅支持已启用、作者已核实的官方模块。");
+                if (settings.Pending != null || Version.Parse(offer.Version) <= Version.Parse(existing.Version))
+                    throw new InvalidOperationException("已有待切换版本，或候选版本未递增。");
+                CommunityModulePackage.RequireAuthorContinuity(author, offer.AuthorIdentity);
+            }
+            else if (File.Exists(SettingsPath))
+            {
+                throw new InvalidOperationException("本地首装需要未配置的模块。");
+            }
+
             ValidateAuthorForInstall(offer, settings);
             if (!IsCurrentSession(session)) return null;
 
@@ -123,7 +137,7 @@ internal static partial class DesktopPlugins
                 if (!IsCurrentSession(session)) return null;
                 await InstallAsync(settings, offer, session, pendingLocalSession: session);
                 var result = DiscardExpiredLocalUpdate(ReadState());
-                if (result.Installed == offer) return "installed";
+                if (result.Installed == offer && CurrentPlugin?.Bundle.Offer == offer) return "installed";
                 return result.Pending == offer ? "pending" : "failed";
             }
             finally { RemoveUnusedBundles(); }

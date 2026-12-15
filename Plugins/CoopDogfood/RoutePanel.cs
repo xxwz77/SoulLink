@@ -37,6 +37,10 @@ internal sealed partial class RoutePanel : StackPanel
     private readonly CheckBox saveScreenshots = new() { Content = "保存截图", Margin = new(0, 5, 10, 0), IsEnabled = false };
     private readonly TextBlock screenshotHint = Label(ScreenshotHelp);
     private readonly StackPanel screenshotOptions = new();
+    private readonly WrapPanel fileOptions = new();
+    private readonly TextBlock fileName = Label("");
+    private readonly Button useBuiltIn = ButtonFor("使用内置路线");
+    private string? routeFile;
     private readonly CheckBox[] routes;
     private string[] singlePlan, teamPlan;
     private bool Single => page == Page.Solo;
@@ -79,7 +83,16 @@ internal sealed partial class RoutePanel : StackPanel
         if (preferenceDirectory == null || role == null) return null;
         string key = System.Text.Json.JsonSerializer.Serialize(new[] { role.Id, role.Session, role.Uid });
         string hash = Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(key)));
-        return Path.Combine(preferenceDirectory, hash + (guest ? ".seat.json" : ".pots.json"));
+        string legacy = Path.Combine(preferenceDirectory, hash + (guest ? ".seat.json" : ".pots.json"));
+        if (!Path.GetFileName(preferenceDirectory).Equals("coop-debug", StringComparison.OrdinalIgnoreCase)) return legacy;
+        var folder = ExecutorFiles.Folder(Path.GetDirectoryName(preferenceDirectory)!, guest ? "联机狗粮" : "联机罐子", "配置文件");
+        var path = Path.Combine(folder, hash + "-调试.json");
+        if (!File.Exists(path) && File.Exists(legacy))
+        {
+            ExecutorFiles.Local(preferenceDirectory);
+            ExecutorFiles.Write(path, ExecutorFiles.Read(legacy, 1024));
+        }
+        return path;
     }
 
     private sealed record DebugSelection(string[] Routes, bool Screenshots);
@@ -88,22 +101,22 @@ internal sealed partial class RoutePanel : StackPanel
     {
         singlePlan = [(string)routes[0].Tag];
         screenshotRequested = false;
-        if (PreferencePath() is { } path && File.Exists(path))
+        try
         {
-            try
+            if (PreferencePath() is { } path && File.Exists(path))
             {
                 if (new FileInfo(path).Length <= 1024 &&
-                    System.Text.Json.JsonSerializer.Deserialize<DebugSelection>(File.ReadAllBytes(path)) is { Routes: { } ids } saved &&
+                    System.Text.Json.JsonSerializer.Deserialize<DebugSelection>(ExecutorFiles.Read(path, 1024)) is { Routes: { } ids } saved &&
                     ids.All(id => routes.Any(r => (string)r.Tag == id)))
                 {
                     singlePlan = ids;
                     screenshotRequested = saved.Screenshots;
                 }
             }
-            catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException)
-            {
-                ApplicationLog.Write("app", $"feature=coop_dogfood task=debug_selection read={error.GetType().Name}");
-            }
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Text.Json.JsonException or InvalidDataException)
+        {
+            ApplicationLog.Write("app", $"feature=coop_dogfood task=debug_selection read={error.GetType().Name}");
         }
         if (Single) SelectRoutes(singlePlan);
         saveScreenshots.IsChecked = screenshotRequested && saveScreenshots.IsEnabled;
@@ -111,17 +124,17 @@ internal sealed partial class RoutePanel : StackPanel
 
     private void SaveDebugSelection()
     {
-        if (!Single || Busy || PreferencePath() is not { } path) return;
+        if (!Single || Busy) return;
         singlePlan = Plan();
         if (saveScreenshots.IsEnabled) screenshotRequested = saveScreenshots.IsChecked == true;
         try
         {
-            Directory.CreateDirectory(preferenceDirectory!);
-            string temp = path + ".tmp";
-            File.WriteAllBytes(temp, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(new DebugSelection(singlePlan, screenshotRequested)));
-            File.Move(temp, path, true);
+            if (PreferencePath() is not { } path) return;
+            Directory.CreateDirectory(Path.GetDirectoryName(path)!);
+            ExecutorFiles.Write(path, System.Text.Json.JsonSerializer.SerializeToUtf8Bytes(
+                new DebugSelection(singlePlan, screenshotRequested), ExecutorFiles.Json), true);
         }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidDataException)
         {
             status.Text = "本次勾选已生效，无法保存到本地。";
             ApplicationLog.Write("app", $"feature=coop_dogfood task=debug_selection write={error.GetType().Name}");
@@ -174,7 +187,25 @@ internal sealed partial class RoutePanel : StackPanel
         form.Children.Add(routeSection);
         if (!guest) routeSection.Children.Add(Heading("执行路线"));
         routeSection.Children.Add(choices);
-        if (guest) routeSection.Children.Add(Label("按 2P → 3P → 4P 顺序核对占位终点，不申请联机、不等车。执行器 1.0.27 起各组从最后一个传送点出发。"));
+        if (!guest)
+        {
+            var select = ButtonFor("选择 BGI 路线");
+            select.Click += (_, _) =>
+            {
+                var dialog = new Microsoft.Win32.OpenFileDialog
+                {
+                    Title = "选择 BGI 地图追踪文件", Filter = "BGI 路线 (*.json)|*.json",
+                    CheckFileExists = true, Multiselect = false
+                };
+                if (dialog.ShowDialog(Window.GetWindow(this)) == true) SelectFile(dialog.FileName);
+            };
+            useBuiltIn.Click += (_, _) => SelectFile(null);
+            fileOptions.Children.Add(select);
+            fileOptions.Children.Add(useBuiltIn);
+            fileOptions.Children.Add(fileName);
+            routeSection.Children.Add(fileOptions);
+        }
+        if (guest) routeSection.Children.Add(Label("按 2P → 3P → 4P 顺序核对占位终点，不申请联机、不等车。每组仅执行最后一份终点路线。"));
         AutomationProperties.SetHelpText(saveScreenshots, ScreenshotHelp);
         screenshotOptions.Children.Add(saveScreenshots);
         screenshotOptions.Children.Add(screenshotHint);
@@ -242,6 +273,15 @@ internal sealed partial class RoutePanel : StackPanel
         Render();
     }
 
+    internal void SelectFile(string? path)
+    {
+        if (Busy || guest || !Single) return;
+        routeFile = path;
+        fileName.Text = Path.GetFileName(path) ?? "";
+        status.Text = "";
+        Render();
+    }
+
     internal void SetRole(RouteRole? current)
     {
         if (Busy) return;
@@ -249,6 +289,8 @@ internal sealed partial class RoutePanel : StackPanel
         role = current;
         if (changed)
         {
+            routeFile = null;
+            fileName.Text = "";
             status.Text = "";
             screenshotFolder = null;
             team.Text = current?.TeamName ?? "";
@@ -273,6 +315,14 @@ internal sealed partial class RoutePanel : StackPanel
         Render();
     }
 
+    private bool _maintenance;
+    internal void SetMaintenance(bool active)
+    {
+        if (_maintenance == active) return;
+        _maintenance = active;
+        if (!Busy && page == Page.Match) Render();
+    }
+
     private void Render()
     {
         bool available = role != null;
@@ -286,19 +336,22 @@ internal sealed partial class RoutePanel : StackPanel
         identity.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
         team.IsEnabled = avatar.IsEnabled = available;
         routeSection.Visibility = available && (configure || Single) ? Visibility.Visible : Visibility.Collapsed;
-        routeChoices.IsEnabled = Single || SelectedRoom == null;
+        fileOptions.Visibility = Single && !guest ? Visibility.Visible : Visibility.Collapsed;
+        useBuiltIn.IsEnabled = routeFile != null;
+        routeChoices.IsEnabled = Single ? routeFile == null : SelectedRoom == null;
         screenshotOptions.Visibility = Single ? Visibility.Visible : Visibility.Collapsed;
         start.Visibility = available && (matching || Single) && !Busy ? Visibility.Visible : Visibility.Collapsed;
         save.Visibility = available && configure && !Busy ? Visibility.Visible : Visibility.Collapsed;
         stop.Visibility = Busy ? Visibility.Visible : Visibility.Collapsed;
         start.Content = Single ? guest ? "开始占位调试" : "开始调试" : "手动上线";
         if (!Busy) stop.Content = Single ? "停止调试" : "手动下线";
-        start.IsEnabled = exitProbe.IsEnabled = available && !Busy && (matching || Single);
+        start.IsEnabled = exitProbe.IsEnabled = available && !Busy && (matching && !_maintenance || Single);
         save.IsEnabled = available && !Busy && configure;
         repeat.Visibility = exitProbe.Visibility = available && !Busy ? Visibility.Visible : Visibility.Collapsed;
         hint.Text = !available ? "请先在「联机狗粮 → 角色与配置组」为当前会话绑定唯一角色。"
             : guest ? "先退出已有联机，房主退回单人会让队员离开。世界权限统一设为「确认后可加入」。"
-            : Single ? "仅调试当前会话。07 需要万叶。"
+            : Single ? routeFile == null ? "仅调试当前会话，可选择内置或本地 BGI 路线，按路线顺序匹配队内可用角色。"
+                : "使用当前出战角色。每次开始时重新读取文件，运行中修改下次生效。仅支持已有地图和可识别的动作，单人模式不等联机同步。"
             : configure ? "队伍名与出战角色可分别留空，留空时跳过对应步骤。所有联机队伍至少需要一名万叶。"
             : "所有联机队伍至少需要一名万叶。";
     }
@@ -310,14 +363,35 @@ internal sealed partial class RoutePanel : StackPanel
     private async Task RunAsync(bool exitOnly = false, int rounds = 1)
     {
         bool single = Single;
+        if (!single && _maintenance) return;
         if (role is not { } selected || page is Page.Rooms or Page.Configuration || (single ? Run : Match) is not { } execute) return;
         var plan = exitOnly ? Array.Empty<string>() : Plan();
         var jobs = Jobs(selected, plan, single, exitOnly);
+        if (single && !guest && !exitOnly && routeFile is string path)
+        {
+            try
+            {
+                using var input = File.OpenRead(path);
+                if (input.Length is <= 0 or > Job.FileLimit)
+                {
+                    status.Text = "请选择非空且不超过 4 MB 的 BGI 路线文件。";
+                    return;
+                }
+                var bytes = new byte[(int)input.Length];
+                input.ReadExactly(bytes);
+                jobs[selected.Id] = jobs[selected.Id] with
+                    { Routes = ["BGI"], FileRoute = bytes, Avatar = "", TeamName = "" };
+            }
+            catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+            {
+                status.Text = "无法读取 BGI 路线，请核对文件是否存在且可读。";
+                return;
+            }
+        }
         if (!single && !CheckPlan(jobs)) return;
         if (single ? !PotRoutes.ValidGroup(jobs) : !PotRoutes.ValidQueue(jobs))
         {
             status.Text = !exitOnly && plan.Length == 0 ? "请至少选择一条路线。" :
-                single && plan.Contains("07") && !jobs.Values.Any(j => j.Avatar == "万叶") ? "07 需要万叶，请核对出战角色或取消该路线。" :
                 single ? "请检查角色绑定和 UID。" : "请选择至少一条 07 至 10 路线。";
             return;
         }

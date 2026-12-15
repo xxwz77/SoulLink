@@ -142,12 +142,13 @@ internal sealed partial class CoopRoomSettingsApi
         return SendForOkAsync(session, PermissionsPath, new { ownerId, enabled }, ct);
     }
 
-    private async Task<T> ReadManagementAsync<T>(object session, string path, CancellationToken ct) where T : class
+    private async Task<T> ReadManagementAsync<T>(object session, string path, CancellationToken ct, object? post = null) where T : class
     {
         RequireCurrentSession(session);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
         deadline.CancelAfter(TimeSpan.FromSeconds(12));
-        using var request = Request(session, path, HttpMethod.Get);
+        using var request = Request(session, path, post == null ? HttpMethod.Get : HttpMethod.Post);
+        if (post != null) request.Content = JsonContent.Create(post);
         using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, deadline.Token)
             .ConfigureAwait(false);
         RequireCurrentSession(session);

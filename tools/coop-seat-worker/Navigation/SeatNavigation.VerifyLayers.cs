@@ -13,9 +13,9 @@ internal sealed partial class SeatNavigation
         var layer = SeatMapLayer.ScepterHall;
         var legs = routes.Select(route => SeatRoute.Read(route.Path, "万叶")).ToArray();
         var targets = legs.Select(leg => catalog.Resolve(leg[0].Point, false)).ToArray();
-        if (targets.Length != 2 || targets[0] != targets[1] || targets[0].Layer != layer ||
+        if (targets.Length != 1 || targets[0].Layer != layer ||
             catalog.Resolve(SeatTeleportCatalog.Statue, false).Layer != null)
-            throw new InvalidDataException("智障厅两段的锚点未绑定到同一地下图层。");
+            throw new InvalidDataException("智障厅终点路线的锚点未绑定到正确地下图层。");
 
         var target = targets[0];
         using var archive = ZipFile.OpenRead(Path.Combine(root, "Assets/Map/Teyvat", PotMinimapPatch.FileName));
@@ -104,7 +104,7 @@ internal sealed partial class SeatNavigation
     internal static bool VerifyLayeredMapFrames(string groundPath, string detailsPath, string undergroundPath)
     {
         var root = AppContext.BaseDirectory;
-        var route = new GuestScriptAssets(root).SoloRoutes(3).Single();
+        var route = new GuestScriptAssets(root).TestRoutes(3)[^1];
         var first = SeatRoute.Read(route.Path, "万叶")[0];
         var target = new SeatTeleportCatalog(root).Resolve(first.Point, false);
         using var vision = new GameTemplates(root);

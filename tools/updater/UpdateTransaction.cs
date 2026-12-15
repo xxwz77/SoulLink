@@ -25,8 +25,12 @@ internal sealed class UpdateTransaction(string root, string executable)
     private sealed record Journal(int Version, string Executable, Entry[] Files, string[] Directories);
     private sealed record Entry(string Path, string? OriginalHash, string UpdatedHash);
 
+    // Only restart unattended if no file was replaced or rollback completed.
+    internal bool CanRestartOriginal { get; private set; }
+
     internal void Apply(string? package, bool recoverOnly)
     {
+        CanRestartOriginal = false;
         string lockPath = Path.Combine(root, InstallLayout.LockName);
         RequireUnlinked(lockPath);
         using var installLock = new FileStream(lockPath, FileMode.OpenOrCreate,
@@ -40,6 +44,7 @@ internal sealed class UpdateTransaction(string root, string executable)
             TryClearWorkspace();
         }
         if (recoverOnly) return;
+        CanRestartOriginal = true;
         if (package == null || !File.Exists(package))
             throw new IOException("找不到已下载的更新包。");
         if (Directory.Exists(_directory) && !WorkspaceReadyForPreparation())
@@ -54,12 +59,13 @@ internal sealed class UpdateTransaction(string root, string executable)
             ApplicationLog.Write("updater", $"更新备份已完成，准备替换 {journal.Files.Length} 个文件。");
             try
             {
+                CanRestartOriginal = false;
                 ApplyFiles(journal);
                 Finish();
             }
             catch (Exception applyError)
             {
-                try { RollBack(journal); }
+                try { RollBack(journal); CanRestartOriginal = true; }
                 catch (Exception rollbackError)
                 {
                     ApplicationLog.Write("updater", "更新恢复中止，已保留原文件备份和事务。");

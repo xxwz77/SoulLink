@@ -366,6 +366,34 @@ namespace SoulLink.Services
                 if (pending.IsUnconfirmed && paths.TryGetValue(id, out var pendingPath))
                     completedPaths.Remove(pendingPath);
 
+            // Ordinary leaves race to finish a round. A dispatched task with
+            // a completion contact must keep its receipt until the continuation
+            // reaches a real output. WaitingActions includes unchosen alternatives.
+            if (completedPaths.Count != 0)
+            {
+                HashSet<string>? finished = null;
+                foreach (var gate in graph.Contacts)
+                {
+                    if (gate.Type != FlowNodeType.CondBgiTaskCompleted || !completedPaths.Contains(paths[gate.Id]) ||
+                        !flow.ActionResults.TryGetValue(gate.Get("task"), out var task) || !task.Ok || task.BgiRun == null)
+                        continue;
+                    if (finished == null)
+                    {
+                        finished = new HashSet<string>(StringComparer.Ordinal);
+                        for (int i = graph.Ordered.Count - 1; i >= 0; --i)
+                        {
+                            var node = graph.Ordered[i];
+                            if (!states.TryGetValue(node.Id, out var state) || !state.Output) continue;
+                            var targets = graph.Targets(node.Id);
+                            if (targets.Any(finished.Contains) || targets.Count == 0 && !node.IsContact)
+                                finished.Add(node.Id);
+                        }
+                    }
+                    if (states.TryGetValue(gate.Id, out var status) && status.Input && !finished.Contains(gate.Id))
+                        completedPaths.Remove(paths[gate.Id]);
+                }
+            }
+
             if (completedPaths.Count > 0)
             {
                 if (checkpoint != null) await checkpoint(new FlowActionResult { Ok = true, Message = "准备收尾" }).ConfigureAwait(false);

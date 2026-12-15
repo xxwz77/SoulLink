@@ -94,7 +94,8 @@ internal sealed partial class DebugShots : IDisposable
 
     public void Stage(string code)
     {
-        if (code.StartsWith("route-") || code.StartsWith("guest-route-")) { route = code; node = ""; }
+        if (code.StartsWith("route-", StringComparison.Ordinal) && code.Length == 8 && char.IsAsciiDigit(code[6]) ||
+            code == "route-file" || code.StartsWith("guest-route-", StringComparison.Ordinal)) { route = code; node = ""; }
         if (code.StartsWith("node-")) node = code;
         phase = code;
         force = true;
@@ -138,6 +139,15 @@ internal sealed partial class DebugShots : IDisposable
     internal void MarkJump(string tier)
     {
         name += "_jump-" + tier;
+        next = 0;
+    }
+
+    // Pair an actual key-release gap with the next available navigation
+    // frame. Delays inside combat scripts and teleports are not movement gaps.
+    internal void Resume(long milliseconds)
+    {
+        if (milliseconds < 150) return;
+        name += $"_resume-{milliseconds}";
         next = 0;
     }
 

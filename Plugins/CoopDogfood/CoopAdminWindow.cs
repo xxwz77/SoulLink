@@ -117,7 +117,7 @@ internal abstract class CoopAdminWindow : Window
         {
             if (Current()) Status.Text = "联机后台尚未提供此功能，或目标已不存在。";
         }
-        catch (Exception e) when (e is HttpRequestException or IOException or JsonException or OperationCanceledException)
+        catch (Exception e) when (e is HttpRequestException or IOException or InvalidDataException or JsonException or OperationCanceledException)
         {
             if (Current()) Status.Text = "未能核对联机管理结果，请刷新后再试。";
         }

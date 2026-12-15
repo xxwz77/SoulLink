@@ -85,7 +85,9 @@ internal sealed partial class SeatTeleport
         bool details = false)
     {
         if (target.Layer != SeatMapLayer.ScepterHall) return null;
-        var region = new Rect(425, 145, (details ? 1335 : 1760) - 425, 820);
+        // A details panel can hide most of the eastern reference points.
+        // The western canvas below the HUD still contains valid neighbours.
+        var region = new Rect(135, 145, (details ? 1335 : 1760) - 135, 820);
         using var canvas = new Mat(frame, region);
         using var hsv = new Mat();
         using var blue = new Mat();

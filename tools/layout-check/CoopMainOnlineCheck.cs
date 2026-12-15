@@ -76,6 +76,15 @@ Require(BgiLogParser.ReadNativeCoopSeat(strict, 1000, "入场", "123456789") is
 strict.RemoveAt(4);
 Require(BgiLogParser.ReadNativeCoopSeat(strict, 1000, "入场", "123456789") is
     { RosterCanceled: false, HostReturned: true }, "normal host return");
+const string cleanupError = "运行结束部分发生异常: Cannot read properties of undefined (reading 'memberOnly')";
+var withCleanupError = strict.Take(5).ToList();
+withCleanupError.Add((1007, "test", "本次运行正常结束"));
+withCleanupError.Add((1008, "test", cleanupError));
+withCleanupError.Add((1009, "test", strict.Last().Text));
+withCleanupError.Add((1010, "test", "配置组 \"入场\" 执行结束"));
+Require(BgiLogParser.ReadNativeCoopSeat(withCleanupError, 1000, "入场", "123456789") is
+    { HostReturned: true, GroupEnded: true, HostFailure: BgiCoopHostFailure.None },
+    "a cleanup diagnostic does not turn a normal host return into a script failure");
 var scriptFailure = strict.Take(4).ToList();
 scriptFailure.Add((1006, "test", "执行脚本时发生异常：脚本失败"));
 Require(BgiLogParser.ReadNativeCoopSeat(scriptFailure, 1000, "入场", "123456789") is
@@ -438,20 +447,20 @@ try
     string file = BgiDailyLogProbe.ExpectedPath(exe, now.Date);
     Directory.CreateDirectory(Path.GetDirectoryName(file)!);
     File.WriteAllText(file, Log(-1, "配置组 \"采集\" 执行结束"));
-    var baseline = BgiDataCenter.ReadTaskLogBaseline(exe, now);
+    var baseline = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, now);
     var evidence = new FlowBgiRunReceipt(exe, "采集", false, pid, now.ToUniversalTime(), baseline.Day,
         baseline.Offset, baseline.Identity, baseline.Fingerprint);
-    Require(BgiDataCenter.ReadDispatchedTaskCompletion(evidence) == null, "no completion before this dispatch begins");
+    Require(BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(evidence) == null, "no completion before this dispatch begins");
     File.AppendAllText(file, Log(1, "配置组 \"采集\" 加载完成，共1个脚本，开始执行") +
         Log(2, "→ 开始执行JS脚本: \"批发\""));
-    Require(BgiDataCenter.ReadDispatchedTaskCompletion(evidence) == null, "wait while the dispatched task is active");
+    Require(BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(evidence) == null, "wait while the dispatched task is active");
     var resumed = JsonSerializer.Deserialize<FlowBgiRunReceipt>(JsonSerializer.Serialize(evidence))!;
     File.AppendAllText(file, Log(3, "配置组 \"采集\" 执行结束"));
-    Require(BgiDataCenter.ReadDispatchedTaskCompletion(evidence) != null &&
-        BgiDataCenter.ReadDispatchedTaskCompletion(resumed) != null, "completion is available before and after restoring the dispatch baseline");
+    Require(BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(evidence) != null &&
+        BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(resumed) != null, "completion is available before and after restoring the dispatch baseline");
 
     const string dragonLogger = "BetterGenshinImpact.GameTask.OneDragon.OneDragonTask";
-    var childBaseline = BgiDataCenter.ReadTaskLogBaseline(exe, now);
+    var childBaseline = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, now);
     var child = new FlowBgiRunReceipt(exe, "日常", true, pid, now.ToUniversalTime(), childBaseline.Day,
         childBaseline.Offset, childBaseline.Identity, childBaseline.Fingerprint) { CompletionGroup = "采集" };
     var whole = child with { CompletionGroup = null };
@@ -459,11 +468,11 @@ try
     File.AppendAllText(file, Log(4, "启用一条龙配置：日常", dragonLogger) +
         Log(5, "配置组任务执行：1/2", dragonLogger) + Log(6, "配置组 \"采集\" 加载完成，共1个脚本，开始执行") +
         Log(7, "→ 开始执行JS脚本: \"批发\"") + Log(8, "配置组 \"采集\" 执行结束"));
-    Require(BgiDataCenter.ReadDispatchedTaskCompletion(child) != null &&
-        BgiDataCenter.ReadDispatchedTaskCompletion(whole) == null, "target child finished before parent");
+    Require(BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(child) != null &&
+        BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(whole) == null, "target child finished before parent");
     File.AppendAllText(file, Log(9, "一条龙和配置组任务结束", dragonLogger));
-    Require(BgiDataCenter.ReadDispatchedTaskCompletion(missing) == null &&
-        BgiDataCenter.ReadDispatchedTaskCompletion(whole) != null, "parent completion cannot satisfy a missing child");
+    Require(BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(missing) == null &&
+        BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(whole) != null, "parent completion cannot satisfy a missing child");
 
     var presence = new TestPresence(selection);
     var host = new NativeCoopHost(SqliteCoopJournal.CreateNew(Path.Combine(data.FullName, "journal.sqlite"), Guid.NewGuid()),
@@ -564,16 +573,21 @@ try
     {
         [key.FlowId + "/local"] = new { Action = successAction, Ride = Guid.Empty, Claimed = false },
     }));
-    var manualTasks = new CoopManualHostTasks(data.FullName);
+    CoopManualHostTasks LoadTasks() => access._rideRules = new(data.FullName, (_, _, _, _, _) => true);
+    var manualTasks = LoadTasks();
     Require(manualTasks.Override(key, "local") == successAction && manualTasks.FailureAction(key, "local") == CoopMainOnlineAction.None,
         "legacy manual settings keep successful completion and leave failure dispatch off");
     manualTasks.Save(key, "local", successAction, failureAction);
-    manualTasks = new(data.FullName);
+    manualTasks = LoadTasks();
     Require(manualTasks.Override(key, "local") == successAction && manualTasks.FailureAction(key, "local") == failureAction,
         "both manual follow-up choices reload independently");
 
     var failureRide = await ReserveManualRideAsync();
     access.RideIsCurrent = true;
+    var ended = new BgiCoopSeatEvidence(0, false, false, false, false, 0, GroupEnded: true);
+    string? Terminal(CoopPresenceRide ride, BgiCoopSeatEvidence observed, bool runtimeEnded = false) =>
+        manualTasks.HostTerminalObservation(access, selection.Seat, ride.Ride, observed, runtimeEnded);
+    Require(Terminal(failureRide, ended) == "host-stopped", "verified group failure stops the ride");
     await manualTasks.CheckAsync(access, default);
     await SettleManualRideAsync(failureRide);
     Require(manualTasks.HoldRoleWindowAfterRide(access, selection, failureRide), "a finished lease awaits its signed result before automatic login");
@@ -591,7 +605,7 @@ try
     var rejoin = manualPorts.LatestCommand;
     manualHost = new NativeCoopHost(manualJournal, manualPorts, manualPorts, TimeProvider.System);
     access = new CoopPresenceAccess(manualHost, selection, manualJournal, manualPorts);
-    manualTasks = new(data.FullName);
+    manualTasks = LoadTasks();
     await manualTasks.CheckAsync(access, default);
     Require(SystemLauncher.Launches.Count == 0 && manualPorts.OnlineWrites == 2 && manualPorts.LatestCommand == rejoin,
         "restarting reconciles the same rejoin command without another online write");
@@ -602,7 +616,7 @@ try
         SystemLauncher.Launches[0].Contains(failureAction.Name, StringComparison.Ordinal) && access.SignaledToAwait &&
         manualHost.ReadOnline(selection, rejoin) == CoopWriteOutcome.Confirmed,
         "signed rejoin and waiting acknowledgement precede the configured task");
-    manualTasks = new(data.FullName);
+    manualTasks = LoadTasks();
     await manualTasks.CheckAsync(access, default);
     Require(SystemLauncher.Launches.Count == 1 && manualTasks.HoldRoleWindowAfterRide(access, selection, failureRide),
         "restarting retains the exact failure claim and holds the scheduled host phase");
@@ -652,10 +666,11 @@ try
 
     var timedNextRide = await ReserveManualRideAsync(manualPorts.LatestCommand);
     await SettleManualRideAsync(timedNextRide, completed: true);
-    var dailyRide = await ReserveManualRideAsync();
+    var dailyRide = await ReserveManualRideAsync(deferDispatch: true);
     var daily = CoopMainOnlinePlan.Create(key, "local", settings with { OnHostedRideFailure = successAction }, day);
     daily.CoopOwnedOnlineCommand = dailyRide.OnlineCommand;
     CoopMainOnlineRuntime.Flow = daily;
+    RegisterGroup(dailyRide, running: false);
     access.RideIsCurrent = true;
     await manualTasks.CheckAsync(access, default);
     await SettleManualRideAsync(dailyRide);
@@ -677,7 +692,7 @@ try
         "daily completion follows the recovered command");
     CoopMainOnlineRuntime.Flow = null;
 
-    var frozen = await ReserveManualRideAsync();
+    var frozen = await ReserveManualRideAsync(running: true);
     access.RideIsCurrent = true;
     await manualTasks.CheckAsync(access, default);
     access.VerifiedFailure = CoopHostedRideFailure.Frozen;
@@ -687,7 +702,18 @@ try
     await SettleManualRideAsync(frozen);
     onlineWrites = manualPorts.OnlineWrites;
     await manualTasks.CheckAsync(access, default);
-    manualTasks = new(data.FullName);
+    Require(SystemLauncher.Launches.Count == 3 && manualPorts.OnlineWrites == onlineWrites,
+        "ending the lease during a running group must neither rejoin nor start a continuation");
+    AppendGroup("本次运行正常结束");
+    AppendGroup(cleanupError, "ERR");
+    AppendGroup("→ 脚本执行结束: \"AAA狗粮联机团购\", 耗时: 39分51.953秒");
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 3, "script messages alone cannot complete the group");
+    AppendGroup("配置组 \"联机\" 执行结束");
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 4 && SystemLauncher.Launches.Last().Contains(successAction.Name),
+        "a verified child without foreground confirmation keeps tracking until the same local group finishes");
+    manualTasks = LoadTasks();
     await manualTasks.CheckAsync(access, default);
     Require(manualPorts.OnlineWrites == onlineWrites && manualHost.ReadOnline(selection, frozen.OnlineCommand) == CoopWriteOutcome.Rejected &&
         SystemLauncher.Launches.Count == 4, "a signed current freeze runs once offline across restarts without rejoining");
@@ -706,7 +732,8 @@ try
     };
     await manualTasks.CheckAsync(access, default);
     manualPorts.OnOnline = null;
-    Require(SystemLauncher.Launches.Count == 5 && manualHost.ReadOnline(selection, manualPorts.LatestCommand) == CoopWriteOutcome.Rejected,
+    Require(SystemLauncher.Launches.Count == 5 && SystemLauncher.Launches.Last().Contains(failureAction.Name) &&
+        manualHost.ReadOnline(selection, manualPorts.LatestCommand) == CoopWriteOutcome.Rejected,
         "a frozen rejoin readback must verify the original lease and runs offline only after that proof");
 
     var unrelatedFreeze = await ReserveManualRideAsync();
@@ -737,9 +764,21 @@ try
     Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 5,
         "an expired freeze cannot start the offline task");
 
-    var manuallyStopped = await ReserveManualRideAsync();
     manualPorts.TerminalReason = "host-interrupted";
     access.VerifiedFailure = CoopHostedRideFailure.Failed;
+    foreach (var interruption in new[] { "取消执行配置组: \"联机\"", "配置组 \"其他\" 加载完成，共1个脚本，开始执行" })
+    {
+        var interrupted = await ReserveManualRideAsync(running: true);
+        await SettleManualRideAsync(interrupted);
+        onlineWrites = manualPorts.OnlineWrites;
+        AppendGroup(interruption);
+        AppendGroup("配置组 \"联机\" 执行结束");
+        await manualTasks.CheckAsync(access, default);
+        Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 5,
+            "a cancelled or replaced group cannot use a later finish marker");
+    }
+
+    var manuallyStopped = await ReserveManualRideAsync();
     access.RideIsCurrent = true;
     await manualTasks.CheckAsync(access, default);
     await SettleManualRideAsync(manuallyStopped);
@@ -748,9 +787,54 @@ try
     await manualTasks.CheckAsync(access, default);
     Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 5,
         "a confirmed failure followed by manual offline never automatically renews the command");
+
+    var lateFinish = await ReserveManualRideAsync(running: true);
+    access.RideIsCurrent = true;
+    Require(Terminal(lateFinish, ended) == null && Terminal(lateFinish, ended with { HostReturned = true }) == null,
+        "neither an early script end nor returning to solo play settles a running group");
+    Require(Terminal(lateFinish, ended, runtimeEnded: true) == "host-stopped", "confirmed runtime interruption stops the ride");
+    await SettleManualRideAsync(lateFinish);
+    onlineWrites = manualPorts.OnlineWrites;
+    await manualTasks.CheckAsync(access, default);
+    Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 5,
+        "a failed lobby result must not prematurely end the local group");
+    manualTasks = LoadTasks();
+    AppendGroup(cleanupError, "ERR");
+    AppendGroup("→ 脚本执行结束: \"AAA狗粮联机团购\", 耗时: 39分51.953秒");
+    AppendGroup("配置组 \"联机\" 执行结束");
+    await manualTasks.CheckAsync(access, default);
+    await manualTasks.CheckAsync(access, default);
+    Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 6 &&
+        SystemLauncher.Launches.Last().Contains(successAction.Name), "late local completion wins once over lobby failure");
+
+    var dailyFinish = await ReserveManualRideAsync(deferDispatch: true);
+    var dailyFlow = CoopMainOnlinePlan.Create(key, "local", settings with { AfterHostedRide = successAction }, day);
+    dailyFlow.CoopOwnedOnlineCommand = dailyFinish.OnlineCommand;
+    CoopMainOnlineRuntime.Flow = dailyFlow;
+    RegisterGroup(dailyFinish, running: true);
+    access.RideIsCurrent = true;
+    AppendGroup(cleanupError, "ERR");
+    Require(Terminal(dailyFinish, ended) == null, "cleanup diagnostics must not produce an interruption report");
+    await manualTasks.CheckAsync(access, default);
+    Require(!access.HasCompletedHostedRide(selection, dailyFinish.OnlineCommand), "daily plan waits through cleanup");
+    AppendGroup("→ 脚本执行结束: \"AAA狗粮联机团购\", 耗时: 39分51.953秒");
+    AppendGroup("配置组 \"联机\" 执行结束");
+    Require(Terminal(dailyFinish, ended) == "host-returned" && Terminal(lateFinish, ended) == null &&
+        Terminal(dailyFinish, ended with { GroupStartedAtMs = 1 }) == null,
+        "normal group completion settles only this dispatch even without a return signal");
+    Require(Terminal(dailyFinish, ended with { RosterCanceled = true }) == "host-stopped",
+        "roster cancellation cannot masquerade as normal completion");
+    await SettleManualRideAsync(dailyFinish);
+    onlineWrites = manualPorts.OnlineWrites;
+    await manualTasks.CheckAsync(access, default);
+    Require(access.HasCompletedHostedRide(selection, dailyFinish.OnlineCommand) &&
+        manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 6,
+        "handoff goes only to the owning daily plan without starting a separate manual task");
+    CoopMainOnlineRuntime.Flow = null;
+    Console.WriteLine("PASS foreground unconfirmed, cleanup error, normal finish after lease expiry, daily handoff, cancellation and replacement");
     Console.WriteLine("PASS shared host recovery, signed waiting and freezes, daily lineage, manual stop, assignment priority, and restart idempotency");
 
-    async Task<CoopPresenceRide> ReserveManualRideAsync(Guid command = default)
+    async Task<CoopPresenceRide> ReserveManualRideAsync(Guid command = default, bool running = false, bool deferDispatch = false)
     {
         if (command == Guid.Empty)
         {
@@ -758,9 +842,44 @@ try
             Require(await manualHost.SetOnlineAsync(selection, command, () => true) == CoopWriteOutcome.Confirmed, "manual host has a verified lease");
         }
         var verified = manualHost.ReadVerifiedOnline(selection, command)!;
-        var ride = manualHost.GameSeats.ReservePresenceRide(selection, Guid.NewGuid(), verified.LeaseId, "local", "联机", () => true)!;
+        var ride = manualHost.GameSeats.ReservePresenceRide(selection, Guid.NewGuid(), verified.LeaseId, "local", "联机", () => true, "123456789")!;
         Require(manualHost.GameSeats.MarkPresenceDispatch(selection, ride, () => true), "record exact host dispatch in the local journal");
-        return manualHost.GameSeats.ReadPresenceRide(selection)!;
+        var dispatched = manualHost.GameSeats.ReadPresenceRide(selection)!;
+        if (!deferDispatch) RegisterGroup(dispatched, running);
+        return dispatched;
+    }
+
+    void AppendGroup(string message, string level = "INF") =>
+        File.AppendAllText(file, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [{level}] [Primary:S42:P{pid}:T1] {script}\r\n{message}\r\n\r\n");
+
+    void RegisterGroup(CoopPresenceRide ride, bool running)
+    {
+        var requested = ride.DispatchedAt!.Value;
+        var before = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, DateTime.Now);
+        const string sid = "S-1-5-21-Fixture";
+        var launch = new SystemLauncher.Result(!running, "", pid, DispatchRoute: "角色代理", BgiForegroundConfirmed: running ? null : true);
+        DateTime? Verify(SystemLauncher.Result result, Func<bool> owns) =>
+            CoopHostLaunchReceipt.Verify(result, 42, sid, exe, requested, owns);
+        BgiProcessProbe.StartedTicks = requested.UtcTicks - 1;
+        Require(Verify(launch, () => true) == null, "an older process cannot establish the dispatch");
+        BgiProcessProbe.StartedTicks = requested.UtcTicks;
+        Require(Verify(launch with { Pid = 0 }, () => true) == null &&
+            Verify(new(false, "", pid), () => true) == null &&
+            CoopHostLaunchReceipt.Verify(launch, 42, "other-owner", exe, requested, () => true) == null &&
+            CoopHostLaunchReceipt.Verify(launch, 42, sid, exe + ".other", requested, () => true) == null &&
+            Verify(launch with { SessionMismatch = true }, () => true) == null &&
+            Verify(launch with { BgiAlreadyRunning = true }, () => true) == null &&
+            Verify(launch, () => false) == null, "missing PID, reused process or lost authority cannot establish a dispatch");
+        var started = Verify(launch, () => true);
+        Require(started.HasValue && manualTasks.RecordDispatch(access,
+            new("local", "联机", ride.Ride, selection.Seat, [new(selection.Seat, ride.HostUid!, 1)]), 42, sid, requested,
+            new(exe, "联机", false, pid, started.Value, before.Day, before.Offset, before.Identity, before.Fingerprint)),
+            "persist verified host dispatch before tracking the group");
+        AppendGroup("配置组 \"联机\" 加载完成，共1个脚本，开始执行");
+        AppendGroup("→ 开始执行JS脚本: \"AAA狗粮联机团购\"");
+        AppendGroup("是1p，检测当前总人数");
+        AppendGroup("当前联机世界玩家总数（含自己）：4");
+        if (!running) AppendGroup("配置组 \"联机\" 未成功完成，结果: Failed");
     }
 
     async Task SettleManualRideAsync(CoopPresenceRide ride, bool completed = false)

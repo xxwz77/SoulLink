@@ -5,10 +5,12 @@
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
+    <DefineConstants Condition="'$(LegacyExecutorHost)' == 'true'">$(DefineConstants);LEGACY_EXECUTOR_HOST</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(CaptureTest)' != 'true'">
     <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" />
     <ProjectReference Include="../../ModuleSdk/SoulLink.ModuleSdk/SoulLink.ModuleSdk.csproj" />
+    <Compile Include="../../Plugins/ExecutorShared/ExecutorFiles.cs" />
     <Compile Include="../../Plugins/GameAutomation/*.cs" />
     <Compile Include="../../Plugins/CoopDogfood/RoutePanel*.cs" />
     <Compile Include="../../Plugins/CoopDogfood/StandbyInterlock.cs" />
@@ -21,9 +23,7 @@
   <ItemGroup Condition="'$(CaptureTest)' == 'true'">
     <Compile Remove="Program.cs" />
     <Using Include="System.IO" />
-    <Compile Include="../../Plugins/BgiAnomaly/Recognition/*.cs" />
-    <Compile Include="../coop-seat-worker/Window/*.cs" />
-    <Compile Include="../coop-seat-worker/IGameWindow.cs" />
+    <Compile Include="../coop-seat-worker/Window/WindowCapture.cs" />
     <PackageReference Include="OpenCvSharp4" Version="4.11.0.20250507" />
     <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.11.0.20250507" />
     <PackageReference Include="Vortice.Direct3D11" Version="3.6.2" />

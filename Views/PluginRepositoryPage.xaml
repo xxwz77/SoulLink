@@ -76,6 +76,8 @@
                             Margin="0,0,8,4" Click="Category_Click" />
                     <Button x:Name="BgiTab" Content="BGI功能拓展" Tag="bgi" Style="{StaticResource GhostButton}"
                             Margin="0,0,8,4" Click="Category_Click" />
+                    <Button x:Name="ExecutorTab" Content="轻量执行器" Tag="executor" Style="{StaticResource GhostButton}"
+                            Margin="0,0,8,4" Click="Category_Click" />
                     <Button x:Name="CommunicationsTab" Content="第三方通讯" Tag="communications" Style="{StaticResource GhostButton}"
                             Margin="0,0,8,4" Click="Category_Click" />
                 </WrapPanel>

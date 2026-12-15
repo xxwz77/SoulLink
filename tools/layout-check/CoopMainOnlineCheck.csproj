@@ -5,11 +5,13 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+    <DefineConstants>$(DefineConstants);COOP_DOGFOOD_MODULE</DefineConstants>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="CoopMainOnlineCheck.cs" />
     <Compile Include="CoopManualHostTasksStubs.cs" />
     <Compile Include="../../Plugins/CoopDogfood/CoopManualHostTasks.cs" />
+    <Compile Include="../../Plugins/CoopDogfood/CoopHostLaunchReceipt.cs" />
     <Compile Include="../../Views/CoopPresenceAccess.HostRecovery.cs" />
     <Compile Include="../../Services/BgiTaskArguments.cs" />
     <Compile Include="../../Models/FlowEdits.cs" />

@@ -60,6 +60,51 @@ public static partial class ModuleMessaging
     public static MessagingTarget[] Targets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingTargets);
     public static MessagingTarget[] ScreenshotTargets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingScreenshotTargets);
     public static MessagingAction[] Actions() => Application.Current.Dispatcher.Invoke(WebServer.MessagingActions);
+    // Only a module's public data contract is exposed. Do not hand out the
+    // module instance, private task delegates or its worker binding.
+    public static byte[] ModuleData(string moduleId, string operation, string accountId)
+    {
+        var config = App.Config;
+        var account = config.Accounts.SingleOrDefault(x => x.Id == accountId);
+        if (account == null || !AccountScope.IsAllowed(account, config)) throw new UnauthorizedAccessException();
+        var profile = ProfileKey;
+        var module = DesktopPlugins.GetActive(moduleId);
+        if (module is not IDesktopDataSource source)
+            throw new NotSupportedException($"所需模块未安装或未启用 · {moduleId}");
+        var result = source.Snapshot(operation, accountId);
+        if (!ReferenceEquals(config, App.Config) || !ReferenceEquals(module, DesktopPlugins.GetActive(moduleId)) ||
+            !AccountScope.IsAllowed(account, config) || !config.Accounts.Contains(account) || profile != ProfileKey)
+            throw new OperationCanceledException();
+        return result;
+    }
+
+    /// <summary>Call an explicitly exported, account-scoped task. The delegate is resolved
+    /// afresh on each call. Private task operations and other services are not exposed.</summary>
+    public static async Task RunModuleTaskAsync(string moduleId, string accountId, string operation, string request,
+        Action<string> onEvent, Func<bool> authorized, CancellationToken ct)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(AccountLifetime, ct);
+        var token = lifetime.Token;
+        token.ThrowIfCancellationRequested();
+        var profile = ProfileKey;
+        var cfg = App.Config;
+        var account = cfg.Accounts.SingleOrDefault(a => a.Id == accountId);
+        if (account == null || !AccountScope.IsAllowed(account, cfg) || !authorized())
+            throw new UnauthorizedAccessException();
+        var module = DesktopPlugins.GetActive(moduleId);
+        if (module is not IDesktopTaskModule || module is not IServiceProvider provider ||
+            provider.GetService(typeof(Func<string, string, string, Action<string>, Func<bool>, CancellationToken, Task>))
+                is not Func<string, string, string, Action<string>, Func<bool>, CancellationToken, Task> run)
+            throw new NotSupportedException("请检查目标模块是否已启用并支持任务调用。");
+        bool Current() => !token.IsCancellationRequested && ReferenceEquals(cfg, App.Config) &&
+            ReferenceEquals(module, DesktopPlugins.GetActive(moduleId)) && cfg.Accounts.Contains(account) &&
+            account.Id == accountId && AccountScope.IsAllowed(account, cfg) && profile == ProfileKey && authorized();
+        if (!Current()) throw new OperationCanceledException(token);
+        await run(accountId, operation, request, value => { if (Current()) onEvent(value); }, Current, token)
+            .ConfigureAwait(false);
+        if (!Current()) throw new OperationCanceledException(token);
+    }
+
     public static async Task<string> RunAsync(string id, Func<string,bool> grants, CancellationToken ct)
         => await WebServer.RunMessagingActionAsync(id,grants,ct).ConfigureAwait(false);
 

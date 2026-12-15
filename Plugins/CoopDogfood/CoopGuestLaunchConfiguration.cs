@@ -16,9 +16,11 @@ internal sealed record CoopGuestLaunchConfiguration(string FilePath, string Usin
         ArgumentException.ThrowIfNullOrWhiteSpace(accountId);
         string root = Path.GetFullPath(dataDirectory);
         EnsureDirectory(root);
-        string coop = Path.Combine(root, "coop-wait-room");
+        string coop = Path.Combine(root, "轻量执行器");
         EnsureDirectory(coop);
-        string directory = Path.Combine(coop, "guest-launch");
+        string module = Path.Combine(coop, "联机狗粮");
+        EnsureDirectory(module);
+        string directory = Path.Combine(module, "配置文件");
         EnsureDirectory(directory);
 
         string key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(accountId)));
@@ -26,12 +28,23 @@ internal sealed record CoopGuestLaunchConfiguration(string FilePath, string Usin
         try { return Read(path); }
         catch (FileNotFoundException) { }
 
+        var initial = DefaultJson;
+        var legacyRoot = Path.Combine(root, "coop-wait-room");
+        var legacyFolder = Path.Combine(legacyRoot, "guest-launch");
+        var legacy = Path.Combine(legacyFolder, key + ".json");
+        if (File.Exists(legacy))
+        {
+            RequireLocal(legacyRoot);
+            RequireLocal(legacyFolder);
+            initial = JsonSerializer.SerializeToUtf8Bytes(new { usingCharacter = Read(legacy).UsingCharacter });
+        }
+
         string temporary = path + "." + Guid.NewGuid().ToString("N") + ".tmp";
         try
         {
             using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None))
             {
-                stream.Write(DefaultJson);
+                stream.Write(initial);
                 stream.Flush(flushToDisk: true);
             }
             RequireLocal(directory);

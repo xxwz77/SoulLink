@@ -38,6 +38,7 @@ internal sealed class WindowCapture : IDisposable
     private GraphicsCaptureSession? _session;
     private Direct3D11CaptureFrame? _latest;
     private long _received;
+    private long? _lastSourceTicks;
     private ID3D11Texture2D? _staging;
     private Mat? _current;
     private Rect _currentCrop;
@@ -50,6 +51,11 @@ internal sealed class WindowCapture : IDisposable
     private bool _disposed;
 
     public WindowCapture(nint window)
+#if CAPTURE_TEST
+        : this(window, false) { }
+
+    internal WindowCapture(nint window, bool software)
+#endif
     {
         var stage = "检查 Windows 窗口采集支持";
         try
@@ -62,7 +68,11 @@ internal sealed class WindowCapture : IDisposable
             var item = _item = CreateForWindow(window);
 
             stage = "初始化 D3D11 采集设备";
-            var result = D3D11.D3D11CreateDevice(0, DriverType.Hardware, DeviceCreationFlags.BgraSupport,
+            var driver = DriverType.Hardware;
+#if CAPTURE_TEST
+            if (software) driver = DriverType.Warp;
+#endif
+            var result = D3D11.D3D11CreateDevice(0, driver, DeviceCreationFlags.BgraSupport,
                 [FeatureLevel.Level_11_0], out _device, out _, out _context);
             if (result.Failure)
                 result = D3D11.D3D11CreateDevice(0, DriverType.Warp, DeviceCreationFlags.BgraSupport,
@@ -141,6 +151,17 @@ internal sealed class WindowCapture : IDisposable
                 // Discard superseded images without doing GPU readback on the capture thread.
                 while (sender.TryGetNextFrame() is { } next)
                 {
+                    // Callback arrival time alone cannot distinguish an older
+                    // surface from a fresh sample during a camera turn.
+                    long ticks;
+                    try { ticks = next.SystemRelativeTime.Ticks; }
+                    catch { next.Dispose(); throw; }
+                    if (ticks > 0 && _lastSourceTicks is long prior && ticks <= prior)
+                    {
+                        next.Dispose();
+                        continue;
+                    }
+                    if (ticks > 0) _lastSourceTicks = ticks;
                     _latest?.Dispose();
                     _latest = next;
                     _received = Stopwatch.GetTimestamp();

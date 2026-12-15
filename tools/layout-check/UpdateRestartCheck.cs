@@ -41,6 +41,7 @@ try
     Check("both configs, explicit legacy", restart, legacy, legacyConfig, false);
     File.WriteAllText(portable, "{}");
     Check("portable config", restart, local, localConfig, false);
+    await LoginStartupCheck.RunAsync(root.FullName);
 }
 finally
 {

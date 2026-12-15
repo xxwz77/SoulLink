@@ -128,14 +128,18 @@ internal sealed class SeatMapDrag(WorldPoint center)
         return ((int)Math.Round(Fraction(x, fullX, MaxX)), (int)Math.Round(Fraction(y, fullY, MaxY)));
     }
 
-    internal (int X, int Y)? Next(WorldPoint target, int sliderY, bool measured = false)
+    internal (int X, int Y)? Next(WorldPoint target, int sliderY, bool measured = false, bool centerTarget = false)
     {
         var scale = PixelsPerUnit(sliderY) * _calibration;
         double x = (target.X - Center.X) * scale;
         double y = (target.Y - Center.Y) * scale;
         if (Math.Abs(x) <= 155 && Math.Abs(y) <= 120) return null;
-        var move = Estimate(x, y, sliderY, measured);
-        return (move.X, move.Y);
+        // A panel may require a centred target even when the normal viewport
+        // already admits the pin. Aim towards the centre with overshoot margin.
+        var move = measured && centerTarget
+            ? Estimate(.8 * x, .8 * y, sliderY, false)
+            : Estimate(x, y, sliderY, measured);
+        return move == (0, 0) ? null : move;
     }
 
     // The initial held movement engages the pan. A2 measured ~306 and 337
