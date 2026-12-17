@@ -20,6 +20,15 @@ internal sealed partial class SeatNavigation
         private int intervals;
         private long painted;
         internal double Uncertainty { get; private set; }
+        internal bool HasSpeed => intervals >= 2;
+        private double heldChord;
+        internal bool SameInput(double? chord) => HasSpeed && chord == heldChord;
+        internal bool NearWater { get; set; }
+        internal double TrimDegrees { get; private set; }
+        private int turns, driftSign;
+        private long driftSince, lastTurn;
+        private double errorBeforeTurn;
+        private bool waitingForTurn;
 
         internal void Draw(GameWindow.NavigationOverlay? overlay, WorldPoint prior, double? scale, RouteProjection? route)
         {
@@ -35,12 +44,20 @@ internal sealed partial class SeatNavigation
             origin = null;
             intervals = 0;
             speed = speedDeviation = Uncertainty = 0;
+            ResetSteering();
+        }
+
+        private void ResetSteering()
+        {
+            turns = driftSign = 0;
+            TrimDegrees = 0;
+            waitingForTurn = false;
         }
 
         private bool Aligned(double? arrow) => arrow is double heading &&
             Math.Abs(SeatVision.AngleDifference(heading, bearing)) <= 8;
 
-        internal void Observe(Pose pose, long now, bool forward, double mapRotation)
+        internal void Observe(Pose pose, long now, bool forward, double mapRotation, double chord = 0)
         {
             if (!forward || pose.WaitMs != 0 || motion != pose.Motion || !Aligned(pose.Arrow) ||
                 line.Offset(pose.Point) > Math.Min(line.Tolerance, 1.4) ||
@@ -49,7 +66,9 @@ internal sealed partial class SeatNavigation
                 Reset();
                 return;
             }
-            if (now - stamp > 480 || now <= stamp) Reset();
+            if (now - stamp > 480 || now <= stamp || chord != heldChord) Reset();
+            heldChord = chord;
+            ResetSteering();
             estimate = last = pose.Point;
             Uncertainty = 0;
             projectedAt = stamp = now;
@@ -74,11 +93,13 @@ internal sealed partial class SeatNavigation
         }
 
         internal bool Predict(long now, double? arrow, SeatMotion current, out WorldPoint expected,
-            bool ice = false, double coastSeconds = 0, bool snow = false)
+            bool ice = false, double coastSeconds = 0, bool snow = false, bool steer = false)
         {
+            TrimDegrees = 0;
             expected = last;
             long elapsed = now - stamp;
-            if (intervals < 2 || elapsed is <= 0 or > 8000 || now <= projectedAt ||
+            if (!HasSpeed || elapsed is <= 0 or > 8000 || now <= projectedAt ||
+                steer && now - projectedAt > 450 || waitingForTurn && (!steer || ice || snow) ||
                 current != motion || arrow is not double heading || !Aligned(heading + rotation))
                 return false;
             double distance = elapsed * speed / 1000;
@@ -98,9 +119,46 @@ internal sealed partial class SeatNavigation
             double step = (now - projectedAt) * speed / 1000;
             var next = new WorldPoint(estimate.X - cos * step, estimate.Y - sin * step);
             if (line.Offset(next) > line.Tolerance) return false;
+            if (steer && !ice && !snow && !TrackHeading(now, next, heading + rotation)) return false;
             projectedAt = now;
             Uncertainty = uncertainty;
             expected = estimate = next;
+            return true;
+        }
+
+        // A verified chord is already held. Only a persistent heading error can
+        // authorize a small trim. Never align to the predicted position alone.
+        private bool TrackHeading(long now, WorldPoint next, double facing)
+        {
+            double error = SeatVision.AngleDifference(bearing, facing);
+            if (waitingForTurn)
+            {
+                if (now - lastTurn < 160) return true;
+                if (Math.Abs(error) > Math.Abs(errorBeforeTurn) - 2)
+                    return now - lastTurn < 550;
+                waitingForTurn = false;
+            }
+            if (Math.Abs(error) < 3 || turns > 0 && now - lastTurn < 650)
+            {
+                driftSign = 0;
+                return true;
+            }
+            if (driftSign != Math.Sign(error))
+            {
+                driftSign = Math.Sign(error);
+                driftSince = now;
+                return true;
+            }
+            if (now - driftSince < 120 || turns >= 3) return true;
+            var ahead = line.Ahead(next, RouteCourse.Lookahead(speed));
+            double desired = SeatVision.AngleDifference(TargetHeading(next, ahead), facing);
+            if (Math.Sign(desired) != driftSign || Math.Abs(desired) < 3) return true;
+            TrimDegrees = Math.CopySign(Math.Min(5, Math.Min(Math.Abs(desired), Math.Abs(error))), error);
+            turns++;
+            lastTurn = now;
+            errorBeforeTurn = error;
+            waitingForTurn = true;
+            driftSign = 0;
             return true;
         }
 

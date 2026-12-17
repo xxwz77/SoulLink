@@ -18,12 +18,12 @@ internal sealed partial class SeatNavigation
     private sealed class RouteHorizon(WorldPoint point, WorldPoint? incoming, WorldPoint? outgoing,
         double bend, double farther, (double Distance, double Angle)[] bends)
     {
-        internal static RouteHorizon? Read(SeatWaypoint[] nodes, int index)
+        internal static RouteHorizon? Read(SeatWaypoint[] nodes, int index, WorldPoint? legStart = null)
         {
             var node = nodes[index];
             if (!Plain(node) || index + 1 >= nodes.Length || !Connects(node, nodes[index + 1])) return null;
-            WorldPoint? incoming = index > 0 && Plain(nodes[index - 1]) && nodes[index - 1].Mode == node.Mode
-                ? nodes[index - 1].Point : null;
+            WorldPoint? incoming = legStart ?? (index > 0 && Plain(nodes[index - 1]) && nodes[index - 1].Mode == node.Mode
+                ? nodes[index - 1].Point : null);
             WorldPoint next = nodes[index + 1].Point;
             double turn = Bend(incoming, node.Point, next);
             double travelled = 0;
@@ -56,7 +56,13 @@ internal sealed partial class SeatNavigation
             return false;
         }
 
-        private static double TurnFraction(double angle) => Math.Clamp(angle / 35, .35, 1);
+        // Sprint is binary. Shape the lead distance rather than sending
+        // rapid key pulses to approximate a continuous speed command.
+        private static double TurnFraction(double angle)
+        {
+            double t = Math.Clamp((angle - 12) / 23, 0, 1);
+            return .35 + .65 * t * t * (3 - 2 * t);
+        }
 
         internal WorldPoint? Aim(WorldPoint actual, double radius, MotionPrior? prior, long now)
         {
@@ -77,7 +83,8 @@ internal sealed partial class SeatNavigation
             node is { Mode: "walk" or "run" or "dash" or "fly", Action: "", LandingDelay: 0, DirectGlide: false };
 
         private static bool Connects(SeatWaypoint from, SeatWaypoint to) =>
-            to.Type is "path" or "target" && to.Mode == from.Mode && from.Point.DistanceTo(to.Point) >= .1;
+            from.Curve == null && to.Curve == null && from.Corridor == null && to.Corridor == null && to.Type is "path" or "target" &&
+            to.Mode == from.Mode && from.Point.DistanceTo(to.Point) >= .1;
 
         private static double Bend(WorldPoint? before, WorldPoint at, WorldPoint after) => before is { } start &&
             start.DistanceTo(at) >= .1 ? Math.Abs(SeatVision.AngleDifference(TargetHeading(at, after), TargetHeading(start, at))) : 0;

@@ -200,8 +200,8 @@ internal sealed partial class SeatNavigation
             if (offset <= Segment.Tolerance) { ResetSamples(); recoverySpeed = 0; return false; }
             if (followFile && double.IsFinite(speed))
                 recoverySpeed = Math.Max(recoverySpeed, Math.Clamp(speed, 0, 32));
-            double remaining = point.DistanceTo(Segment.End);
-            double along = Segment.Start.DistanceTo(Segment.Project(point));
+            double along = Segment.Along(point);
+            double remaining = Segment.Curve is { } curve ? curve.Length - along : point.DistanceTo(Segment.End);
             if (outside == null || offset < best - .35 && (!followFile || remaining <= distanceAtBest + .35))
             {
                 outside = now;
@@ -240,6 +240,19 @@ internal sealed partial class SeatNavigation
             ? ReturnDistance(Segment.Tolerance, recoverySpeed)
             : Math.Clamp(Segment.Tolerance + 2.5, 3.5, 5.5));
         internal bool BackOnLine(WorldPoint point) => Segment.Offset(point) <= Math.Max(.65, Segment.Tolerance * .7);
+        // Merge ahead of the projection. Quantize relative to the camera only
+        // after limiting the turn, so even the rounded key chord advances.
+        internal double RejoinChord(WorldPoint point, double axis)
+        {
+            var (foot, along) = Segment.Locate(point);
+            double tangent = Segment.Heading(along);
+            double look = Math.Clamp(point.DistanceTo(foot), 1, 5);
+            var aim = Segment.Ahead(point, look);
+            double correction = SeatVision.AngleDifference(TargetHeading(point, aim), tangent);
+            double desired = tangent + Math.Clamp(correction, -55, 55);
+            return Math.Round(SeatVision.AngleDifference(desired, axis) / 45) * 45;
+        }
+
         internal static int Pulse(double distance, double speed) =>
             speed <= 0 ? 40 : (int)Math.Clamp(1000 * Math.Min(distance * .65, 1.1) / Math.Max(speed, 2), 20, 180);
     }
@@ -285,17 +298,20 @@ internal sealed partial class SeatNavigation
             var axis = current.Arrow.Value;
             for (int step = 0; !track.BackOnLine(current.Point); step++)
             {
-                if (step >= 7 || stalled >= 2)
+                // No forward merge remains after the end gate. Return control to
+                // the waypoint checks instead of stepping back to the old line.
+                if (segment.Along(current.Point) >= segment.Length) return current.Point;
+                if (step >= 14 || stalled >= 2)
                     throw new NavigationFailure("回线无进展，已松开按键");
-                var foot = segment.Project(current.Point);
-                double old = current.Point.DistanceTo(foot);
-                var keys = DirectionKeys(SeatVision.AngleDifference(TargetHeading(current.Point, foot), axis));
+                double old = segment.Offset(current.Point);
+                var keys = DirectionKeys(track.RejoinChord(current.Point, axis));
                 int duration = GroundTrack.Pulse(old, speed);
                 _ct.ThrowIfCancellationRequested();
                 movement.Hold(keys.First, keys.Second, false);
                 try { await Task.Delay(duration, _ct); }
                 finally { movement.Stop(); }
                 var next = await Stable();
+                if (segment.Along(next.Point) >= segment.Length) return next.Point;
                 double remaining = segment.Offset(next.Point);
                 if (remaining > old + .8)
                     throw new NavigationFailure("回线后偏移增大，已松开按键");

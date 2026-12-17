@@ -16,6 +16,50 @@ internal sealed partial class SeatNavigation
         }
 
         var water = Trained();
+        var diagonal = new WaterCourse(line, 1.35, SeatMotion.Normal);
+        for (int i = 0; i <= 3; i++)
+            diagonal.Observe(new(new(100 - 2 * i, 0), -45, SeatMotion.Normal, 0), i * 300, true, 0, 45);
+        if (!diagonal.SameInput(45) || diagonal.SameInput(0) || diagonal.SameInput(null))
+            throw new InvalidDataException("水面速度未绑定到实际按键方向。");
+        diagonal.Observe(new(new(92, 0), 0, SeatMotion.Normal, 0), 1200, true, 0);
+        if (diagonal.HasSpeed) throw new InvalidDataException("水面切换方向后未重新测速。");
+        foreach (int sign in new[] { -1, 1 })
+        {
+            var controlled = Trained();
+            double heading = sign * 5;
+            int turns = 0;
+            WorldPoint predicted = default;
+            for (int t = 1000; t <= 8100; t += 100)
+            {
+                if (!controlled.Predict(t, heading, SeatMotion.Normal, out predicted, steer: true))
+                    throw new InvalidDataException($"水面循线在 {t} 提前中断。");
+                if (controlled.TrimDegrees != 0)
+                {
+                    if (t < 1200 || controlled.TrimDegrees != -sign * 5)
+                        throw new InvalidDataException("单帧或反向水面纠偏。");
+                    turns++;
+                    heading += controlled.TrimDegrees;
+                }
+            }
+            if (turns != 1 || Math.Abs(predicted.Y) > .25 ||
+                controlled.Predict(8200, heading, SeatMotion.Normal, out _, steer: true))
+                throw new InvalidDataException("水面纠偏后反复转向或超出原有距离上限。");
+        }
+        var blocked = Trained();
+        if (Trained().Predict(1400, 5, SeatMotion.Normal, out _, steer: true))
+            throw new InvalidDataException("水面转向使用了过期的测速样本。");
+        for (int t = 1000; t <= 1700; t += 100)
+            if (!blocked.Predict(t, 5, SeatMotion.Normal, out _, steer: true) ||
+                t != 1200 && blocked.TrimDegrees != 0)
+                throw new InvalidDataException("未确认水面转向时重复发送。");
+        if (blocked.Predict(1800, 5, SeatMotion.Normal, out _, steer: true))
+            throw new InvalidDataException("未确认转向后仍在推算。");
+        var jitter = Trained();
+        for (int t = 1000; t < 2300; t += 100)
+            if (!jitter.Predict(t, t % 200 == 0 ? 5 : -5, SeatMotion.Normal, out _, steer: true) ||
+                jitter.TrimDegrees != 0)
+                throw new InvalidDataException("三角形抖动导致反复纠偏。");
+        Console.WriteLine("Water steering: ±5° feedback, 48-unit cap, jitter and failed turn cutoff passed.");
         if (!water.Predict(1500, 0, SeatMotion.Normal, out var first) || first.DistanceTo(new(90, 0)) > .01)
             throw new InvalidDataException("弱纹理水面未延续已测直行速度。");
         double firstRadius = water.Uncertainty;

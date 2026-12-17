@@ -54,9 +54,13 @@ internal static partial class SeatRoute
         if (type is not ("path" or "target")) throw new NotSupportedException($"BGI 动作 {action} 需要可到达的路线节点。");
         if (action == "use_gadget")
         {
-            if (!string.Equals(parameters, "not_wait", StringComparison.OrdinalIgnoreCase))
-                throw new NotSupportedException("使用小道具需明确指定 not_wait。当前没有经过验证的小道具冷却识别。");
-            return [new("keypress", "Z"), new("keypress", "Z"), new("wait", A: 300)];
+            if (string.Equals(parameters, "not_wait", StringComparison.OrdinalIgnoreCase))
+                return [new("keypress", "Z"), new("keypress", "Z"), new("wait", A: 300)];
+            double seconds = 100;
+            if (parameters.Length > 0 && (!double.TryParse(parameters, NumberStyles.AllowDecimalPoint,
+                CultureInfo.InvariantCulture, out seconds) || !double.IsFinite(seconds) || seconds is < 0 or > 100))
+                throw new InvalidDataException("小道具等待上限应为 0 至 100 秒。");
+            return [new("keypress","Z"), new("bgi-gadget",A:(int)(seconds*1000)), new("wait",A:300)];
         }
         int turns = 1;
         if (parameters.Length > 0 && (!int.TryParse(parameters, NumberStyles.None, CultureInfo.InvariantCulture, out turns) || turns is < 1 or > 6))
@@ -85,6 +89,9 @@ internal static partial class SeatRoute
         {
             "e" or "skill" when args is ["wait"] or ["wait", "hold"] or ["hold", "wait"] =>
                 new("bgi-skill-wait", "E", args.Length == 2 ? 1000 : 0),
+            "ready" when args.Length == 0 => new("bgi-ready"),
+            "e" or "skill" when args is ["fast"] or ["fast","hold"] or ["hold","fast"] =>
+                new("bgi-fast","E",args.Length==2 ? 1000 : 0),
             "skill" when args.Length == 0 => new("keypress", "E"),
             "skill" when args is ["hold"] => new("hold", "E", 1000),
             "attack" when args.Length <= 1 => new("bgi-attack", A: args.Length == 0 ? 0 : Delay(args[0])),
@@ -101,7 +108,7 @@ internal static partial class SeatRoute
         };
     }
 
-    [GeneratedRegex(@"\bcharge\s*(?:\(|,|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"(?:\bcharge|重击)\s*(?:\(|,|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex BgiChargePattern();
 
     [GeneratedRegex(@"\b(?:e|skill)\s*\(\s*(?:hold\s*,\s*)?wait\s*(?:,\s*hold\s*)?\)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]

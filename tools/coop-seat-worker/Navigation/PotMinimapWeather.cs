@@ -122,7 +122,7 @@ internal sealed partial class PotMinimapWeather(string assets, string area = "sn
 
     // The city and outdoor atlas overlap on the same surface. Underground
     // patches can share XY with the surface or another floor but are distinct.
-    private static bool SamePositionLayer(string first, string second) =>
+    internal static bool SamePositionLayer(string first, string second) =>
         first == second || (first, second) is ("City_6104", "MapBack_07") or ("MapBack_07", "City_6104");
 
     // SIFT can recover an unexpected zoom or rotation. Confirm its projected
@@ -323,8 +323,19 @@ internal sealed partial class PotMinimapWeather(string assets, string area = "sn
         Cv2.MinMaxLoc(scores, out _, out double best, out _, out var peak, valid);
         if (best < MinScore || !double.IsFinite(best) || blocks && blockPeak != peak) return null;
 
-        var position = new WorldPoint(source.Left - (lookup.X + peak.X + width / 2.0) / source.ScaleX,
-            source.Top - (lookup.Y + peak.Y + height / 2.0) / source.ScaleY);
+        // Refine only a unique concave peak, never the match score or its
+        // ambiguity margin. A whole atlas pixel can exceed the final tolerance.
+        double Refine(int u, int v)
+        {
+            if (peak.X < u || peak.Y < v || peak.X + u >= scores.Cols || peak.Y + v >= scores.Rows ||
+                valid.At<byte>(peak.Y - v, peak.X - u) == 0 || valid.At<byte>(peak.Y + v, peak.X + u) == 0)
+                return 0;
+            double a = scores.At<float>(peak.Y - v, peak.X - u);
+            double b = scores.At<float>(peak.Y + v, peak.X + u);
+            return best > a && best > b ? .5 * (b - a) / (2 * best - a - b) : 0;
+        }
+        var position = new WorldPoint(source.Left - (lookup.X + peak.X + Refine(1, 0) + width / 2.0) / source.ScaleX,
+            source.Top - (lookup.Y + peak.Y + Refine(0, 1) + height / 2.0) / source.ScaleY);
         if (position.DistanceTo(anchor) > radius + 0.7) return null;
         Cv2.Circle(valid, peak, (int)Math.Ceiling(6 * Math.Max(source.ScaleX, source.ScaleY)), Scalar.Black, -1);
         Cv2.MinMaxLoc(scores, out _, out double competitor, out _, out _, valid);

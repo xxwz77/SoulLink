@@ -1,4 +1,6 @@
 using System.Buffers.Binary;
+using System.Runtime.Intrinsics;
+using System.Runtime.Intrinsics.X86;
 using System.Runtime.InteropServices;
 using OpenCvSharp;
 using OpenCvSharp.Features2D;
@@ -19,6 +21,13 @@ internal readonly record struct MapTransform(double A, double B, double X, doubl
         var square = A * A + B * B;
         return new Point((int)Math.Round((A * x + B * y) / square), (int)Math.Round((-B * x + A * y) / square));
     }
+}
+
+internal sealed class PreflightMap : IDisposable
+{
+    internal IMapFeatures? Value;
+    internal IMapFeatures? Take() => Interlocked.Exchange(ref Value, null);
+    public void Dispose() => Take()?.Dispose();
 }
 
 internal interface IMapFeatures : IDisposable
@@ -73,15 +82,37 @@ internal sealed class SeatMapFeatures : IMapFeatures
     private const int DescriptorBytes = 128;
     private const int Cell = MapPack.Cell;
     private readonly MapPack? _pack;
+    private readonly MappedCells? _mapped;
     private readonly Point2f[] _points;
     private readonly Mat _bytes;
     private readonly SIFT _sift;
     private readonly Dictionary<(int X, int Y), List<int>> _cells = new();
     private readonly int _layer;
     private Mat? _floatDescriptors;
-    private Mat? _localFloat;
-    private Point2f[] _localPoints = [];
-    private (int X, int Y)? _localCenter;
+    internal sealed class Window : IDisposable
+    {
+        internal Mat? Descriptors;
+        internal Point2f[] Points = [];
+        internal (int X, int Y)? Center;
+        public void Dispose()
+        {
+            Descriptors?.Dispose();
+            Descriptors = null;
+            Points = [];
+            Center = null;
+        }
+    }
+    private Window local = new();
+
+    // Coordinator holds its native matcher lock during the call. Each lane
+    // retains only its own small converted window across alternating calls.
+    internal MapTransform? LocateWindow(Window window, Mat gray, Mat mask, WorldPoint at)
+    {
+        var own = local;
+        local = window;
+        try { return Locate(gray, mask, at); }
+        finally { local = own; }
+    }
     private FlannBasedMatcher? _global;
 
     internal SeatMapFeatures(MapPack pack)
@@ -99,16 +130,25 @@ internal sealed class SeatMapFeatures : IMapFeatures
         var packaged = Path.Combine(AppContext.BaseDirectory, "Assets", "Map", "Teyvat");
         var directory = Directory.Exists(packaged) ? packaged : Path.Combine(bgiRoot, "Assets", "Map", "Teyvat");
         string map = Path.Combine(directory, $"Teyvat_0_{layer}_SIFT");
-        var records = ExecutionData.MapBytes(map + ".kp.bin");
+        if (layer == 2048 && ExecutionData.HasCells)
+        {
+            _mapped = new MappedCells();
+            _points = [];
+            _bytes = new Mat();
+            _sift = SIFT.Create(280, contrastThreshold: 0.013);
+            return;
+        }
+        using var records = ExecutionData.OpenMap(map + ".kp.bin");
         if (records.Length < FeatureRecordBytes || records.Length % FeatureRecordBytes != 0)
             throw new InvalidDataException("地图特征点记录损坏。");
 
         _points = new Point2f[records.Length / FeatureRecordBytes];
         var width = 22 * layer;
         var height = 19 * layer;
+        Span<byte> row = stackalloc byte[FeatureRecordBytes];
         for (var i = 0; i < _points.Length; i++)
         {
-            var row = records.AsSpan(i * FeatureRecordBytes, FeatureRecordBytes);
+            records.ReadExactly(row);
             var point = new Point2f(BinaryPrimitives.ReadSingleLittleEndian(row), BinaryPrimitives.ReadSingleLittleEndian(row[4..]));
             if (!float.IsFinite(point.X) || !float.IsFinite(point.Y) || point.X < 0 || point.Y < 0 || point.X >= width || point.Y >= height)
                 throw new InvalidDataException("地图特征点坐标损坏。");
@@ -121,7 +161,7 @@ internal sealed class SeatMapFeatures : IMapFeatures
                 list.Add(i);
             }
         }
-        _bytes = Cv2.ImDecode(ExecutionData.MapBytes(map + ".mat.png"), ImreadModes.Grayscale);
+        _bytes = ReadDescriptors(map + ".mat.png");
         try
         {
             if (_bytes.Empty() || _bytes.Cols != DescriptorBytes || _bytes.Rows != _points.Length)
@@ -133,6 +173,23 @@ internal sealed class SeatMapFeatures : IMapFeatures
             _bytes.Dispose();
             throw;
         }
+    }
+
+    private static unsafe Mat ReadDescriptors(string path)
+    {
+        using var input = ExecutionData.OpenMap(path);
+        using var mapping = System.IO.MemoryMappedFiles.MemoryMappedFile.CreateFromFile(input, null, 0,
+            System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read, HandleInheritability.None, true);
+        using var view = mapping.CreateViewAccessor(0, 0, System.IO.MemoryMappedFiles.MemoryMappedFileAccess.Read);
+        byte* ptr = null;
+        var handle = view.SafeMemoryMappedViewHandle;
+        handle.AcquirePointer(ref ptr);
+        try
+        {
+            using var image = Mat.FromPixelData(1, checked((int)input.Length), MatType.CV_8UC1, (IntPtr)ptr);
+            return Cv2.ImDecode(image, ImreadModes.Grayscale);
+        }
+        finally { handle.ReleasePointer(); }
     }
 
     public static Point2f ImagePoint(WorldPoint point, int layer)
@@ -154,6 +211,7 @@ internal sealed class SeatMapFeatures : IMapFeatures
         if (_pack != null) return _pack.ContainsFeatures(at);
         int count = 0;
         var cell = CellAt(ImagePoint(at, _layer));
+        if (_mapped != null) return _mapped.Window(cell) >= 30;
         foreach (var indices in Neighborhood(cell))
             if ((count += indices.Count) >= 30) return true;
         return false;
@@ -168,27 +226,33 @@ internal sealed class SeatMapFeatures : IMapFeatures
             return null;
 
         Point2f[] trainPoints;
-        DMatch[][] neighbors;
+        IEnumerable<DMatch> candidates;
         if (_layer == 2048)
         {
             if (prior is not { } expected)
                 throw new InvalidOperationException("局部小地图匹配需要可验证的参考位置。");
             EnsureLocal(ImagePoint(expected, _layer));
-            if (_localFloat is null || _localPoints.Length < 8)
+            if (local.Descriptors is null || local.Points.Length < 8)
                 return null;
-            using var bruteForce = new BFMatcher(NormTypes.L2);
-            neighbors = bruteForce.KnnMatch(descriptors, _localFloat, 2);
-            trainPoints = _localPoints;
+            if (local.Descriptors.Type() == MatType.CV_32FC1)
+            {
+                using var bf = new BFMatcher(NormTypes.L2);
+                candidates = bf.KnnMatch(descriptors, local.Descriptors, 2)
+                    .Where(pair => pair.Length == 2 && pair[0].Distance < .77 * pair[1].Distance).Select(pair => pair[0]);
+            }
+            else candidates = LocalMatches(descriptors, local.Descriptors);
+            trainPoints = local.Points;
         }
         else
         {
             EnsureGlobal();
-            neighbors = _global!.KnnMatch(descriptors, 2);
+            candidates = _global!.KnnMatch(descriptors, 2)
+                .Where(pair => pair.Length == 2 && pair[0].Distance < .77 * pair[1].Distance)
+                .Select(pair => pair[0]);
             trainPoints = _points;
         }
 
-        var matches = neighbors.Where(pair => pair.Length == 2 && pair[0].Distance < 0.77 * pair[1].Distance)
-            .Select(pair => pair[0]).OrderBy(match => match.Distance).DistinctBy(match => match.TrainIdx).ToArray();
+        var matches = candidates.OrderBy(match => match.Distance).DistinctBy(match => match.TrainIdx).ToArray();
         if (matches.Length < 8)
             return null;
 
@@ -216,6 +280,80 @@ internal sealed class SeatMapFeatures : IMapFeatures
         return transform;
     }
 
+    internal static unsafe List<DMatch> LocalMatches(Mat descriptors, Mat train)
+    {
+        var accepted = new List<DMatch>(descriptors.Rows);
+        using var query = new Mat();
+        using var exact = new Mat();
+        if (Avx2.IsSupported && train.IsContinuous() && train.Cols == DescriptorBytes && descriptors.Cols == DescriptorBytes)
+        {
+            descriptors.ConvertTo(query, MatType.CV_8U);
+            query.ConvertTo(exact, MatType.CV_32F);
+            // SIFT normally returns byte-valued floats. Only use integer
+            // distance if conversion is lossless for this particular frame.
+            if (Cv2.Norm(descriptors, exact, NormTypes.L1) == 0 && query.IsContinuous())
+            {
+                int count = query.Rows, rows = train.Rows;
+                nint source = query.Data, reference = train.Data;
+                if ((long)count * rows >= 60000 && Cv2.GetNumThreads() >= 2)
+                {
+                    int split = count / 2;
+                    var tail = new List<DMatch>(count-split);
+                    Parallel.Invoke(
+                        () => MatchBytes((byte*)source, 0, split, (byte*)reference, rows, accepted),
+                        () => MatchBytes((byte*)source, split, count, (byte*)reference, rows, tail));
+                    accepted.AddRange(tail);
+                }
+                else MatchBytes((byte*)source, 0, count, (byte*)reference, rows, accepted);
+                GC.KeepAlive(train);
+                GC.KeepAlive(query);
+                return accepted;
+            }
+        }
+        using var full = new Mat();
+        train.ConvertTo(full, MatType.CV_32F);
+        using var matcher = new BFMatcher(NormTypes.L2);
+        foreach (var pair in matcher.KnnMatch(descriptors, full, 2))
+            if (pair.Length == 2 && pair[0].Distance < .77 * pair[1].Distance) accepted.Add(pair[0]);
+        return accepted;
+    }
+
+    // 128 * 255^2 < 2^24. Squared distances are exact both here and in
+    // float L2. Preserve original ties and compare the same two float roots.
+    private static unsafe void MatchBytes(byte* query, int start, int count, byte* train, int rows, List<DMatch> accepted)
+    {
+        static Vector256<int> Square(Vector256<short> a, byte* b)
+        {
+            var delta = Avx2.Subtract(a, Avx2.ConvertToVector256Int16(b));
+            return Avx2.MultiplyAddAdjacent(delta, delta);
+        }
+        query += start*DescriptorBytes;
+        for (int i=start; i<count; i++, query+=DescriptorBytes)
+        {
+            var a = Avx2.ConvertToVector256Int16(query);
+            var b = Avx2.ConvertToVector256Int16(query+16);
+            var c = Avx2.ConvertToVector256Int16(query+32);
+            var d = Avx2.ConvertToVector256Int16(query+48);
+            var e = Avx2.ConvertToVector256Int16(query+64);
+            var f = Avx2.ConvertToVector256Int16(query+80);
+            var g = Avx2.ConvertToVector256Int16(query+96);
+            var h = Avx2.ConvertToVector256Int16(query+112);
+            int best = int.MaxValue, second = int.MaxValue, index = -1;
+            byte* p = train;
+            for (int k=0; k<rows; k++, p+=DescriptorBytes)
+            {
+                var lo = Square(a,p)+Square(b,p+16)+Square(c,p+32)+Square(d,p+48);
+                var hi = Square(e,p+64)+Square(f,p+80)+Square(g,p+96)+Square(h,p+112);
+                int dist = Vector256.Sum(lo+hi);
+                if (dist >= second) continue;
+                if (dist < best) { second = best; best = dist; index = k; }
+                else second = dist;
+            }
+            float distance = MathF.Sqrt(best);
+            if (distance < .77 * MathF.Sqrt(second)) accepted.Add(new DMatch(i,index,distance));
+        }
+    }
+
     internal static SeatMapFeatures PrepareGlobal(string root)
     {
         var features = new SeatMapFeatures(root, 256);
@@ -232,6 +370,7 @@ internal sealed class SeatMapFeatures : IMapFeatures
         _global = new FlannBasedMatcher();
         _global.Add([_floatDescriptors]);
         _global.Train();
+        _bytes.Dispose();
     }
 
     private IEnumerable<List<int>> Neighborhood((int X, int Y) cell)
@@ -242,59 +381,62 @@ internal sealed class SeatMapFeatures : IMapFeatures
                     yield return indices;
     }
 
-    private void EnsureLocal(Point2f center)
+    private unsafe void EnsureLocal(Point2f center)
     {
         var cell = CellAt(center);
-        if (_localCenter == cell)
+        if (local.Center == cell)
             return;
-        var rows = new List<int>();
-        if (_pack == null)
-            foreach (var indices in Neighborhood(cell)) rows.AddRange(indices);
-        var tiled = _pack?.Nearby(cell).SelectMany(group => group).ToArray();
-        int count = tiled?.Length ?? rows.Count;
+        var groups = _pack?.Nearby(cell).ToArray();
+        var indices = groups == null && _mapped == null ? Neighborhood(cell).ToArray() : null;
+        int count = _mapped?.Window(cell) ?? groups?.Sum(g => g.Count) ?? indices!.Sum(g => g.Count);
         var points = new Point2f[count];
         Mat? next = null;
         if (count > 0)
         {
             using var bytes = new Mat(count, DescriptorBytes, MatType.CV_8UC1);
-            var buffer = new byte[DescriptorBytes];
-            for (var i = 0; i < count; i++)
+            int dest = 0;
+            if (_mapped != null) _mapped.Window(cell, points, bytes);
+            else if (groups != null)
             {
-                if (tiled != null)
-                {
-                    var row = tiled[i];
-                    points[i] = row.Point;
-                    Marshal.Copy(row.Bytes, row.Offset, bytes.Ptr(i), DescriptorBytes);
-                }
-                else
-                {
-                    points[i] = _points[rows[i]];
-                    Marshal.Copy(_bytes.Ptr(rows[i]), buffer, 0, DescriptorBytes);
-                    Marshal.Copy(buffer, 0, bytes.Ptr(i), DescriptorBytes);
-                }
+                foreach (var group in groups)
+                    foreach (var row in group)
+                    {
+                        points[dest] = row.Point;
+                        Marshal.Copy(row.Bytes, row.Offset, bytes.Ptr(dest++), DescriptorBytes);
+                    }
             }
-            next = new Mat();
-            try { bytes.ConvertTo(next, MatType.CV_32FC1); }
-            catch { next.Dispose(); throw; }
+            else
+            {
+                foreach (var group in indices!)
+                    foreach (int index in group)
+                    {
+                        points[dest] = _points[index];
+                        Buffer.MemoryCopy(_bytes.Ptr(index).ToPointer(), bytes.Ptr(dest++).ToPointer(),
+                            DescriptorBytes, DescriptorBytes);
+                    }
+                GC.KeepAlive(_bytes);
+            }
+            if (Avx2.IsSupported) next = new Mat(bytes, new Rect(0, 0, DescriptorBytes, count));
+            else
+            {
+                next = new Mat();
+                try { bytes.ConvertTo(next, MatType.CV_32FC1); }
+                catch { next.Dispose(); throw; }
+            }
         }
-        _localFloat?.Dispose();
-        _localFloat = next;
-        _localPoints = points;
-        _localCenter = cell;
+        local.Descriptors?.Dispose();
+        local.Descriptors = next;
+        local.Points = points;
+        local.Center = cell;
     }
 
     private static (int X, int Y) CellAt(Point2f p) => ((int)p.X / Cell, (int)p.Y / Cell);
 
-    internal void ClearLocalWindow()
-    {
-        _localFloat?.Dispose();
-        _localFloat = null;
-        _localCenter = null;
-        _localPoints = [];
-    }
+    internal void ClearLocalWindow() => local.Dispose();
 
     public void Dispose()
     {
+        _mapped?.Dispose();
         _global?.Dispose();
         _floatDescriptors?.Dispose();
         ClearLocalWindow();

@@ -86,7 +86,7 @@ internal static class CoopGuestBgiPreparation
         finally { gate.Release(); }
     }
 
-    private static bool IsOnlyInstance(int session, int pid)
+    internal static bool IsOnlyInstance(int session, int pid)
     {
         var processes = Process.GetProcessesByName("BetterGI");
         try { return processes.Any(p => p.Id == pid) && processes.All(p => p.Id == pid || p.SessionId != session); }

@@ -6,6 +6,8 @@ internal sealed partial class SeatNavigation
 {
     private static void VerifyRouteCourse()
     {
+        VerifyMavuikaTravel();
+        VerifyAuthoredCurve();
         if (!RouteCourse.CanWaitForFix(new(20,0), new(19,0), new(0,0), 100, 0) ||
             RouteCourse.CanWaitForFix(new(20,0), new(19,0), new(0,0), 156, 0) ||
             RouteCourse.CanWaitForFix(new(20,0), new(19,0), new(0,0), 100, null) ||
@@ -33,6 +35,20 @@ internal sealed partial class SeatNavigation
             if (!GroundFlow.Agrees(first, second, 3, -1) || GroundFlow.Agrees(first, second, -3, 1) ||
                 GroundFlow.Agrees(first, first, 1, 0) || GroundFlow.Agrees(first, second, 0, 3))
                 throw new InvalidDataException("地形光流未区分前进、反向、静止或横移。");
+            using var frame = new Mat(240,300,MatType.CV_8UC3,Scalar.Black);
+            using var roi = new Mat(frame, SeatVision.MiniMap);
+            using var flow = new GroundFlow();
+            WorldPoint flowGoal = new(30, -10);
+            var prior = new MotionPrior(flowGoal, 1.35);
+            first.CopyTo(roi);
+            flow.Remember(frame, prior, 1000);
+            second.CopyTo(roi);
+            WorldPoint? Trace(long ms, double bearing, WorldPoint target, long fix = 1000) =>
+                flow.Track(frame, prior, fix, ms, default, target, 1, 0, bearing);
+            if (Trace(500, 162, flowGoal) is not WorldPoint result || result.DistanceTo(new(3,-1)) > .2 ||
+                Trace(500, 0, flowGoal) != null || Trace(500, 162, new(10,-3)) != null ||
+                Trace(500, 162, flowGoal, 1001) != null || Trace(GroundFlow.BridgeMs + 1, 162, flowGoal) != null)
+                throw new InvalidDataException("地形续行未校验实测位置、方向、接近距离或有效时间。");
         }
         using (var atlas = new Mat(104,104,MatType.CV_32FC1))
         using (var mask = new Mat(84,84,MatType.CV_8UC1, Scalar.White))
@@ -97,6 +113,28 @@ internal sealed partial class SeatNavigation
             wall.HoldUp(Sample(SeatMotion.Normal, 2763.6, 9412.7, 120), 1203))
             throw new InvalidDataException("独立翻越样本未通过。");
 
+        var approachNode = new SeatWaypoint(74, new(7954.14,8773.84), "path", "climb", "", "", 0, []);
+        var approachLine = new RouteSegment(new(7956.46,8772.12), approachNode.Point, 1.6);
+        var approachRoute = new RouteCourse(approachLine);
+        if (!approachRoute.ShortApproach(approachNode) ||
+            approachRoute.ShortApproach(approachNode with { Action = "combat_script" }) ||
+            new RouteCourse(approachLine, true).ShortApproach(approachNode) ||
+            approachRoute.MissedApproach(approachLine.Start, 1.7, 1.35) ||
+            !approachRoute.MissedApproach(new(7950.4,8775.5), 1.7, 1.35))
+            throw new InvalidDataException("短攀爬段越点后未停止或干扰了脚本。");
+
+        var afterClimb = new RouteCourse.WallTraversal();
+        var foot = Sample(SeatMotion.Normal, 2683.9, 9450.2, 115);
+        if (!afterClimb.HoldUp(Sample(SeatMotion.Climbing, 2681.5, 9448.5, 135), 0) ||
+            !afterClimb.HoldUp(Sample(SeatMotion.Normal, 2681.5, 9448.5, 135), 200) ||
+            afterClimb.HoldUp(foot, 600) ||
+            afterClimb.RetryApproach(foot, 4.9, 1.35, true, 750, true) ||
+            afterClimb.RetryApproach(foot, 4.9, 1.35, true, 1810, true) ||
+            !afterClimb.RetryApproach(foot, 4.9, 1.35, true, 1920, true) || !afterClimb.Cleared ||
+            afterClimb.RetryApproach(foot, 4.9, 1.35, true, 2030, true) ||
+            afterClimb.RetryApproach(foot, 3.7, 1.35, true, 3300, true))
+            throw new InvalidDataException("翻墙后地面受阻只允许有限越障，不得连续重新起飞。");
+
         if (wall.RetryApproach(climb with { Motion = SeatMotion.Normal }, 5, 1.35, true, 1400) ||
             wall.RetryApproach(climb with { Motion = SeatMotion.Normal }, 4, 1.35, true, 2520) ||
             wall.RetryApproach(climb with { Motion = SeatMotion.Normal }, 4, 1.35, true, 3510) ||
@@ -140,6 +178,18 @@ internal sealed partial class SeatNavigation
             !cornerWall.Cleared || cornerWall.Attached)
             throw new InvalidDataException("屋角转向后未及时结束强制前进。");
         var jumpApproach = new RouteCourse.JumpApproach();
+        var blockedJump = new RouteCourse.JumpApproach();
+        var blockedPose = new Pose(new(2689.5, 9324.5), 0, SeatMotion.Normal, 340);
+        var jumpHeading = TargetHeading(blockedPose.Point, new(2686.833, 9323.6953));
+        if (blockedJump.RecheckHeading(blockedPose, jumpHeading, 3.1, true, 100) ||
+            blockedJump.RecheckHeading(blockedPose with { WaitMs = 50 }, jumpHeading, 3.1, true, 900) ||
+            blockedJump.RecheckHeading(blockedPose, jumpHeading, 3.1, true, 1000) ||
+            blockedJump.RecheckHeading(blockedPose with { Arrow = 20 }, jumpHeading, 3.1, true, 1800) ||
+            blockedJump.RecheckHeading(blockedPose, jumpHeading, 3.1, true, 1900) ||
+            blockedJump.RecheckHeading(blockedPose, jumpHeading, 3.1, true, 2400) ||
+            !blockedJump.RecheckHeading(blockedPose, jumpHeading, 3.1, true, 2750) ||
+            blockedJump.RecheckHeading(blockedPose, jumpHeading, 3.1, true, 3600))
+            throw new InvalidDataException("跳跃段在移动、重定位或重复受阻时错误重置视角。");
         if (jumpApproach.Approaching(6, 0, 0) || !jumpApproach.Approaching(3.2, 0, 100) ||
             !jumpApproach.Approaching(2.5, 0, 700) || !jumpApproach.Approaching(2.4, 0, 1100) ||
             jumpApproach.Approaching(2.5, 0, 1500) || jumpApproach.Approaching(2.4, 90, 1600))
@@ -188,6 +238,19 @@ internal sealed partial class SeatNavigation
         var a = new SeatWaypoint(1, new(40, 0), "path", "dash", "", "", 0, []);
         var b = a with { Id = 2, Point = new(0, 0) };
         var c = b with { Id = 3, Point = new(-10, 0) };
+        var shortWalk = b with { Mode = "walk" };
+        var corner = new RouteCourse(new(new(3, 0), b.Point, 1.6));
+        var exitLeg = c with { Point = new(8, 16) };
+        if (!corner.AtShortCorner(shortWalk, exitLeg, new(1.55, .1), new(1.5, .1)) ||
+            corner.AtShortCorner(shortWalk, exitLeg with { Curve = new(new(1, 2), new(2, 1), []) },
+                new(1.55, .1), new(1.5, .1)) ||
+            corner.AtShortCorner(shortWalk with { Type = "target" }, exitLeg, new(1.5, 0), new(1.5, 0)) ||
+            corner.AtShortCorner(shortWalk with { Action = "log_output" }, exitLeg, new(1.5, 0), new(1.5, 0)) ||
+            corner.AtShortCorner(shortWalk with { SyncPoint = "wait" }, exitLeg, new(1.5, 0), new(1.5, 0)) ||
+            corner.AtShortCorner(shortWalk, null, new(1.5, 0), new(1.5, 0)) ||
+            corner.AtShortCorner(shortWalk, exitLeg, new(1.4, .8), new(1.4, .8)) ||
+            corner.AtShortCorner(shortWalk, exitLeg, new(1.4, 0), new(1.74, 0)))
+            throw new InvalidDataException("短段停滞放行必须保留目标、同步点和动作点。");
         var projection = new RouteProjection([a with { Type = "teleport" }, b,
             b with { Type = "orientation" }, c, a with { Type = "teleport" }, b], 1, false, a.Point, reviewed: false);
         var beforeMove = projection.ProjectRoute(new(25, 2), .5, 0);
@@ -207,6 +270,19 @@ internal sealed partial class SeatNavigation
             throw new InvalidDataException("横向偏离后原路线投影被截断、弯折或跨传送点。");
         var anchors = new Dictionary<int, SeatTeleportPoint> { [a.Id] = new("", "", a.Point, new(39,1)) };
         var line = new NavigationMap([a, b, c], anchors).Controller(1)!;
+        var file = SeatRoute.ReadFileRoute("""
+            {"info":{},"positions":[{"id":1,"type":"teleport","move_mode":"walk","x":40,"y":0},
+            {"id":2,"type":"orientation","move_mode":"walk","x":12,"y":0,"action":"combat_script",
+             "action_params":"万叶 keydown(W),wait(0.5),keyup(W)"},
+            {"id":3,"type":"path","move_mode":"walk","x":0,"y":0}]}
+            """u8.ToArray(), "", out _);
+        var namedMap = new NavigationMap(file, anchors);
+        var executed = file[1] with { Commands = SeatRoute.Compile(file[1].Strategy!, "万叶", file: true,
+            team: new HashSet<string> { "万叶" }) };
+        if (!MovesCamera(executed.Commands) || namedMap.Controller(2)!.ScriptedEntry ||
+            !namedMap.Controller(2, RouteCourse.MovesOrigin(executed))!.ScriptedEntry ||
+            namedMap.Controller(2, false)!.ScriptedEntry || namedMap.Segment(2)!.Value.Start != new WorldPoint(39, 1))
+            throw new InvalidDataException("具名策略位移或固定导航线错误。");
         if (!line.RollingCorner(b, c with { Point = new(0, 10) }) ||
             line.RollingCorner(b with { Action = "combat_script" }, c) ||
             line.RollingCorner(b with { SyncPoint = "wait" }, c) ||
@@ -354,7 +430,10 @@ internal sealed partial class SeatNavigation
             {
                 double noise = .18 * Math.Sin(frame * 1.7);
                 var fix = new WorldPoint(point.X + y*noise, point.Y - x*noise);
-                var (chord, trim) = RouteCourse.Select(track.Follow(new Pose(fix, camera.Forward, SeatMotion.Normal), speed, frame * 100, held.HasValue), camera.Forward!.Value,
+                var sample = new Pose(fix, camera.Forward, SeatMotion.Normal, actual + held,
+                    VerifiedForward: held.HasValue && !camera.NeedsConfirmation);
+                var (chord, trim) = RouteCourse.Select(track.Follow(sample, speed, frame * 100, held.HasValue,
+                    ground: !camera.NeedsConfirmation), camera.Forward!.Value,
                     point.DistanceTo(new(0,0)), held, camera.NeedsConfirmation);
                 held = chord;
                 if (trim != 0)
@@ -372,5 +451,66 @@ internal sealed partial class SeatNavigation
             runs++;
         }
         Console.WriteLine($"Route segments: {runs} simulated straight runs, peak offset {worst:F2}. Corners, actions, lost fixes and climb passed.");
+    }
+
+    private static void VerifyAuthoredCurve()
+    {
+        const string json = """
+            {"info":{"map_name":"Teyvat"},"positions":[
+              {"id":1,"x":0,"y":0,"type":"teleport","move_mode":"walk","soullink_layer":"cave"},
+              {"id":2,"x":40,"y":0,"type":"target","move_mode":"walk","action":"log_output","action_params":"finish",
+               "soullink_layer":"cave","soullink_curve":[{"x":0,"y":24},{"x":0,"y":24}]}]}
+            """;
+        static SeatWaypoint[] Read(string route) =>
+            SeatRoute.ReadFileRoute(System.Text.Encoding.UTF8.GetBytes(route), "万叶", out _);
+        var nodes = Read(json);
+        var anchors = new Dictionary<int, SeatTeleportPoint> { [1] = new("", "", new(0,0), new(0,0)) };
+        var map = new NavigationMap(nodes, anchors);
+        var course = map.Controller(1)!;
+        var mid = new WorldPoint(20,18);
+        var leg = course.Segment;
+        var bend = nodes[1] with { Type = "path", Mode = "run", Action = "", RouteLog = null };
+        var plain = bend with { Curve = null };
+        var line = new RouteCourse(leg with { Curve = null });
+        var next = plain with { Id = 3, Point = new(80, 0) };
+        var curvedNext = next with { Curve = bend.Curve };
+        if (!line.Straight(plain, next) || line.Straight(plain with { LandingDelay = 1 }, next) ||
+            course.Straight(bend, next) || line.Straight(plain, curvedNext) ||
+            course.RollingCorner(bend, next) || line.RollingCorner(plain, curvedNext) ||
+            RouteHorizon.Read([plain, curvedNext], 0) != null || PreviewDistance([plain, curvedNext], 0) != 0 ||
+            MavuikaTravel.Eligible(bend, course) || MavuikaTravel.StraightRun([plain, curvedNext], 0, line) != 0 ||
+            WalkingLeg.Plan(plain, curvedNext, false, false).StayMounted ||
+            WalkingLeg.Plan(bend, next, false, false).Ride)
+            throw new InvalidDataException("曲线或落地等待被当成普通直线连续通过。");
+        var overlay = new RouteProjection(nodes, 1, false, default(WorldPoint), reviewed:false, navigationMap:map);
+        var projected = overlay.ProjectRoute(default, 1, 0);
+        if (nodes.Length != 2 || nodes[1].Action != "log_output" || nodes[1].Curve == null ||
+            leg.Offset(mid) > .01 || leg.Offset(new(20,0)) < 10 ||
+            leg.Ahead(mid, 4).X < 23 || leg.Ahead(mid, 200) != nodes[1].Point ||
+            Math.Abs(SeatVision.AngleDifference(course.Bearing(default, 4), TargetHeading(default,new(0,1)))) > 12 ||
+            new GroundTrack(leg,true).NeedsCorrection(mid, 5000) ||
+            overlay.ActiveSegment?.Curve != leg.Curve || projected.Length != 33 ||
+            projected[16] != RouteProjection.Project(default, mid, 1, 0))
+            throw new InvalidDataException("手绘曲线的原始节点、动作、转向或偏航投影不一致。");
+        var multi = Read(json.Replace("\"soullink_curve\":", """
+            "soullink_bends":[{"x":10,"y":8,"in":{"x":-3,"y":0},"out":{"x":3,"y":0}},
+                              {"x":28,"y":-6,"in":{"x":-4,"y":0},"out":{"x":4,"y":0}}],"soullink_curve":
+            """));
+        var multiLeg = new NavigationMap(multi, anchors).Segment(1)!.Value;
+        if (multi.Length != 2 || multi[1].Curve?.Bends.Length != 2 ||
+            multiLeg.Offset(new(10,8)) > .001 || multiLeg.Offset(new(28,-6)) > .001 ||
+            multiLeg.Along(new(10,8)) >= multiLeg.Along(new(28,-6)) || multiLeg.End != nodes[1].Point)
+            throw new InvalidDataException("多弯曲线丢失形状或改变了路线节点。");
+        anchors[1] = anchors[1] with { Arrival = new(2, 1) };
+        var shifted = new NavigationMap(nodes, anchors).Segment(1)!.Value;
+        if (shifted.Start != new WorldPoint(2,1) || shifted.Offset(shifted.Start) > .01)
+            throw new InvalidDataException("曲线没有使用实际传送落点。");
+        foreach (var invalid in new[] { json.Replace("24", "1e500"), json.Replace("target", "teleport"),
+            json.Replace("walk", "fly"), json.Replace("cave\",\"soullink_curve", "other\",\"soullink_curve") })
+        {
+            try { Read(invalid); }
+            catch (Exception ex) when (ex is InvalidDataException or NotSupportedException) { continue; }
+            throw new InvalidDataException("无效曲线被接受。");
+        }
     }
 }

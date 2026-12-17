@@ -14,19 +14,48 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
     // A map pin and a chooser row share the same icon. Require the white
     // label on its right, with empty margins above and below the label.
     // Refuse duplicate icons instead of guessing between two destinations.
-    internal Point? TeleportChoice(Mat frame, string kind)
+    internal Point? TeleportChoice(Mat frame, string kind) => TeleportChoice(frame, kind, null, out _);
+
+    internal Point? TeleportChoice(Mat frame, string kind, bool? layered, out bool ambiguous)
     {
+        ambiguous = false;
         if (frame.Width != 1920 || frame.Height != 1080 || Slider(frame) == null) return null;
         string icon = kind == "Goddess" ? "StatueOfTheSeven.png" : "TeleportWaypoint.png";
         if (Find(frame, icon, MapPointList, minimum: .83) is not { } hit ||
             !ChoiceLabel(frame, hit)) return null;
-        foreach (var range in new[] { (MapPointList.Top, hit.Y - 33), (hit.Y + 33, MapPointList.Bottom) })
+        var rows = new List<Point> { hit };
+        var pending = new Stack<(int Top, int Bottom)>();
+        pending.Push((MapPointList.Top, hit.Y - 33));
+        pending.Push((hit.Y + 33, MapPointList.Bottom));
+        while (pending.TryPop(out var range))
         {
             if (range.Item2 - range.Item1 < 40) continue;
             var strip = new Rect(MapPointList.X, range.Item1, MapPointList.Width, range.Item2 - range.Item1);
-            if (Find(frame, icon, strip, minimum: .83) is { } other && ChoiceLabel(frame, other)) return null;
+            if (Find(frame, icon, strip, minimum: .83) is not { } other || !ChoiceLabel(frame, other)) continue;
+            ambiguous = true;
+            if (layered == null || kind != "TeleportWaypoint" || rows.Count >= 2) return null;
+            rows.Add(other);
+            pending.Push((range.Top, other.Y - 33));
+            pending.Push((other.Y + 33, range.Bottom));
+        }
+        if (rows.Count == 2)
+        {
+            var a = MenuLayer(rows[0]);
+            var b = MenuLayer(rows[1]);
+            if (!a.HasValue || !b.HasValue || a == b) return null;
+            hit = a == layered ? rows[0] : rows[1];
+            ambiguous = false;
         }
         return new Point(hit.X + 86, hit.Y);
+
+        bool? MenuLayer(Point p)
+        {
+            int White(int x, int y, int w, int h) => Pixels(frame, new Rect(p.X+x,p.Y+y,w,h),
+                Scalar.All(188), Scalar.All(255));
+            int upper = White(9,10,11,5), lower = White(9,17,11,4);
+            if (upper >= 29 && lower >= 12 && White(12,15,4,2) < 6) return true;
+            return upper + lower < 5 ? false : null;
+        }
     }
 
     private static bool ChoiceLabel(Mat frame, Point icon)
@@ -143,7 +172,7 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
     // a held drag, the terrain under the initial contact follows the pointer too.
     internal Point? InteriorPan(Mat frame, ref (int X, int Y) move, bool retry)
     {
-        double factor = Math.Min(1, (retry ? 730 : 1020) / Math.Max(1, double.Hypot(move.X, move.Y)));
+        double factor = SeatMapDrag.InteriorScale(move.X, move.Y, retry);
         for (int i = 0; i < 3; i++, factor *= 0.75)
         {
             int dx = (int)Math.Round(move.X * factor), dy = (int)Math.Round(move.Y * factor);
@@ -256,6 +285,18 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
             }
             return hits;
         }
+    }
+
+    // The bike's Space label sits at the left edge of MotionKeys, unlike
+    // normal gliding. Match both white edges and the darker text between.
+    internal static bool BikeJetPrompt(Mat frame)
+    {
+        if (frame.Width != GameWindow.Width || frame.Height != GameWindow.Height ||
+            frame.Type() != MatType.CV_8UC3) return false;
+        int White(int y, int h) => Pixels(frame, new Rect(MotionKeys.X, y, 55, h),
+            Scalar.All(208), Scalar.All(255));
+        return White(1027, 4) >= 185 && White(1048, 4) >= 185 &&
+            White(1031, 17) is >= 430 and <= 745 && White(1054, 4) < 65;
     }
 
     public SeatMotion Motion(Mat frame)

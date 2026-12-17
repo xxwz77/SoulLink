@@ -37,6 +37,16 @@ internal static class Program
         if (args is ["--check-bgi", var folder, .. var options] && options.Length <= 1)
             return BgiRouteAudit.Run(folder, options.FirstOrDefault());
 #if SOLO_MAP_REPLAY
+        if (args is ["--verify-cells", var cellDir]) return SeatNavigation.VerifyCells(cellDir);
+        if (args is ["--bench-map", var dir, var variant]) return SeatNavigation.BenchMap(dir, variant);
+        if (args is ["--probe-import" or "--probe-pans", var routesDir, var dataDir])
+        {
+            using var snapshot = SeatNavigation.BindImport(dataDir);
+            return SeatNavigation.ProbeRoutes(routesDir, args[0]=="--probe-pans");
+        }
+        if (args is ["--probe-navigation", var probes]) return SeatNavigation.ProbeRoutes(probes);
+        if (args is ["--probe-scene", var sceneRoot]) return SeatNavigation.ProbeScene(sceneRoot);
+        if (args is ["--probe-minimap", var framesRoot]) return SeatNavigation.ProbeMinimap(framesRoot);
         if (args is ["--verify-overlap", var directoryOfCaptures])
         {
             Cv2.SetNumThreads(2);
@@ -283,6 +293,16 @@ internal static class Program
         Action<string> stage, Action<string> diagnostic, Action<string?> failureReason,
         Func<GameScreen, Mat, string> consult, CancellationToken ct)
     {
+        if (job.IsWorldProbe)
+        {
+            stage("发车前检查游戏主界面 · ");
+            diagnostic("game-check");
+            if (Running("BetterGI")) throw new NavigationFailure("BetterGI 仍在运行，未接管游戏");
+            if (!Running("YuanShen", "GenshinImpact")) { report("absent"); return; }
+            using var window = new GameWindow(ct);
+            report(await WorldPreflight.RunAsync(window, entry, () => !Running("BetterGI"), ct));
+            return;
+        }
         if (job.IsGuestRelease)
         {
             stage("确认离开本车房主世界 · ");
@@ -309,6 +329,7 @@ internal static class Program
             (Id: id, Routes: new GuestScriptAssets(root).SoloRoutes(id[0] - '0'))).ToArray();
         SeatWaypoint[]? fileNodes = null;
         MapPack? filePack = null;
+        using var preparedMap = new PreflightMap();
         bool needsAvatar = false;
         int checkingNode = 0;
         void InspectNode(int id) => checkingNode = id;
@@ -322,7 +343,10 @@ internal static class Program
         {
             try
             {
-                fileNodes = SeatRoute.ParseFile(bytes, "", out needsAvatar, InspectNode);
+                var parsed = SeatRoute.ParseFile(bytes, "", out needsAvatar, InspectNode);
+                if (parsed.Any(node => node.Action == "fight") != (job.Fight != null))
+                    throw new NotSupportedException("战斗配置与路线不一致。");
+                fileNodes = parsed;
                 filePack = MapPack.TryForRoute(fileNodes, ct);
                 if (filePack != null)
                 {
@@ -341,7 +365,7 @@ internal static class Program
                 {
                     checkingNode = 0;
                     var catalog = new SeatTeleportCatalog(root);
-                    using var mini = ExecutionData.SharedMap(2048) ?? new SeatMapFeatures(root, 2048);
+                    var mini = preparedMap.Value = ExecutionData.SharedMap(2048) ?? new SeatMapFeatures(root, 2048);
                     SeatRoute.CheckFileMap(fileNodes, catalog, mini, ct, InspectNode);
                 }
             }
@@ -451,7 +475,7 @@ internal static class Program
             };
         }
         using var nav = new SeatNavigation(root, game, ct)
-            { Diagnostic = diagnostic, Shots = shots, FileMap = filePack };
+            { Diagnostic = diagnostic, Shots = shots, FileMap = filePack, PreflightMap = preparedMap.Take() };
         try
         {
             using var party = new PotParty(game);
@@ -465,9 +489,11 @@ internal static class Program
                     if (!guest) report(label + " · " + message);
                 }
                 Step("核对当前世界");
-                bool exited = await party.VerifySoloAsync(ct, Step, probe);
+                bool checkAccess = probe && (!job.Solo || job.ExitOnly);
+                bool exited = await party.VerifySoloAsync(ct, Step, checkAccess);
                 ct.ThrowIfCancellationRequested();
-                if (probe || exited) entry("已确认单人世界，世界权限为确认后可加入");
+                if (checkAccess || exited) entry("已确认单人世界，世界权限为确认后可加入");
+                else if (probe) entry("已确认单人世界");
                 if (job.ExitOnly || exited) entry(exited ? PotRoutes.Exited : PotRoutes.AlreadySolo);
             }
             void PartyProgress(string code)
@@ -509,6 +535,11 @@ internal static class Program
                 await PrepareAsync("BGI", true);
                 await party.VerifyRoundAccountAsync(job.Self, ct);
                 if (needsAvatar) nav.Avatar = await party.DeployedAvatarAsync(ct);
+                if (job.Fight != null)
+                {
+                    var lineup = await party.StrategyPartyAsync(ct);
+                    nav.PrepareFight(job.Fight,lineup.Active,lineup.Members);
+                }
                 diagnostic("route-file");
                 nav.FileRouteMessage = message => report("BGI · 路线提示 · " + message);
                 nav.SoloProgress = point => { stage("BGI · " + point + " · "); report("BGI · " + point); };
@@ -534,7 +565,7 @@ internal static class Program
                         report(prefix + point);
                     };
                     nav.MoreSoloRoutes = i + 1 < testRoutes.Length || id != testGroups[^1].Id;
-                    await nav.RunAsync(testRoutes[i].Path);
+                    await nav.RunAsync(testRoutes[i].Path, job.Solo && job.MavuikaTravel);
                 }
                 stage(id + " 占位终点核对 · ");
                 var end = testRoutes[^1];
@@ -586,7 +617,7 @@ internal static class Program
                     nav.SoloProgress = point =>
                     {
                         stage(route + " · " + point + " · ");
-                        report(route + " · " + nav.Avatar + " · " + point);
+                        report(route + " · " + (nav.TravelAvatar ?? nav.Avatar) + " · " + point);
                     };
                 }
                 else nav.Rendezvous = point =>
@@ -610,14 +641,14 @@ internal static class Program
                         report($"{route} · 获得 {name} · {color}");
                         shots?.MarkLoot($"got-{name}-{stars}");
                     });
-                try { await nav.RunAsync(paths[i]); }
+                try { await nav.RunAsync(paths[i], job.Solo && job.MavuikaTravel); }
                 catch (InvalidOperationException) when (job.Solo && game.RevivedNearby && !ct.IsCancellationRequested)
                 {
                     game.RevivedNearby = false;
                     nav.Avatar = await party.DeployedAvatarAsync(ct);
                     report(route + " · 已就近复苏，重试当前路线");
                     diagnostic("route-" + route);
-                    await nav.RunAsync(paths[i]);
+                    await nav.RunAsync(paths[i], job.Solo && job.MavuikaTravel);
                 }
                 ct.ThrowIfCancellationRequested();
                 diagnostic("route-end-" + route);

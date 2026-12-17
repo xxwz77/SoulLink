@@ -39,6 +39,8 @@ internal sealed class CoopManualHostTasks
         string LocalAccountId, string HostUid, DateTimeOffset DispatchedAt, Guid DailyCommand,
         int SessionId, string OwnerSid, long LogonTime, FlowBgiRunReceipt Receipt)
     {
+        public DateTimeOffset? RetryRequestedAt { get; init; }
+        internal DateTimeOffset AttemptAt => RetryRequestedAt ?? DispatchedAt;
         internal bool Matches(CoopSelection selection, CoopPresenceRide ride) => Selection == selection &&
             Ride == ride.Ride && Execution == ride.Execution && Lease == ride.Lease && OnlineCommand == ride.OnlineCommand &&
             LocalAccountId == ride.LocalAccountId && HostUid == ride.HostUid && DispatchedAt == ride.DispatchedAt &&
@@ -82,7 +84,7 @@ internal sealed class CoopManualHostTasks
     }
 
     internal bool RecordDispatch(CoopPresenceAccess? access, CoopRideRequest request, int sessionId, string ownerSid,
-        DateTimeOffset requestedAt, FlowBgiRunReceipt receipt)
+        DateTimeOffset requestedAt, FlowBgiRunReceipt receipt, FlowBgiRunReceipt? retryOf = null)
     {
         var now = DateTimeOffset.UtcNow;
         if (access == null || sessionId <= 0 || string.IsNullOrWhiteSpace(ownerSid) || request.Ride == Guid.Empty ||
@@ -97,8 +99,9 @@ internal sealed class CoopManualHostTasks
             !CoopMainOnlineKey.TryFrom(selection, out var key) ||
             access.Host.GameSeats.ReadPresenceRide(selection) is not { DispatchedAt: { } dispatched, HostUid: { } uid } ride ||
             ride.Ride != request.Ride || ride.OnlineCommand == Guid.Empty || ride.GroupName != request.Group ||
-            ride.LocalAccountId != request.AccountId || dispatched < requestedAt || dispatched > receipt.ProcessStartUtc ||
-            receipt.ProcessStartUtc > now || receipt.ProcessStartUtc > dispatched.AddMinutes(2) ||
+            ride.LocalAccountId != request.AccountId || (retryOf == null ? dispatched < requestedAt : dispatched >= requestedAt) ||
+            dispatched > receipt.ProcessStartUtc || requestedAt > receipt.ProcessStartUtc ||
+            receipt.ProcessStartUtc > now || receipt.ProcessStartUtc > requestedAt.AddMinutes(2) ||
             !request.Members.Any(member => member.Position == 1 && member.Seat == request.Seat && member.Uid == uid)) return false;
 
         var daily = DailyOwner(access, key, selection, ride.LocalAccountId, ride.OnlineCommand);
@@ -108,7 +111,17 @@ internal sealed class CoopManualHostTasks
         lock (_gate)
         {
             var plan = _plans.GetValueOrDefault(id) ?? new SeatPlan(null, Guid.Empty, false);
-            if (plan.Dispatch is { } previous && (previous.Matches(selection, ride) || previous.DispatchedAt > dispatched)) return false;
+            if (retryOf != null)
+            {
+                if (plan.Dispatch is not { RetryRequestedAt: null } prior || !prior.Matches(selection, ride) ||
+                    prior.Receipt != retryOf || prior.SessionId != sessionId || prior.OwnerSid != ownerSid ||
+                    prior.LogonTime != identity.LogonTime || prior.Receipt.Exe != receipt.Exe ||
+                    prior.Receipt.ProcessStartUtc >= receipt.ProcessStartUtc ||
+                    ReadDispatchGroup(prior).State != BgiDispatchedGroupState.StartupFailed) return false;
+                evidence = evidence with { RetryRequestedAt = requestedAt };
+                _observed.Remove(selection.Seat);
+            }
+            else if (plan.Dispatch is { } previous && (previous.Matches(selection, ride) || previous.DispatchedAt > dispatched)) return false;
             bool armed = plan.FailureAction is { IsValid: true, Kind: not CoopMainOnlineActionKind.None } &&
                 plan.FailureEnabledAt <= ride.StartedAt;
             Write(id, plan.Ride == ride.Ride ? plan with { Dispatch = evidence } : plan with
@@ -162,7 +175,7 @@ internal sealed class CoopManualHostTasks
         {
             BgiDispatchedGroupState.Completed => group.EndedAt <= DateTime.Now &&
                 DispatchSessionStillAvailable(dispatch) ? "host-returned" : null,
-            BgiDispatchedGroupState.Failed or BgiDispatchedGroupState.Stopped or
+            BgiDispatchedGroupState.StartupFailed or BgiDispatchedGroupState.Failed or BgiDispatchedGroupState.Stopped or
                 BgiDispatchedGroupState.Superseded => "host-stopped",
             BgiDispatchedGroupState.Unavailable => null,
             _ => runtimeEnded ? "host-stopped" : null,
@@ -178,8 +191,8 @@ internal sealed class CoopManualHostTasks
             return LocalGroup.Stopped;
 
         var group = ReadDispatchGroup(dispatch);
-        if (group.State is BgiDispatchedGroupState.Stopped or BgiDispatchedGroupState.Superseded) return LocalGroup.Stopped;
-        if (group.State == BgiDispatchedGroupState.AwaitingStart && now > dispatched.AddMinutes(2)) return LocalGroup.Stopped;
+        if (group.State is BgiDispatchedGroupState.StartupFailed or BgiDispatchedGroupState.Stopped or BgiDispatchedGroupState.Superseded) return LocalGroup.Stopped;
+        if (group.State == BgiDispatchedGroupState.AwaitingStart && now > dispatch.AttemptAt.AddMinutes(7)) return LocalGroup.Stopped;
         if (group.State is not (BgiDispatchedGroupState.Completed or BgiDispatchedGroupState.Failed) ||
             group.StartedAt is not { } start || group.EndedAt is not { } end || end < start || end > now.LocalDateTime)
             return LocalGroup.Pending;
@@ -198,7 +211,7 @@ internal sealed class CoopManualHostTasks
 
     private static BgiDispatchedGroupStatus ReadDispatchGroup(HostedDispatch dispatch) =>
 #if COOP_DOGFOOD_MODULE
-        BgiDispatchedGroupEvidence.ReadHostedGroup(dispatch.Receipt, dispatch.DispatchedAt, dispatch.HostUid);
+        BgiDispatchedGroupEvidence.ReadHostedGroup(dispatch.Receipt, dispatch.AttemptAt, dispatch.HostUid);
 #else
         BgiDataCenter.ReadHostedGroup(dispatch.Receipt, dispatch.DispatchedAt, dispatch.HostUid);
 #endif

@@ -30,7 +30,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
     public void SetLobbyViewActive(FrameworkElement view, bool active) { }
     public object? GetService(Type serviceType) =>
         serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature =>
-            feature is Job.FileRouteCapability or Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
+            feature is Job.EnsureWorld or Job.FileRouteCapability or Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
         serviceType == typeof(PublicTask) ? (PublicTask)ExecuteFileAsync :
         serviceType == typeof(RunMatchedV1) ? (RunMatchedV1)ExecuteMatchedAsync :
         serviceType == typeof(RunRoutesV1) ? (RunRoutesV1)ExecuteRoutesAsync :
@@ -86,7 +86,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
     {
         if (operation != Job.FileRouteCapability) throw new NotSupportedException("当前执行器不支持此任务。");
         if (request.Length > Job.FileLimit * 2 ||
-            JsonSerializer.Deserialize<Job>(request) is not { FileRoute: not null, GamePath: null,
+            JsonSerializer.Deserialize<Job>(request) is not { FileRoute: not null, GamePath: null, Fight: null,
                 Coordinator: null, SaveScreenshots: false, Watch: false } job || !PotRoutes.ValidJob(job))
             throw new InvalidDataException("请核对本地路线和角色 UID。");
         return job;
@@ -191,6 +191,8 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
         Func<bool> authorized, CancellationToken ct)
     {
         if (!authorized()) throw new UnauthorizedAccessException();
+        if (operation == Job.EnsureWorld && request == "")
+            return RunAsync(accountId, Job.WorldProbe(), null, onEvent, authorized, ct);
         if (operation == PotRoutes.LeaveHost)
         {
             var leave = new Job("", 0, "", "", request, [], "", [], null, ExitOnly: true);
@@ -246,7 +248,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 ResourceCopy? maps = null;
                 Dictionary<string,byte[]>? routes = null;
 #else
-                var maps = job.IsGuestRelease ? null :
+                var maps = job.IsGuestRelease || job.IsWorldProbe ? null :
                     JsonSerializer.Deserialize<ResourceCopy>(ModuleMessaging.ModuleData("executor-maps", "maps-v1", id))
                         ?? throw new InvalidDataException("请先导入地图资源。");
                 Dictionary<string,byte[]>? routes = null;
@@ -261,9 +263,14 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 }
 #endif
                 if (!Current()) throw new OperationCanceledException();
+                var strategy = FightSource.ForRoute(job.FileRoute, () => !string.IsNullOrEmpty(verifiedUser)
+                    ? BgiPathResolver.GetBoundPath(verifiedUser)
+                    : throw new InvalidDataException("自动战斗需要已核验的会话。"), token);
+                if (!Current()) throw new OperationCanceledException();
                 await Wire.Write(pipe, job with
                 {
                     GamePath = resolved, Diagnostics = true, MapData = maps, RouteData = routes,
+                    Fight = strategy,
                     Coordinator = central > 0 ? new CoordinatorTicket(central, endpoint) : null
                 }, token).ConfigureAwait(false);
                 activity.Dispatched(verifiedUser);

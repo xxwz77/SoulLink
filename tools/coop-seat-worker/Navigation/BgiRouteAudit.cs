@@ -46,8 +46,18 @@ internal static class BgiRouteAudit
             int? packMissingNode = points == null || tiled == null ? null : Missing(nodes, points, tiled.ContainsFeatures);
             bool? packCoverage = expanded == true && tiled != null ? packMissingNode == null : null;
             int? segmentEnd = null;
-            try { if (packCoverage == true) segmentEnd = MissingSegment(nodes, points!, tiled!.ContainsFeatures); }
-            catch (NotSupportedException e)
+            try
+            {
+                if (packCoverage == true) segmentEnd = MissingSegment(nodes, points!, tiled!.ContainsFeatures);
+                else if (nodes.Any(n => n.Corridor != null || n.Curve != null))
+                {
+                    // Even without installed coverage, validate the exported
+                    // geometry. Runtime recompiles at the resolved spawn.
+                    var geometry = points ?? installedPoints ?? nodes.Select(n => n.Point).ToArray();
+                    _ = Samples(nodes, geometry).Count();
+                }
+            }
+            catch (Exception e) when (e is NotSupportedException or InvalidDataException)
             {
                 Console.WriteLine(JsonSerializer.Serialize(new { relative, parsed = false, reason = e.Message }));
                 continue;
@@ -163,12 +173,14 @@ internal static class BgiRouteAudit
             var to = points[i];
             if (nodes[i].Type != "teleport")
             {
-                var steps = (int)Math.Ceiling(from.DistanceTo(to) / 24);
+                var path = nodes[i].GroundPath(from, out _);
+                var steps = (int)Math.Ceiling((path?.Length ?? from.DistanceTo(to)) / 24);
                 if ((budget -= steps) < 0) throw new NotSupportedException("路线采样范围过大。");
                 for (int j = 1; j < steps; j++)
                 {
                     double t = (double)j / steps;
-                    yield return (nodes[i].Id, new(from.X + (to.X - from.X) * t, from.Y + (to.Y - from.Y) * t));
+                    yield return (nodes[i].Id, path != null ? path.At(t * path.Length) :
+                        new(from.X + (to.X - from.X) * t, from.Y + (to.Y - from.Y) * t));
                 }
             }
             from = to;

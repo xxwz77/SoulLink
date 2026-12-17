@@ -8,7 +8,20 @@ internal sealed class ExecutionData : IDisposable
 {
     private static readonly AsyncLocal<Job?> current = new();
     internal static bool HasMaps => current.Value?.MapData != null;
-    internal static IMapFeatures? SharedMap(int layer) => HasMaps ? null : SharedCompute.Current?.Map(layer);
+    internal static IMapFeatures? SharedMap(int layer)
+    {
+        if (SharedCompute.Current is not { } shared) return null;
+        if (current.Value?.MapData is not { } data) return shared.Map(layer);
+        if (layer != 256) return null;
+        // Share a global matcher only when the authenticated coordinator's
+        // packaged input is identical. No session path is sent to the coordinator.
+        using var points = OpenMap(GlobalPoints);
+        using var descriptors = OpenMap(GlobalDescriptors);
+        return shared.TryGlobal(data.Files[GlobalPoints], data.Files[GlobalDescriptors]);
+    }
+
+    internal const string GlobalPoints = "Teyvat_0_256_SIFT.kp.bin";
+    internal const string GlobalDescriptors = "Teyvat_0_256_SIFT.mat.png";
 
     internal static ExecutionData Bind(Job job)
     {
@@ -33,19 +46,37 @@ internal sealed class ExecutionData : IDisposable
             : throw new InvalidDataException("缺少本次任务的路线文件。");
     }
 
+    internal static bool HasCells => current.Value?.MapData?.Files.ContainsKey(MappedCells.Name) == true;
+
+    internal static FileStream OpenMap(string original, long limit = 201326592)
+    {
+        var data = current.Value?.MapData;
+        string path = original;
+        string? digest = null;
+        if (data != null)
+        {
+            var name = Path.GetFileName(original);
+            if (!Path.IsPathFullyQualified(data.Directory) || data.Directory.StartsWith(@"\\") ||
+                !data.Files.TryGetValue(name, out digest)) throw new InvalidDataException("未提供地图资源。");
+            path = Path.Combine(data.Directory, name);
+        }
+        var file = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+        try
+        {
+            if (file.Length <= 0 || file.Length > limit) throw new InvalidDataException("地图大小异常。");
+            if (data != null && Convert.ToHexString(SHA256.HashData(file)) != digest)
+                throw new InvalidDataException("地图资源已变化，请重新导入。");
+            file.Position = 0;
+            return file;
+        }
+        catch { file.Dispose(); throw; }
+    }
+
     internal static byte[] MapBytes(string original)
     {
-        if (current.Value?.MapData is not { } data) return File.ReadAllBytes(original);
-        var name = Path.GetFileName(original);
-        if (!Path.IsPathFullyQualified(data.Directory) || data.Directory.StartsWith(@"\\") ||
-            !data.Files.TryGetValue(name, out var digest)) throw new InvalidDataException("未提供地图资源。");
-        var path = Path.Combine(data.Directory, name);
-        using var input = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
-        if (input.Length is <= 0 or > 201326592) throw new InvalidDataException("地图大小异常。");
+        using var input = OpenMap(original);
         var bytes = new byte[input.Length];
         input.ReadExactly(bytes);
-        if (Convert.ToHexString(SHA256.HashData(bytes)) != digest)
-            throw new InvalidDataException("地图资源已变化，请重新导入。");
         return bytes;
     }
 

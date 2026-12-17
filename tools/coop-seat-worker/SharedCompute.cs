@@ -48,6 +48,13 @@ internal sealed class SharedCompute : IDisposable
         catch { channel.Dispose(); throw; }
     }
 
+    internal IMapFeatures? TryGlobal(string points, string descriptors)
+    {
+        var response = Call(new("prepare", Hash: points + descriptors));
+        // Older coordinators may acknowledge prepare without confirming identity.
+        return response.Available && response.Name == points + descriptors ? new RemoteMap(this, 256) : null;
+    }
+
     internal IMapFeatures Map(int layer)
     {
         if (layer == 256) Call(new("prepare"));
@@ -57,7 +64,7 @@ internal sealed class SharedCompute : IDisposable
     internal MapPack.Block? OpenReviewedMap(SeatWaypoint[] nodes, CancellationToken ct)
     {
         var packet = ReviewedMapGeometry.Encode(nodes);
-        return Call(new("reviewed-map-open", NodeCount: nodes.Length), payload: packet, requestCancellation: ct).Catalog;
+        return Call(new("reviewed-map-open", NodeCount: packet.Length / ReviewedMapGeometry.RecordLength), payload: packet, requestCancellation: ct).Catalog;
     }
 
     internal IMapFeatures ReviewedMap(string fallbackRoot) => new ReviewedRemoteMap(this, fallbackRoot);

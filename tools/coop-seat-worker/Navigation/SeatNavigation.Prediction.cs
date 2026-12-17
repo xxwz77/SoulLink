@@ -4,7 +4,16 @@ internal sealed partial class SeatNavigation
 {
     // Owned by one navigation session, separate from the shared map cache.
     // Keep ground and gliding response independent. No identity or avatar key.
-    private readonly PaceMemory groundPace = new(), flightPace = new();
+    private readonly PaceMemory walkPace = new(), runPace = new(), dashPace = new(), flightPace = new();
+    private PaceMemory? activePace;
+    private PaceMemory groundPace => activePace ?? walkPace;
+
+    private PaceMemory SelectGroundPace(string mode)
+    {
+        var profile = mode switch { "run" => runPace, "dash" => dashPace, _ => walkPace };
+        if (profile != groundPace) profile.ForgetSpeed();
+        return activePace = profile;
+    }
 
     private sealed class PaceMemory
     {
@@ -12,6 +21,14 @@ internal sealed partial class SeatNavigation
         private long measuredAt;
         internal double Interval { get; private set; } = .14;
         internal double CoastSeconds { get; private set; } = .09;
+        private int stops;
+        // Reserve extra room on fast, precise approaches until we have real
+        // stop samples. This margin must not lengthen a tap or affect a fly-by.
+        internal double StopMargin(double speed, double reserved)
+        {
+            double room = Math.Clamp(.09 * speed - reserved, 0, 2);
+            return room * Math.Clamp((speed - 10) / 6, 0, 1) * (4 - stops) / 4;
+        }
         internal double Recent(long now) => now - measuredAt is >= 0 and < 1500 ? lastSpeed : 0;
         internal void ForgetSpeed() => lastSpeed = 0;
         internal void Sample(double speed, long now, double interval)
@@ -29,6 +46,7 @@ internal sealed partial class SeatNavigation
             // Only the remainder is attributed to post-release movement.
             double coast = Math.Max(0, distance / speed - processing);
             if (coast > elapsed + .05) return;
+            stops = Math.Min(4, stops + 1);
             CoastSeconds += (coast - CoastSeconds) * (coast > CoastSeconds ? .65 : .25);
         }
     }
@@ -45,7 +63,24 @@ internal sealed partial class SeatNavigation
         private string keys = "";
         internal int Pulses { get; set; }
         internal bool CrossedGoal { get; private set; }
+        internal WorldPoint? GroundStepStart { get; private set; }
+        private WorldPoint crossingStart;
+
+        internal bool PassedStraight(RouteSegment leg)
+        {
+            if (!CrossedGoal || leg.End != goal || leg.Start == goal) return false;
+            double x = leg.Start.X - goal.X, y = leg.Start.Y - goal.Y;
+            double Before(WorldPoint p) => (p.X - goal.X) * x + (p.Y - goal.Y) * y;
+            double before = Before(crossingStart), after = Before(last);
+            if (before <= 0 || after >= 0) return false;
+            double t = before / (before - after);
+            var gate = new WorldPoint(crossingStart.X + t * (last.X - crossingStart.X),
+                crossingStart.Y + t * (last.Y - crossingStart.Y));
+            return gate.DistanceTo(goal) <= radius &&
+                Math.Abs(SeatVision.AngleDifference(TargetHeading(crossingStart, last), TargetHeading(leg.Start, goal))) <= 32;
+        }
         internal double Speed => speed;
+        internal bool HasMeasuredPace => speed > 0 || candidate > 0;
         internal double ApproachSpeed(long now) => Math.Max(candidate, speed > 0 ? speed : Memory.Recent(now));
         internal double Processing(long now) => Math.Clamp((now - stamp) / 1000d, 0, .6);
         internal double Cadence => Math.Max(interval, Memory.Interval);
@@ -60,6 +95,7 @@ internal sealed partial class SeatNavigation
         internal void Reset()
         {
             baseline = null;
+            GroundStepStart = null;
             CrossedGoal = false;
             speed = acceleration = candidate = interval = 0;
             keys = "";
@@ -68,6 +104,7 @@ internal sealed partial class SeatNavigation
         internal void Observe(Pose pose, long now, string input)
         {
             CrossedGoal = false;
+            GroundStepStart = null;
             if (pose.WaitMs > 0 || pose.Motion == SeatMotion.Climbing || input == "stop" ||
                 pose.Arrow is not double arrow)
             {
@@ -83,10 +120,17 @@ internal sealed partial class SeatNavigation
                 }
                 return;
             }
+            // Crossing evidence belongs to the last two measured fixes. A key change
+            // or an unconfirmed speed spike can invalidate prediction, not that step.
             long frameMs = now - stamp;
+            WorldPoint? step = baseline != null && mode == SeatMotion.Normal && pose.Motion == mode &&
+                frameMs is > 0 and <= 450 && last.DistanceTo(pose.Point) is >= .8 and <= 28 &&
+                double.IsFinite(arrow) && Math.Abs(SeatVision.AngleDifference(
+                    TargetHeading(last, pose.Point), arrow)) <= 25 ? last : null;
             if (mode != pose.Motion || frameMs is <= 0 or > 450 ||
                 keys.Length != 0 && (input != keys || Math.Abs(SeatVision.AngleDifference(arrow, heading)) > 20))
                 Reset();
+            GroundStepStart = step;
             stamp = now;
             keys = input;
             mode = pose.Motion;
@@ -125,7 +169,9 @@ internal sealed partial class SeatNavigation
                         Memory.Sample(speed, now, interval);
                         // Only a measured straight segment can establish passage
                         // between frames, never the predicted search location.
-                        CrossedGoal = input == "W" && elapsed <= 450 && travel <= 28 &&
+                        crossingStart = from;
+                        CrossedGoal = input is "W" or "WA" or "WD" or "S" or "SA" or "SD" or "A" or "D" &&
+                            elapsed <= 450 && travel <= 28 &&
                             from.DistanceTo(goal) > radius && last.DistanceTo(goal) > radius &&
                             new RouteSegment(from, last, radius).Offset(goal) <= radius;
                     }

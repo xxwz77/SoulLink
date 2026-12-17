@@ -49,7 +49,17 @@ internal sealed partial class CoopWaitRoomControl
     private readonly TextBlock _dogfoodSummary = Text("", "TextSecondary");
     private readonly TextBlock _bgiSummary = Text("", "TextSecondary");
     private readonly TextBlock _planHint = Text("", "TextSecondary");
-    private readonly CheckBox _closeGameBeforeDeparture = new() { Content = "发车前关闭原神", Margin = new(0, 6, 0, 4) };
+    private readonly StackPanel _departure = new() { Margin = new(0, 6, 0, 4) };
+    private readonly TextBlock _departureLabel = Text("发车前游戏处理", "TextPrimary");
+    private readonly ComboBox _departureMode = new()
+    {
+        ItemsSource = new[] { "保持当前状态", "智能恢复主界面（推荐）", "发车前关闭原神" },
+        MinWidth = 220, HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 4, 0, 4)
+    };
+    private readonly CheckBox _restartMenu = new() { Content = "菜单无法关闭时允许重启原神", Margin = new(0, 4, 0, 4) };
+    private readonly CheckBox _retryStartup = new() { Content = "确认启动准备失败后再试一次（允许重启原神）", Margin = new(0, 4, 0, 4) };
+    private readonly TextBlock _engineState = Text("", "TextSecondary");
+    private bool _readingDeparture;
     private readonly TextBlock _closeGameSettingStatus = Text("", "TextSecondary");
     private readonly Plugins.CoopDogfood.CoopAlternateScheduleControl _alternateSchedule;
     private readonly ComboBox _logFilter = new() { ItemsSource = new[] { "全部日志", "只看发车日志", "只看轻量执行器", "旧版单人调试（类型未记录）" }, SelectedIndex = 0, Margin = new(10,0,0,8) };
@@ -134,11 +144,16 @@ internal sealed partial class CoopWaitRoomControl
         AutomationProperties.SetName(_logFilter, "筛选本会话日志");
         _logFilter.SelectionChanged += (_, _) => RefreshEvents();
         var logActions = new WrapPanel { Children = { logRefresh, _logFilter } };
-        _closeGameBeforeDeparture.Click += (_, _) => SaveDepartureGameSetting();
+        AutomationProperties.SetName(_departureMode, "发车前游戏处理");
+        foreach (UIElement child in new UIElement[] { _departureLabel, _departureMode, _restartMenu, _retryStartup, _engineState })
+            _departure.Children.Add(child);
+        _departureMode.SelectionChanged += (_, _) => SaveDepartureGameSetting();
+        _restartMenu.Click += (_, _) => SaveDepartureGameSetting();
+        _retryStartup.Click += (_, _) => SaveDepartureGameSetting();
         AutomationProperties.SetLiveSetting(_closeGameSettingStatus, AutomationLiveSetting.Polite);
         _workspaces = [
             BuildRoomWorkspace(actions),
-            Section("狗粮排程", _planHint, _closeGameBeforeDeparture, _closeGameSettingStatus, _mainRoleWindow,
+            Section("狗粮排程", _planHint, _departure, _closeGameSettingStatus, _mainRoleWindow,
                 _manualHostTask, _schedule, _alternateSchedule),
             BuildRideWorkspace(),
             Section("本会话日志", logActions, _activityItems),
@@ -586,7 +601,9 @@ internal sealed partial class CoopWaitRoomControl
         _currentRole.Text = $"当前会话 {session?.Label ?? "未选会话"} · {_roleSummary.Text}";
         _onlineSummary.Text = status?.Online.FreshUntil is { } until ? online + " 已确认席位有效至 " + Local(until) : online;
         _stageSummary.Text = StageText(status);
-        _launchSummary.Text = LaunchText(status?.LaunchState);
+        _launchSummary.Text = status is { RideIsCurrent: true, Ride: { } activeRide }
+            ? _launchSettings.Progress(activeRide.LocalAccountId, activeRide.Ride) ?? LaunchText(status.LaunchState)
+            : LaunchText(status?.LaunchState);
         _bgiSummary.Text = BgiText(session?.AccountId);
         var state = session?.AccountId is { } id ? AccountStateCenter.Get(id) : null;
         var today = DogfoodRecordReader.CurrentBusinessDay();
@@ -651,9 +668,9 @@ internal sealed partial class CoopWaitRoomControl
         _manualHostTask.SetSeat(key, account);
         _alternateSchedule.SetSeat(alternateAccess, alternate);
         _alternateSchedule.SetAccount(alternate != null ? account?.Id : null);
-        _closeGameBeforeDeparture.IsEnabled = account != null;
+        _departure.IsEnabled = account != null;
         RenderGuestMenu(account != null && (alternate != null || usesRoleWindow), usesRoleWindow);
-        _closeGameBeforeDeparture.IsChecked = account != null && _launchSettings.CloseGameBeforeLaunch(account.Id);
+        ReadDeparture(account?.Id);
         if (!Equals(_closeGameSettingStatus.Tag, account?.Id))
         {
             _closeGameSettingStatus.Tag = account?.Id;
@@ -661,17 +678,37 @@ internal sealed partial class CoopWaitRoomControl
         }
     }
 
-    private void SaveDepartureGameSetting()
+    private void ReadDeparture(string? id)
     {
-        if (SelectedAccountId is not { } accountId || !_closeGameBeforeDeparture.IsEnabled) return;
+        _readingDeparture = true;
         try
         {
-            _launchSettings.SaveCloseGame(accountId, _closeGameBeforeDeparture.IsChecked == true);
+            var policy = id == null ? null : _launchSettings.RecoveryFor(id);
+            _departureMode.SelectedIndex = policy != null ? 1 : id != null && _launchSettings.CloseGameBeforeLaunch(id) ? 2 : 0;
+            _restartMenu.IsChecked = policy?.RestartOnMenuTimeout == true;
+            _retryStartup.IsChecked = policy?.RetryStartup == true;
+            _restartMenu.Visibility = _retryStartup.Visibility = _engineState.Visibility =
+                policy == null ? Visibility.Collapsed : Visibility.Visible;
+            _engineState.Text = policy == null ? "" : SupportsCapability(LightEngine, SoulLink.CoopSeat.Job.EnsureWorld)
+                ? "轻量执行器已就绪。登录、验证和未知界面不会自动操作。"
+                : "请启用或更新轻量执行器。不可用时按原流程启动，不自动重试。";
+        }
+        finally { _readingDeparture = false; }
+    }
+
+    private void SaveDepartureGameSetting()
+    {
+        if (_readingDeparture || SelectedAccountId is not { } accountId || !_departure.IsEnabled || _departureMode.SelectedIndex < 0) return;
+        try
+        {
+            _launchSettings.SaveDeparture(accountId, _departureMode.SelectedIndex == 2, _departureMode.SelectedIndex == 1
+                ? new(_restartMenu.IsChecked == true, _retryStartup.IsChecked == true) : null);
+            ReadDeparture(accountId);
             _closeGameSettingStatus.Text = "已保存当前会话的发车设置。";
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
-            _closeGameBeforeDeparture.IsChecked = _launchSettings.CloseGameBeforeLaunch(accountId);
+            ReadDeparture(accountId);
             _closeGameSettingStatus.Text = "暂时无法保存发车设置。";
         }
     }

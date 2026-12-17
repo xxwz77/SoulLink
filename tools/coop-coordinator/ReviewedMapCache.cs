@@ -82,9 +82,9 @@ internal sealed class ReviewedMapCache(Func<(string Folder, MapPackApproval Appr
         internal Lazy<MapPack> Pack { get; } = new(() => new MapPack(folder, digest));
         private readonly Lock matcherGate = new();
         private SeatMapFeatures? matcher;
-        private object? lastLane;
 
-        internal MapTransform? Locate(object lane, Mat gray, Mat mask, WorldPoint at)
+
+        internal MapTransform? Locate(SeatMapFeatures.Window window, Mat gray, Mat mask, WorldPoint at)
         {
             lock (matcherGate)
             {
@@ -93,30 +93,15 @@ internal sealed class ReviewedMapCache(Func<(string Folder, MapPackApproval Appr
                     matcher = new SeatMapFeatures(Pack.Value);
                     matcherOpened();
                 }
-                if (!ReferenceEquals(lane, lastLane)) matcher.ClearLocalWindow();
-                lastLane = lane;
-                return matcher.Locate(gray, mask, at);
+                return matcher.LocateWindow(window, gray, mask, at);
             }
         }
-
-        internal void EndLane(object lane)
-        {
-            lock (matcherGate)
-            {
-                if (!ReferenceEquals(lane, lastLane)) return;
-                matcher?.ClearLocalWindow();
-                lastLane = null;
-            }
-        }
-
         public void Dispose() => matcher?.Dispose();
     }
 
     internal sealed class RouteLease(ReviewedMapCache owner, Generation source, IReadOnlySet<(int,int)> scope) : IDisposable
     {
-        // The scratch window may be reused on this lane, and is cleared on a
-        // switch or when the owning session disconnects.
-        private readonly object lane = new();
+        private readonly SeatMapFeatures.Window window = new();
         private bool unavailable;
         internal MapPack.Block Catalog => source.Pack.Value.Manifest.Teleports;
 
@@ -131,13 +116,13 @@ internal sealed class ReviewedMapCache(Func<(string Folder, MapPackApproval Appr
         {
             match = null;
             if (unavailable || !MapPack.CanSearchAt(at, scope)) return false;
-            try { match = source.Locate(lane, gray, mask, at); return true; }
+            try { match = source.Locate(window, gray, mask, at); return true; }
             catch (Exception error) when (MapPack.IsUnavailable(error)) { unavailable = true; return false; }
         }
 
         public void Dispose()
         {
-            source.EndLane(lane);
+            window.Dispose();
             owner.Release(source);
         }
     }

@@ -16,6 +16,20 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
     private readonly Slot<Routes> routes = new(() => new Routes());
     private readonly ReviewedMapCache reviewed = reviewedMaps ?? new();
 
+    internal static string? GlobalIdentity()
+    {
+        try
+        {
+            string Digest(string name)
+            {
+                using var stream = File.OpenRead(Path.Combine(GameVision.Assets,"Map","Teyvat",name));
+                return Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(stream));
+            }
+            return Digest(ExecutionData.GlobalPoints) + Digest(ExecutionData.GlobalDescriptors);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException) { return null; }
+    }
+
     internal Lane Open() => new(this);
     internal (int Global, int Mini, int Portraits, int Routes) Loads =>
         (global.Loads, mini.Loads, portraits.Loads, routes.Loads);
@@ -85,6 +99,7 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
     internal sealed class Lane(SharedResources pool) : IDisposable
     {
         internal HashSet<Action> Leases { get; } = [];
+        private readonly SeatMapFeatures.Window window = new();
         private ReviewedMapCache.RouteLease? reviewedMap;
         private bool requestedReviewedMap;
 
@@ -110,6 +125,10 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
                         pool.mini.Use(this, m => new(m.ContainsFeatures(point)));
                 case "route":
                     return pool.routes.Use(this, r => new(Route: r.Resolve(request.Hash, request.Avatar)));
+                case "prepare" when request.Hash != null:
+                    if (request.Hash.Length != 128 ||
+                        GlobalIdentity() is not { } identity || identity != request.Hash) return new();
+                    return pool.global.Use(this, _ => new(true, Name: identity));
                 case "prepare":
                     return pool.global.Use(this, _ => new(true));
                 case "contains" when prior != null:
@@ -131,7 +150,8 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
             using var mask = await ReadAsync(pipe, w, h, MatType.CV_8UC1, ct);
             if (prior is { } location && request.Kind is ("reviewed-map-mini" or "reviewed-map-mini2") &&
                 reviewedMap?.TryLocate(image, mask, location, out var match) == true) return new(Match: match);
-            return slot.Use(this, m => new(Match: m.Locate(image, mask, prior)));
+            return slot.Use(this, m => new(Match: prior is { } center
+                ? m.LocateWindow(window, image, mask, center) : m.Locate(image, mask, null)));
         }
 
         private static async Task<Mat> ReadAsync(Stream pipe, int width, int height, MatType type, CancellationToken ct)
@@ -150,6 +170,7 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
 
         public void Dispose()
         {
+            window.Dispose();
             reviewedMap?.Dispose();
             reviewedMap = null;
             foreach (var release in Leases) release();

@@ -15,10 +15,10 @@ namespace SoulLink.Services;
 #endif
 #if COOP_DOGFOOD_MODULE
 
-internal enum BgiDispatchedGroupState { AwaitingStart, Running, Completed, Failed, Stopped, Superseded, Unavailable }
+internal enum BgiDispatchedGroupState { AwaitingStart, Running, Completed, Failed, Stopped, Superseded, Unavailable, StartupFailed }
 
 internal readonly record struct BgiDispatchedGroupStatus(BgiDispatchedGroupState State,
-    DateTime? StartedAt = null, DateTime? EndedAt = null, bool WasCompleted = false);
+    DateTime? StartedAt = null, DateTime? EndedAt = null, bool WasCompleted = false, bool TaskStarted = false);
 #endif
 
 /// <summary>
@@ -59,6 +59,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     private DateTime _at;
 #if COOP_DOGFOOD_MODULE
     private List<BgiCoopSeatLogLine>? _dispatchCoopLines;
+    private string? _scope, _selectedScope;
 #endif
 
     internal DateTime? CompletedAt { get; private set; }
@@ -97,10 +98,16 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
                 _current = batch.TryWallTime(stamp, out _at)
                     && _at.ToUniversalTime() >= processStartUtc && _at <= (expectedKind == null ? now : batch.Now).AddSeconds(2);
                 var header = text.AsSpan(stamp.Length).Trim();
+#if COOP_DOGFOOD_MODULE
+                _scope = null;
+#endif
                 if (header.StartsWith("[", StringComparison.Ordinal))
                 {
                     var scope = Scope.Match(header.ToString());
                     _current &= scope.Success && int.TryParse(scope.Groups["pid"].ValueSpan, out int pid) && pid == processId;
+#if COOP_DOGFOOD_MODULE
+                    if (_current && dispatchedGroupAt.HasValue) _scope = scope.Value.TrimEnd();
+#endif
                     header = scope.Success ? header[scope.Length..] : ReadOnlySpan<char>.Empty;
                 }
 
@@ -274,11 +281,34 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
         var group = DispatchedGroup;
         if (group.State == BgiDispatchedGroupState.Superseded) return;
 
+        // A selection is not proof that the runner started. Only a scoped, exact selection
+        // followed by this process's startup failure can authorize a new attempt.
+        if (at < dispatched.LocalDateTime) return;
+        if (logger == ScriptControlLogger && message.StartsWith(GroupSequence, StringComparison.Ordinal))
+        {
+            if (_selectedScope != null || group.State != BgiDispatchedGroupState.AwaitingStart ||
+                message.Length <= GroupSequence.Length || message[GroupSequence.Length] is not (':' or '：') ||
+                message[(GroupSequence.Length + 1)..].Trim().Trim('"') != expectedName)
+                DispatchedGroup = group with { State = BgiDispatchedGroupState.Superseded };
+            else _selectedScope = _scope;
+            return;
+        }
+        if (group.State == BgiDispatchedGroupState.AwaitingStart && _selectedScope != null && _scope == _selectedScope &&
+            logger == ControlLogger && message.StartsWith("游戏启动准备失败，未开始执行任务", StringComparison.Ordinal))
+        {
+            DispatchedGroup = group with { State = BgiDispatchedGroupState.StartupFailed, EndedAt = at };
+            return;
+        }
+        if (group.State == BgiDispatchedGroupState.Running &&
+            ((logger == RunnerLogger && message is "任务启动！" or "→ 任务启动！" or "→ \"任务启动！\"") ||
+             (logger == ScriptLogger && ScriptStart.IsMatch(message))))
+            DispatchedGroup = group = group with { TaskStarted = true };
+
         bool groupStart = logger == ScriptLogger && line.GroupEvent is { Kind: BgiGroupEventKind.Start };
         if (groupStart)
         {
             var start = line.GroupEvent!.Value;
-            DispatchedGroup = group.State == BgiDispatchedGroupState.AwaitingStart && at <= dispatched.LocalDateTime.AddMinutes(2) &&
+            DispatchedGroup = group.State == BgiDispatchedGroupState.AwaitingStart && at <= dispatched.LocalDateTime.AddMinutes(_selectedScope != null && _scope == _selectedScope ? 7 : 2) &&
                 start.Name == expectedName && start.ScriptCount > 0 && _dragon.Length == 0 && _standaloneKnown
                 ? new(BgiDispatchedGroupState.Running, at)
                 : group with { State = BgiDispatchedGroupState.Superseded };
@@ -287,8 +317,6 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             return;
         }
         if ((logger is DragonLogger or LegacyDragonLogger && message.StartsWith(DragonConfig, StringComparison.Ordinal)) ||
-            (logger == ScriptControlLogger && group.State != BgiDispatchedGroupState.AwaitingStart &&
-                message.StartsWith(GroupSequence, StringComparison.Ordinal)) ||
             (logger == RunnerLogger && group.EndedAt.HasValue &&
                 message is "任务启动！" or "→ 任务启动！" or "→ \"任务启动！\""))
         {

@@ -12,10 +12,12 @@ internal sealed class CoopLaunchSettings
 {
     internal const int MaxIdleCloseMinutes = 1440;
 
+    internal sealed record Recovery(bool RestartOnMenuTimeout, bool RetryStartup);
     internal sealed record Options(bool Enabled, int Seconds, Dictionary<string, bool>? CloseGameByAccount = null,
         Dictionary<string, int>? IdleCloseMinutesByAccount = null,
         Dictionary<string, CoopMainRoleWindow>? RoleWindowByBinding = null,
-        Dictionary<string, bool>? IndependentGuests = null)
+        Dictionary<string, bool>? IndependentGuests = null,
+        Dictionary<string, Recovery?>? RecoveryByAccount = null)
     {
         internal bool IsValid => Seconds is >= 1 and <= 30;
     }
@@ -25,6 +27,11 @@ internal sealed class CoopLaunchSettings
     internal StandbyInterlock Standby { get; } = new();
     private Options _current = new(true, 10);
     internal Options Current => Volatile.Read(ref _current);
+    private readonly System.Collections.Concurrent.ConcurrentDictionary<string, (Guid Ride, string Message)> _progress = new();
+    internal void Report(string accountId, Guid ride, string message) => _progress[accountId] = (ride, message);
+    internal string? Progress(string accountId, Guid ride) =>
+        _progress.TryGetValue(accountId, out var last) && last.Ride == ride ? last.Message : null;
+
     internal bool CloseGameBeforeLaunch(string accountId) => Current.CloseGameByAccount?.GetValueOrDefault(accountId) == true;
     internal bool IndependentGuest(string id) => Current.IndependentGuests?.GetValueOrDefault(id) == true;
     internal void SaveIndependentGuest(string id, bool enabled)
@@ -75,7 +82,17 @@ internal sealed class CoopLaunchSettings
         Save(options with { IdleCloseMinutesByAccount = settings });
     }
 
-    internal void SaveCloseGame(string accountId, bool enabled)
+    private static readonly Recovery DefaultRecovery = new(false, false);
+
+    internal Recovery? RecoveryFor(string id)
+    {
+        var options = Current;
+        if (options.CloseGameByAccount?.GetValueOrDefault(id) == true) return null;
+        // An explicit null preserves "保持当前状态". Missing entries include pre-1.0.55 profiles.
+        return options.RecoveryByAccount?.TryGetValue(id, out var policy) == true ? policy : DefaultRecovery;
+    }
+
+    internal void SaveDeparture(string accountId, bool enabled, Recovery? recovery)
     {
         var options = Current;
         var settings = options.CloseGameByAccount == null
@@ -83,7 +100,10 @@ internal sealed class CoopLaunchSettings
             : new Dictionary<string, bool>(options.CloseGameByAccount, StringComparer.Ordinal);
         if (enabled) settings[accountId] = true;
         else settings.Remove(accountId);
-        Save(options with { CloseGameByAccount = settings });
+        var policies = new Dictionary<string, Recovery?>(options.RecoveryByAccount ?? [], StringComparer.Ordinal);
+        if (enabled) policies.Remove(accountId);
+        else policies[accountId] = recovery;
+        Save(options with { CloseGameByAccount = settings, RecoveryByAccount = policies });
     }
 
     internal CoopLaunchSettings(string dataDirectory)

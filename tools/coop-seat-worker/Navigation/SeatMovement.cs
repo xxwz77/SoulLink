@@ -10,7 +10,8 @@ internal sealed class SeatMovement : IDisposable
     private bool _sprinting;
     public bool Moving => _first != null && !_deadline.IsCancellationRequested;
     internal string Keys => Moving ? _first + _second : "stop";
-    internal double? Chord => Keys switch
+    internal double? Chord => ChordOf(Keys);
+    internal static double? ChordOf(string keys) => keys switch
     {
         "W" => 0, "WD" => 45, "D" => 90, "SD" => 135, "S" => 180,
         "SA" => -135, "A" => -90, "WA" => -45, _ => null
@@ -19,6 +20,12 @@ internal sealed class SeatMovement : IDisposable
     internal bool Sprinting => _sprinting;
     public bool Forward => Advancing && !_sprinting;
     internal bool LimitSprint { get; set; }
+
+    internal void MaintainChord()
+    {
+        if (_first == null) throw new InvalidOperationException();
+        Hold(_first, _second, false);
+    }
 
     public SeatMovement(IGameWindow game)
     {
@@ -33,12 +40,12 @@ internal sealed class SeatMovement : IDisposable
     public void HoldForward(string mode, double distance, long now) =>
         HoldTravel("W", null, mode, distance, now);
 
-    // Renew only an existing straight hold. Never initiate a dash or a turn
-    // from an estimated position, and keep the capture watchdog armed.
-    public void ContinueForward()
+    // Renew only the chord whose speed was verified. Do not press new keys
+    // or initiate a dash from an estimated position.
+    public void ContinueStraight(double chord)
     {
         CheckDeadline();
-        if (!Advancing) throw new InvalidOperationException();
+        if (Sprinting || Chord != chord) throw new InvalidOperationException();
         _deadline.CancelAfter(600);
         CheckDeadline();
     }

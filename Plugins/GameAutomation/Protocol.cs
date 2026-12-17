@@ -28,19 +28,64 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
     internal const string DebugScreenshotPaths = "debug-screenshot-paths";
     internal const string DiagnosticSignal = "diagnostic-v1";
     public bool Diagnostics { get; init; }
+    public bool MavuikaTravel { get; init; }
     public bool RideEvents { get; init; }
     public bool ReloginUsed { get; init; }
     public CoordinatorTicket? Coordinator { get; init; }
     internal const string FileRouteCapability = "bgi-file-route-v1";
     internal const int FileLimit = 4 * 1024 * 1024;
     public byte[]? FileRoute { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public FightScripts? Fight { get; init; }
     // Bound exclusively by the desktop after validating the submitted job.
     public ResourceCopy? MapData { get; init; }
     public Dictionary<string, byte[]>? RouteData { get; init; }
 
+    // A distinct, empty job. Never accept a route, guest, script or executable as a preflight.
+    internal const string EnsureWorld = "ensure-world-ready-v1";
+    internal static Job WorldProbe() => new("", 0, EnsureWorld, "", "", [], "", [], null, ExitOnly: true);
+    internal bool IsWorldProbe => ExitOnly && Settings == EnsureWorld && Seat == 0 && Root == "" &&
+        Self == "" && Host == "" && Members is [] && Routes is [] && Avatar == "" && GamePath == null &&
+        !Solo && !NotifyLaunch && !TestGuest && !Watch && TeamName == "" && !Rotation && !SaveScreenshots &&
+        !RideEvents && !ReloginUsed && !MavuikaTravel && Fight == null && FileRoute == null &&
+        RouteData == null && MapData == null && Coordinator == null;
+
     internal bool IsGuestRelease => FileRoute == null && Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
         Host is { Length: 9 or 10 } && Host[0] != '0' && Host.All(char.IsAsciiDigit) &&
         Root == "" && Settings == "" && Self == "" && Members is [] && Routes is [] && GamePath == null;
+}
+internal sealed record FightScripts(string[] Scripts, int TimeoutSeconds, bool Auto,
+    string EndDelay = "0.4;钟离,1.4;", string DetectDelay = "0.4")
+{
+    // Read only positions[].action. No JsonDocument, strategy lookup or
+    // second copy of route text for navigation, collection or inline scripts.
+    internal static bool Required(ReadOnlySpan<byte> route)
+    {
+        if (route.StartsWith(System.Text.Encoding.UTF8.Preamble)) route = route[3..];
+        var reader = new Utf8JsonReader(route);
+        if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject) return false;
+        while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+        {
+            bool positions = reader.ValueTextEquals("positions"u8);
+            if (!reader.Read()) throw new JsonException();
+            if (!positions || reader.TokenType != JsonTokenType.StartArray) { reader.Skip(); continue; }
+            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            {
+                if (reader.TokenType != JsonTokenType.StartObject) { reader.Skip(); continue; }
+                while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
+                {
+                    bool action = reader.ValueTextEquals("action"u8);
+                    if (!reader.Read()) throw new JsonException();
+                    if (action && reader.TokenType == JsonTokenType.String &&
+                        (reader.ValueTextEquals("fight"u8) || reader.ValueSpan.Length>5 &&
+                            (reader.ValueIsEscaped || reader.ValueSpan[0] is <=32 or >=128 || reader.ValueSpan[^1] is <=32 or >=128) &&
+                            reader.GetString()?.Trim()=="fight")) return true;
+                    reader.Skip();
+                }
+            }
+        }
+        return false;
+    }
 }
 internal sealed record ResourceCopy(string Directory, Dictionary<string, string> Files);
 internal sealed record Signal(string Kind, string Value = "");
@@ -93,8 +138,8 @@ internal static class ExecutionDiagnostics
     internal const string Solo = "solo";
     internal const string Pots = "pots";
 
-    internal static string Task(Job job) => job.IsGuestRelease || job.Seat != 0 ? Guest : job.Solo ? Solo : Pots;
-    internal static bool KnownTask(string task) => task is Guest or Solo or Pots;
+    internal static string Task(Job job) => job.IsWorldProbe ? Job.EnsureWorld : job.IsGuestRelease || job.Seat != 0 ? Guest : job.Solo ? Solo : Pots;
+    internal static bool KnownTask(string task) => task is Guest or Solo or Pots or Job.EnsureWorld;
 
     internal static string? Phase(string code) => code switch
     {
@@ -177,6 +222,36 @@ internal static class ExecutionDiagnostics
         "line-contact" => "地面持续受阻，按原路线转角和横向偏差调整站位",
         "line-reanchor" => "重新确认路线位置和朝向",
         "camera-recenter" => "视角回正",
+        "camera-difference" => "已通过小地图明暗变化确认镜头方向",
+        "camera-edge" => "已通过扇形边缘确认镜头方向",
+        "route-advance" => "已沿下一段航线前进，跳过普通途经点",
+        "ground-flow" => "小地图特征不足，正在按地形位移短时续行",
+        "travel-party-unknown" => "未能核实队伍，继续普通移动",
+        "travel-party-skip" => "当前队伍不满足火神切换条件，继续普通移动",
+        "travel-rider" => "已确认玛薇卡出战",
+        "travel-party-found" => "已识别玛薇卡所在队位",
+        "travel-switch-failed" => "切换未确认，按路线继续移动",
+        "travel-changed" => "出战角色已改变，重新核对赶路角色",
+        "travel-mount-input" => "已长按元素战技，等待确认提速",
+        "travel-mounted" => "已连续确认火神骑行图标",
+        "travel-ready" => "已确认火神技能可用",
+        "travel-toggle" => "已确认摩托上车图标，点按切换形态",
+        "travel-rolling" => "保持当前移动方向上车",
+        "travel-ready-again" => "已确认火神技能恢复，重新评估剩余路程",
+        "travel-icon-unknown" => "未确认上车图标或方向，继续普通移动",
+        "travel-approach" => "即将到达停靠点，结束骑行",
+        "travel-offline" => "骑行持续偏离路线，恢复普通移动",
+        "travel-ended" => "骑行已结束或无法继续确认",
+        "travel-launch" => "已在飞行段执行摩托冲刺起跳",
+        "travel-air-retry" => "尚未确认滑翔，已在空中补跳",
+        "travel-jet" => "已连续识别摩托喷射提示",
+        "travel-air-sprint" => "摩托飞行中间歇冲刺",
+        "travel-air-entry" => "已在空中，单按喷射并跳过地面起跳",
+        "travel-jet-input" => "喷射提示消失，已间隔单按，等待确认",
+        "travel-return" => "已结束赶路，恢复普通移动",
+        "travel-restore" => "已切回原角色",
+        "travel-flight-confirmed" => "已确认普通滑翔",
+        "travel-glide" => "已交回普通飞行控制",
         "launch-trim" => "根据助跑实测方向修正起飞角度",
         "launch-align" => "起飞前对准路线",
         "flight-first-input" => "进入飞行段，已发出首次开翼按键",
@@ -194,6 +269,7 @@ internal static class ExecutionDiagnostics
         "air-correct" => "飞行偏离路线，正在调整方向",
         "air-rejoined" => "飞行已回到路线",
         "water-predict" => "小地图水面缺少特征，正在沿线推算位置",
+        "water-trim" => "水面航向持续偏离，微调后核对角色箭头",
         "ice-predict" => "小地图冰雪轮廓较浅，正在短时推算位置",
         "water-check" => "已松键，等待连续两帧确认真实位置",
         "route-rejoined" => "已回到路线，继续当前节点",
@@ -384,6 +460,8 @@ internal static class PotRoutes
 
     internal static bool ValidJob(Job job)
     {
+        if (job.Fight != null && job.FileRoute == null) return false;
+        if (job.MavuikaTravel && (!job.Solo || job.ExitOnly || job.FileRoute != null || job.Rotation)) return false;
         if ((job.RideEvents && (!job.Rotation || job.Solo)) || (job.ReloginUsed && !job.RideEvents)) return false;
         if (job.SaveScreenshots && !job.Solo) return false;
         static bool Uid(string uid) => uid is { Length: 9 or 10 } && uid[0] != '0' && uid.All(char.IsAsciiDigit);

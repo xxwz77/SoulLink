@@ -3,7 +3,8 @@ namespace SoulLink.CoopSeat;
 internal sealed partial class SeatNavigation
 {
     private long? _bgiRouteStarted;
-    private readonly Dictionary<string, long> _bgiLastSkillInput = new(StringComparer.Ordinal);
+    private Dictionary<string, long>? _skillTimes;
+    private Dictionary<string, long> _bgiLastSkillInput => _skillTimes ??= new(StringComparer.Ordinal);
 
     private void BgiSkillInput()
     {
@@ -13,9 +14,8 @@ internal sealed partial class SeatNavigation
     private static long BgiSkillReadyAt(long now, long lastInput, int maximum, int observed) =>
         (observed > 0 ? now + observed : lastInput + maximum) + 250;
 
-    private async Task WaitAndUseBgiSkillAsync(int holdMs)
+    private async Task WaitBgiSkillReadyAsync(int maximum)
     {
-        int maximum = SeatRoute.BgiSkillCooldown(Avatar, holdMs > 0);
         if (maximum == 0 || _bgiRouteStarted is not { } started)
             throw new NavigationFailure("战技角色或路线执行状态未核验。");
 
@@ -38,6 +38,12 @@ internal sealed partial class SeatNavigation
         _ct.ThrowIfCancellationRequested();
         if (ReadBgiSkillCooldown() > 0)
             throw new NavigationFailure("未确认可安全释放战技。");
+    }
+
+    private async Task WaitAndUseBgiSkillAsync(int holdMs, int? maximum = null)
+    {
+        await WaitBgiSkillReadyAsync(maximum ?? SeatRoute.BgiSkillCooldown(Avatar, holdMs > 0));
+        _ct.ThrowIfCancellationRequested();
         if (holdMs == 0) _game.Press("E");
         else
         {

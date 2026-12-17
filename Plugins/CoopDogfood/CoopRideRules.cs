@@ -92,21 +92,35 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
 
     public async Task<bool> LaunchAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct)
     {
-        byte[]? Match(byte[] bytes) => TryPrepare(bytes, ride.Seat, ride.Members, out var updated) ? updated : null;
-        string reference = $"车次标识 {ride.Ride:N}";
-        void Log(string result, int? sessionId = null) =>
-            CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车执行", result, reference, sessionId);
-        Log("收到发车指令");
+        CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车执行", "收到发车指令", $"车次标识 {ride.Ride:N}");
+        departures.TryRemove(ride.Seat, out _);
         using var dispatch = await launchSettings.Standby.For(ride.AccountId).DispatchAsync(ct).ConfigureAwait(false);
         if (!current() || ct.IsCancellationRequested) return false;
         switch (SelectRideExecutor(ride.Group, launchSettings.IndependentGuest(ride.AccountId), ride.Seat, ride.Members))
         {
             case null:
-                Log("发车名单、席位或执行方式与当前配置不一致，取消发车");
+                CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车执行",
+                    "发车名单、席位或执行方式与当前配置不一致，取消发车", $"车次标识 {ride.Ride:N}");
                 return false;
             case RideExecutor.IndependentGuest:
                 return await LaunchGuestAsync(ride, current, ct).ConfigureAwait(false);
         }
+        return await LaunchGroupAsync(ride, current, ct, null).ConfigureAwait(false);
+    }
+
+    private async Task<bool> LaunchGroupAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct, Departure? retry)
+    {
+        byte[]? Match(byte[] bytes) => TryPrepare(bytes, ride.Seat, ride.Members, out var updated) ? updated : null;
+        string reference = $"车次标识 {ride.Ride:N}";
+        void Log(string result, int? sessionId = null) =>
+            CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车执行", result, reference, sessionId);
+        bool host = FindOwnMember(ride.Seat, ride.Members) is { Position: 1 };
+        var attempt = new Departure(ride, current, launchSettings, launchSettings.RecoveryFor(ride.AccountId), retry != null);
+        bool closeGame = launchSettings.CloseGameBeforeLaunch(ride.AccountId);
+        bool Authorized() => !stopping && current() && launchSettings.RecoveryFor(ride.AccountId) == attempt.Policy &&
+            launchSettings.CloseGameBeforeLaunch(ride.AccountId) == closeGame;
+        launchSettings.Report(ride.AccountId, ride.Ride, "正在准备发车");
+        bool marked = retry != null;
         void Progress(string stage, int sessionId)
         {
             switch (stage)
@@ -116,24 +130,41 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
                 case "close_game_requested": Log("按当前会话设置关闭原神", sessionId); break;
                 case "close_game_confirmed": Log("已确认原神退出", sessionId); break;
                 case "launch_requested":
-                    ride.MarkDispatched();
+                    if (!marked) ride.MarkDispatched();
+                    marked = true;
+                    launchSettings.Report(ride.AccountId, ride.Ride, "正在启动 BetterGI");
                     Log("已请求启动 BetterGI", sessionId);
                     break;
             }
         }
 
-        bool closeGame = launchSettings.CloseGameBeforeLaunch(ride.AccountId);
-        var result = FindOwnMember(ride.Seat, ride.Members) is { Position: 1 }
-            ? await new TrackedGroupLaunch((sessionId, sid, requested, receipt) =>
-                    manualHostTasks.RecordDispatch(Presence, ride, sessionId, sid, requested, receipt))
-                .LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress, current, ct, closeGame)
+        bool Track(int sessionId, string sid, DateTimeOffset requested, SoulLink.Models.FlowBgiRunReceipt receipt)
+        {
+            if (host && !manualHostTasks.RecordDispatch(Presence, ride, sessionId, sid, requested, receipt, retry?.Receipt))
+                return false;
+            attempt.Bind(sessionId, sid, requested, receipt);
+            return true;
+        }
+        var result = host || attempt.Policy != null
+            ? await new TrackedGroupLaunch(Track, attempt.Policy == null ? null : attempt.PrepareAsync,
+                    retry == null ? null : retry.StopFailedAsync)
+                .LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress, Authorized, ct, closeGame)
                 .ConfigureAwait(false)
             : await groups.LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress,
                 current, ct, closeGame).ConfigureAwait(false);
+        if (attempt.Receipt != null || attempt.Policy != null && !result.Started && current() && !ct.IsCancellationRequested)
+        {
+            // Make a failed preparation observable through the existing host-stopped path.
+            if (!marked && host) ride.MarkDispatched();
+            if (!result.Started) attempt.Failed = true;
+            departures[ride.Seat] = attempt;
+        }
+        launchSettings.Report(ride.AccountId, ride.Ride, !result.Started ? "发车未完成，请查看本车日志" :
+            attempt.Receipt != null ? "已核实 BetterGI 进程，等待配置组任务启动" : "发车时已确认 BetterGI 启动");
         string session = result.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "unresolved";
         string received = ride.AssignmentDelayMs?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
         string error = result.Error == null ? "" : $" error={result.Error} hresult=0x{result.HResult:X8}";
-        ApplicationLog.Write("app", $"feature=coop_depart session={session} ride={ride.Ride:N} result={(result.Started ? "started" : "unconfirmed")}" +
+        ApplicationLog.Write("app", $"feature=coop_depart session={session} ride={ride.Ride:N} result={(result.Started ? "process_confirmed" : "unconfirmed")}" +
             $" phase={result.Phase} assignment_ms={received} total_ms={result.TotalMs} stop_ms={result.StopMs} write_ms={result.WriteMs} dispatch_wait_ms={result.DispatchWaitMs} launch_ms={result.LaunchMs}{error}");
         if (!result.Started)
             CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车准备", "失败",
@@ -141,7 +172,7 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
         else if (result.Phase == "foreground_unconfirmed")
             Log("已核实 BetterGI 进程，前台未确认，继续跟踪本车配置组", result.SessionId);
         else
-            Log("已确认启动 BetterGI", result.SessionId);
+            Log(attempt.Receipt == null ? "已确认启动 BetterGI" : "已核实 BetterGI 进程，等待配置组任务启动", result.SessionId);
         return result.Started;
     }
 
@@ -149,6 +180,7 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
     {
         if (!seat.IsHost && await ObserveGuestAsync(seat, ct).ConfigureAwait(false)) return;
         var evidence = await seat.ReadAsync(ct).ConfigureAwait(false);
+        if (await ObserveDepartureAsync(seat, ct).ConfigureAwait(false)) return;
         if (seat.IsHost)
         {
             if (evidence.HostReturned || evidence.GroupEnded || seat.HostRuntimeEnded)
@@ -187,6 +219,8 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
 
     public async Task CompleteReleasedSeatAsync(ICoopReleasedSeat seat, CancellationToken ct)
     {
+        if (departures.TryGetValue(seat.SeatId, out var attempt) && attempt.Ride.Ride == seat.RideId)
+            departures.TryRemove(new(seat.SeatId, attempt));
         await ReleaseGuestAsync(seat.RideId, seat.SeatId).ConfigureAwait(false);
         switch (await seat.ReconcileAsync(ct).ConfigureAwait(false))
         {

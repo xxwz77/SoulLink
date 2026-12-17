@@ -12,10 +12,15 @@ internal sealed class SoloCheck : IGameWindow
     private string? repeatedState;
     private string? partyFrame;
     private List<string>? movementKeys;
+#if SOLO_MAP_REPLAY
+    internal static SoloCheck GroundReplay(List<string> keys) =>
+        new() { repeatedState = "blank", movementKeys = keys, movementTimeout = new(TaskCreationOptions.RunContinuationsAsynchronously) };
+#endif
     private TaskCompletionSource? movementTimeout;
 
     internal static async Task VerifyAsync()
     {
+        VerifyScreens();
         var game = new SoloCheck();
         using var party = new PotParty(game);
         VerifyLoot(party);
@@ -136,7 +141,6 @@ internal sealed class SoloCheck : IGameWindow
         }
         await VerifyMovementAsync();
         VerifyDoor();
-        VerifyScreens();
         var dead = new SoloCheck { entryClicks = [], prompt = "复苏" };
         dead.states.Enqueue("0P");
         dead.states.Enqueue("0P");
@@ -269,6 +273,11 @@ internal sealed class SoloCheck : IGameWindow
         {
             for (int i = 0; i < 120; i++) movement.Hold("W", null, false);
             movement.Hold("W", "D", false);
+            movement.ContinueStraight(45);
+            bool rejectedChange = false;
+            try { movement.ContinueStraight(0); }
+            catch (InvalidOperationException) { rejectedChange = true; }
+            if (!rejectedChange) throw new InvalidDataException("推算时继续了未经验证的方向键。");
             movement.Hold("D", null, false);
             movement.Stop();
             movement.Hold("S", null, false);
@@ -387,6 +396,11 @@ internal sealed class SoloCheck : IGameWindow
             if (probe.Slider(frame) == null || probe.Slider(frame, canvasOnly: true) != null)
                 throw new InvalidDataException("地图侧栏遮挡时不能拖动。");
             Check(GameScreen.MapDetail);
+            using var tile = new Mat(frame, new Rect(35, 520, slider.Width, slider.Height));
+            slider.CopyTo(tile);
+            Paste("MapCloseButtonWhite", 1878, 19);
+            Paste("MapChoose", 1290, 10);
+            Check(GameScreen.RegionMenu);
         }
         using (var tile = new Mat(frame, new Rect(35, 520, slider.Width, slider.Height))) slider.CopyTo(tile);
         Paste("MapCompass", 1811, 985);
@@ -458,6 +472,58 @@ internal sealed class SoloCheck : IGameWindow
         Cv2.Rectangle(header, new Rect(100, 100, 45, 30), Scalar.White, -1);
         if (SeatTeleport.SameHeader(first, header)) throw new InvalidDataException("详情变化后仍沿用旧位置。");
         Console.WriteLine("HUD notifications, dim overlay, map stability, marker and teleport action tests passed");
+
+        var worldJob = Job.WorldProbe();
+        if (!worldJob.IsWorldProbe || !(worldJob with { Diagnostics = true }).IsWorldProbe ||
+            ExecutionDiagnostics.Task(worldJob) != Job.EnsureWorld || !ExecutionDiagnostics.KnownTask(Job.EnsureWorld) ||
+            worldJob.IsGuestRelease || PotRoutes.ValidJob(worldJob) || GuestDispatch.Accepts(GuestDispatch.V2, worldJob))
+            throw new InvalidDataException("主界面检查与执行任务混淆");
+        foreach (var invalid in new[]
+        {
+            worldJob with { GamePath = "game" },
+            worldJob with { Routes = ["2P"] },
+            worldJob with { FileRoute = [1] },
+            worldJob with { Fight = new([], 60, false) },
+            worldJob with { MavuikaTravel = true },
+            worldJob with { MapData = new("", new()) },
+            worldJob with { RouteData = new() },
+            worldJob with { Coordinator = new(1, "probe") }
+        })
+            if (invalid.IsWorldProbe || invalid.IsGuestRelease || PotRoutes.ValidJob(invalid) ||
+                GuestDispatch.Accepts(GuestDispatch.V2, invalid))
+                throw new InvalidDataException("主界面检查不得附带其他任务参数");
+        var preflight = new WorldPreflight();
+        var input = new SoloCheck { backs = 0 };
+        string? Inspect(GameScreen screen, int ms = 0) => preflight.Step(input, screen, ms, () => true, default);
+        foreach (var screen in new[] { GameScreen.RegionMenu, GameScreen.RegionMenu, GameScreen.Map, GameScreen.Map })
+            if (Inspect(screen) != null) throw new InvalidDataException("菜单尚未退出");
+        if (input.backs != 2 || Inspect(GameScreen.World) != "ready")
+            throw new InvalidDataException("区域菜单和地图应分别返回一次");
+        if (Inspect(GameScreen.Loading, 16000) != null || Inspect(GameScreen.Loading, 60000) != "unconfirmed")
+            throw new InvalidDataException("加载期间不应中断或重启");
+        preflight = new();
+        if (Inspect(GameScreen.Unknown) != null || Inspect(GameScreen.Unknown, 15000) != "unconfirmed" ||
+            Inspect(GameScreen.Updating) != "updating" || Inspect(GameScreen.Verification) != "manual" ||
+            Inspect(GameScreen.Prompt) != "manual" || Inspect(GameScreen.Login) != "manual" ||
+            Inspect(GameScreen.Fallen) != "manual" || input.backs != 2)
+            throw new InvalidDataException("非菜单界面不应接收按键");
+        preflight = new();
+        Inspect(GameScreen.Map);
+        try
+        {
+            preflight.Step(input, GameScreen.Map, 450, () => false, default);
+            throw new InvalidDataException("失去控制权仍操作游戏");
+        }
+        catch (NavigationFailure) { }
+        try
+        {
+            preflight.Step(input, GameScreen.Map, 450, () => true, new CancellationToken(true));
+            throw new InvalidDataException("取消后继续操作");
+        }
+        catch (OperationCanceledException) { }
+        if (input.backs != 2 || Inspect(GameScreen.Map, 15000) != "menu-timeout")
+            throw new InvalidDataException("超时后仍操作游戏");
+        Console.WriteLine("World preflight checks passed");
 
         foreach (var state in Enum.GetValues<GameScreen>().Where(state => !ScreenRecovery.CanClose(state)))
             for (int i = 0; i < 3; i++) recovery.ReturnIfStable(game, state, default);

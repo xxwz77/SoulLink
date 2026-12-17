@@ -13,7 +13,9 @@ namespace SoulLink.Services;
 #if COOP_DOGFOOD_MODULE
 // Share the exact session, installation and configuration guards with the installed
 // launcher. The module needs the authenticated process receipt before the gate opens.
-internal sealed class TrackedGroupLaunch(Func<int, string, DateTimeOffset, FlowBgiRunReceipt, bool> record)
+internal sealed class TrackedGroupLaunch(Func<int, string, DateTimeOffset, FlowBgiRunReceipt, bool> record,
+    Func<int, string, Func<bool>, CancellationToken, Task>? prepareWorld = null,
+    Func<int, string, string, Func<bool>, CancellationToken, Task<bool>>? stopFailedAttempt = null)
 {
 #else
 internal interface IBetterGiGroupLaunchHost
@@ -112,7 +114,13 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
 
                 phase = "stop_previous";
                 long began = elapsed.ElapsedMilliseconds;
+#if COOP_DOGFOOD_MODULE
+                var stopped = stopFailedAttempt != null
+                    ? new BgiTaskPreparer.Result { Ok = await stopFailedAttempt(session.Id, sid, fullExe, owns, ct).ConfigureAwait(false) }
+                    : await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: owns);
+#else
                 var stopped = await BgiStartGuard.BeforeStartAsync(session.Id, fullExe, ct, authorize: owns);
+#endif
                 stopMs = elapsed.ElapsedMilliseconds - began;
                 string? blocked = null;
                 bool CanWrite()
@@ -125,6 +133,16 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                 }
                 if (!stopped.Ok || !CanWrite()) return Fail("未确认原 BetterGI 退出，或准备期间的会话授权已变化。");
 
+#if COOP_DOGFOOD_MODULE
+                if (prepareWorld != null)
+                {
+                    phase = "world_preflight";
+                    bool Exclusive() => owns() && !BgiTaskPreparer.HasRunningProcess(session.Id);
+                    if (!Exclusive()) return Fail("会话已有其他 BetterGI 任务。");
+                    await prepareWorld(session.Id, sid, Exclusive, ct).ConfigureAwait(false);
+                    if (!Exclusive()) return Fail("预检期间会话或控制权发生变化。");
+                }
+#endif
                 phase = "configuration_write";
                 began = elapsed.ElapsedMilliseconds;
                 var (status, updated) = await BgiGroupWrite.PrepareAsync(file, updateFields, CanWrite, ct).ConfigureAwait(false);
@@ -152,6 +170,10 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                     !File.ReadAllBytes(file).AsSpan().SequenceEqual(updated))
                     return Fail("等待启动期间，配置组、脚本或会话已变化。");
 
+#if COOP_DOGFOOD_MODULE
+                if (prepareWorld != null && BgiTaskPreparer.HasRunningProcess(session.Id))
+                    return Fail("等待期间已有其他 BetterGI 任务，已取消发车。");
+#endif
                 if (closeGameBeforeLaunch)
                 {
                     phase = "close_game";

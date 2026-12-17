@@ -127,8 +127,8 @@ internal sealed partial class CoopWaitRoomControl
     private void RenderGuestMenu(bool eligible, bool main)
     {
         bool light = eligible && SelectedAccountId is { } id && _launchSettings.IndependentGuest(id);
-        _closeGameBeforeDeparture.Content = main && light ? "大号发车前关闭原神" : "发车前关闭原神";
-        _closeGameBeforeDeparture.Visibility = light && !main ? Visibility.Collapsed : Visibility.Visible;
+        _departureLabel.Text = main && light ? "大号发车前游戏处理" : "发车前游戏处理";
+        _departure.Visibility = light && !main ? Visibility.Collapsed : Visibility.Visible;
     }
 
     private void UpdatePotSection()

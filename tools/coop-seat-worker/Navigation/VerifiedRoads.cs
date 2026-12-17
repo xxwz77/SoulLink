@@ -40,7 +40,7 @@ internal static class VerifiedRoads
                 previous = null;
                 continue;
             }
-            if (previous is { } start)
+            if (previous is { } start && point.Corridor == null && point.Curve == null)
             {
                 double length = start.Point.DistanceTo(point.Point);
                 if (length > MaxRecordedSpan)

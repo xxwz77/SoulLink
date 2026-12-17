@@ -12,6 +12,7 @@ internal static class ReviewedMapGeometry
     internal static byte[] Encode(SeatWaypoint[] nodes)
     {
         if (nodes.Length is <= 0 or > MaxNodes) throw new InvalidDataException();
+        if (nodes.Any(n => n.Curve != null || n.Corridor != null)) nodes = ScopePoints(nodes);
         byte[] data = new byte[nodes.Length * RecordLength];
         for (int i = 0; i < nodes.Length; i++)
         {
@@ -28,6 +29,29 @@ internal static class ReviewedMapGeometry
             BinaryPrimitives.WriteDoubleLittleEndian(row[9..], node.Point.Y);
         }
         return data;
+    }
+
+    // Keep the existing fixed-width geometry protocol. Intermediate samples
+    // belong to map coverage only and never enter the waypoint executor.
+    private static SeatWaypoint[] ScopePoints(SeatWaypoint[] nodes)
+    {
+        var result = new List<SeatWaypoint>(nodes.Length);
+        WorldPoint from = nodes[0].Point;
+        foreach (var node in nodes)
+        {
+            if (node.GroundPath(from, out _) is { } path)
+            {
+                for (double s = 24; s < path.Length; s += 24)
+                {
+                    if (result.Count >= MaxNodes) throw new InvalidDataException("地图采样范围过大。");
+                    result.Add(new SeatWaypoint(0, path.At(s), "path", "walk", "", "", 0, []));
+                }
+            }
+            if (result.Count >= MaxNodes) throw new InvalidDataException("地图采样范围过大。");
+            result.Add(node);
+            if (node.Type != "orientation") from = node.Point;
+        }
+        return result.ToArray();
     }
 
     internal static SeatWaypoint[] Decode(byte[] data)

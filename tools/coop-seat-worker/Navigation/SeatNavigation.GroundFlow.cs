@@ -10,6 +10,7 @@ internal sealed partial class SeatNavigation
     private sealed class GroundFlow : IDisposable
     {
         internal const int LimitMs = 300;
+        internal const int BridgeMs = 1600;
         private Mat? reference;
         private MotionPrior? leg;
         private long at;
@@ -48,10 +49,33 @@ internal sealed partial class SeatNavigation
             return mask;
         }
 
-        internal static bool Agrees(Mat first, Mat next, double dx, double dy)
+        // The last absolute fix remains the origin, even across multiple missing
+        // frames. Only keep a held chord alive. No turns, arrivals or key presses.
+        internal WorldPoint? Track(Mat frame, MotionPrior current, long fix, long elapsed,
+            WorldPoint from, WorldPoint goal, double scale, double rotation, double? arrow)
         {
-            double step = Math.Sqrt(dx*dx + dy*dy);
-            if (!(step is >= .35 and <= 10)) return false;
+            if (reference == null || leg != current || fix != at || elapsed is <= 0 or > BridgeMs ||
+                scale is not (>= .34 and <= 1.72) || arrow is not double facing ||
+                !double.IsFinite(facing) || !double.IsFinite(rotation) || from.DistanceTo(goal) < 10 ||
+                Math.Abs(SeatVision.AngleDifference(TargetHeading(from, goal), facing)) > 14) return null;
+            using var crop = new Mat(frame, SeatVision.MiniMap);
+            if (!TryFlow(reference, crop, null, out var shift)) return null;
+            var (sin, cos) = Math.SinCos(rotation * Math.PI / 180);
+            var point = new WorldPoint(from.X + (shift.X*cos - shift.Y*sin)*scale,
+                from.Y + (shift.X*sin + shift.Y*cos)*scale);
+            double travel = from.DistanceTo(point);
+            if (travel < Math.Max(.16, elapsed * .0013) || travel > Math.Min(8, 1 + elapsed * .012) ||
+                point.DistanceTo(goal) < 8 || new RouteSegment(from, goal, 1.6).Offset(point) > 1.6 ||
+                Math.Abs(SeatVision.AngleDifference(TargetHeading(from, point), facing)) > 22) return null;
+            return point;
+        }
+
+        internal static bool Agrees(Mat first, Mat next, double dx, double dy) =>
+            TryFlow(first, next, new Point2d(dx, dy), out _);
+
+        private static bool TryFlow(Mat first, Mat next, Point2d? expected, out Point2d shift)
+        {
+            shift = default;
             using var a = new Mat();
             using var b = new Mat();
             Cv2.CvtColor(first, a, ColorConversionCodes.BGR2GRAY);
@@ -63,23 +87,43 @@ internal sealed partial class SeatNavigation
             Point2f[] moved = [], back = [];
             Cv2.CalcOpticalFlowPyrLK(a, b, old, ref moved, out var ok, out var error, new Size(15,15), 2);
             Cv2.CalcOpticalFlowPyrLK(b, a, moved, ref back, out var reverse, out var residual, new Size(15,15), 2);
-            int votes = 0, usable = 0, quadrants = 0;
-            double along = 0, side = 0;
-            double tolerance = .7 + .25 * step;
+            Span<double> xs = stackalloc double[old.Length], ys = stackalloc double[old.Length];
+            Span<int> sectors = stackalloc int[old.Length];
+            int usable = 0;
             for (int i = 0; i < old.Length; i++)
             {
                 var p = moved[i];
                 if (ok[i] == 0 || reverse[i] == 0 || error[i] >= 14 || residual[i] >= 14 ||
                     old[i].DistanceTo(back[i]) >= .7 || !(p.X >= 0 && p.X < b.Width && p.Y >= 0 && p.Y < b.Height) ||
                     after.At<byte>((int)p.Y,(int)p.X) == 0) continue;
-                usable++;
-                double x = p.X - old[i].X, y = p.Y - old[i].Y;
+                xs[usable] = p.X - old[i].X;
+                ys[usable] = p.Y - old[i].Y;
+                sectors[usable++] = 1 << ((old[i].X > a.Width/2 ? 1 : 0) + (old[i].Y > a.Height/2 ? 2 : 0));
+            }
+            if (usable < 12) return false;
+            static double Median(Span<double> values)
+            {
+                Span<double> sorted = stackalloc double[values.Length];
+                values.CopyTo(sorted);
+                sorted.Sort();
+                return sorted[sorted.Length / 2];
+            }
+            double dx = expected?.X ?? Median(xs[..usable]), dy = expected?.Y ?? Median(ys[..usable]);
+            double step = double.Hypot(dx, dy);
+            if (!double.IsFinite(step) || step < (expected.HasValue ? .35 : .12) || step > 10) return false;
+            int votes = 0, quadrants = 0;
+            double along = 0, side = 0;
+            double tolerance = expected.HasValue ? .7 + .25 * step : .45 + .09 * step;
+            for (int i = 0; i < usable; ++i)
+            {
+                double x = xs[i], y = ys[i];
                 if ((x-dx)*(x-dx) + (y-dy)*(y-dy) > tolerance*tolerance) continue;
                 votes++;
                 along += x*dx + y*dy;
                 side += x*dy - y*dx;
-                quadrants |= 1 << ((old[i].X > a.Width/2 ? 1 : 0) + (old[i].Y > a.Height/2 ? 2 : 0));
+                quadrants |= sectors[i];
             }
+            shift = new(dx, dy);
             return votes >= 12 && votes*4 >= usable*3 && votes*3 >= old.Length &&
                 System.Numerics.BitOperations.PopCount((uint)quadrants) >= 3 &&
                 along >= .45 * votes * step * step && Math.Abs(side) <= .38 * along;

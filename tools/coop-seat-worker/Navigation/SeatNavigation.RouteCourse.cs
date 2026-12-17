@@ -9,10 +9,12 @@ internal sealed partial class SeatNavigation
     {
         private readonly record struct Leg(RouteSegment Segment, bool ScriptedEntry, double? Incoming);
         private readonly Leg?[] legs;
+        private readonly SeatWaypoint[] route;
         private readonly WorldPoint?[] arrivals;
 
         internal NavigationMap(SeatWaypoint[] nodes, IReadOnlyDictionary<int, SeatTeleportPoint> teleports)
         {
+            route = nodes;
             legs = new Leg?[nodes.Length];
             arrivals = new WorldPoint?[nodes.Length];
             WorldPoint? prior = null;
@@ -35,24 +37,76 @@ internal sealed partial class SeatNavigation
                 }
                 if (prior is WorldPoint start)
                 {
-                    legs[i] = new Leg(new(start, node.Point, 1.6), scriptedEntry, incoming);
-                    if (start.DistanceTo(node.Point) > 1)
-                        incoming = scriptedEntry ? null : TargetHeading(start, node.Point);
+                    var leg = Compile(node, start, scriptedEntry, incoming);
+                    legs[i] = leg;
+                    incoming = ExitHeading(leg);
                 }
                 prior = node.Point;
                 scriptedEntry = false;
             }
         }
 
+        private static Leg Compile(SeatWaypoint node, WorldPoint start, bool scriptedEntry, double? incoming)
+        {
+            var curve = node.GroundPath(start, out var corridor);
+            return new(new RouteSegment(start, node.Point, 1.6, curve) { Corridor = corridor },
+                scriptedEntry, incoming);
+        }
+
+        private static double? ExitHeading(Leg leg)
+        {
+            var line = leg.Segment;
+            if (line.Start.DistanceTo(line.End) <= 1) return leg.Incoming;
+            if (leg.ScriptedEntry) return null;
+            return TargetHeading(line.Curve?.At(line.Length - 1) ?? line.Start, line.End);
+        }
+
+        // Catalog arrivals support preflight. After a confirmed teleport only
+        // the immediately constrained leg depends on the measured spawn.
+        // Keep the previous snapshot intact if the new plan is blocked.
+        internal NavigationMap WithLanding(int index, WorldPoint landing)
+        {
+            if (Node(index+1)?.Corridor == null || Arrival(index) == landing) return this;
+            var original = legs[index+1]!.Value.Segment;
+            // Never rotate a short first leg backwards to chase a missed goal.
+            // A spawn exactly on the endpoint can use the normal arrival checks.
+            if (GroundTarget.Past(original, landing))
+                throw new InvalidDataException($"传送落点已越过节点 {route[index+1].Id}，停止导航。");
+            if (landing.DistanceTo(original.End) < 1e-7) return this;
+            var first = Compile(route[index+1], landing, false, null);
+            return new NavigationMap(this, index, landing, first);
+        }
+
+        private NavigationMap(NavigationMap prior, int index, WorldPoint landing, Leg first)
+        {
+            route = prior.route;
+            arrivals = (WorldPoint?[])prior.arrivals.Clone();
+            legs = (Leg?[])prior.legs.Clone();
+            arrivals[index] = landing;
+            legs[index+1] = first;
+            var incoming = ExitHeading(first);
+            for (int i = index+2; i < legs.Length && route[i].Type != "teleport"; i++)
+            {
+                if (legs[i] is not { } leg) continue;
+                if (leg.Incoming == incoming) break;
+                legs[i] = leg with { Incoming = incoming };
+                if (leg.Segment.Start.DistanceTo(leg.Segment.End) > 1) break;
+            }
+        }
+
         internal WorldPoint Arrival(int index) => arrivals[index] ?? throw new InvalidDataException("缺少传送落点。");
         internal RouteSegment? Segment(int index) => legs[index]?.Segment;
-        internal RouteCourse? Controller(int index) => legs[index] is { } leg
-            ? new RouteCourse(leg.Segment, leg.ScriptedEntry, leg.Incoming) : null;
+        internal SeatWaypoint? Node(int index) => index >= 0 && index < route.Length ? route[index] : null;
+        internal RouteCourse? Controller(int index, bool? executedEntry = null) => legs[index] is { } leg
+            ? new RouteCourse(leg.Segment, executedEntry ?? leg.ScriptedEntry, leg.Incoming,
+                index + 1 < legs.Length ? legs[index + 1]?.Segment : null, this, index) : null;
     }
 
-    private sealed class RouteCourse(RouteSegment segment, bool scriptedEntry = false, double? incoming = null)
+    private sealed partial class RouteCourse(RouteSegment segment, bool scriptedEntry = false, double? incoming = null,
+        RouteSegment? successor = null, NavigationMap? map = null, int index = -1)
     {
-        internal RouteSegment Segment { get; } = segment;
+        internal RouteSegment Segment { get; } = segment.Curve == null
+            ? segment : segment with { Progress = new CurveProgress() };
         internal bool ScriptedEntry { get; } = scriptedEntry;
         internal (Pose Pose, long At)? FlightArrival { get; set; }
 
@@ -60,11 +114,26 @@ internal sealed partial class SeatNavigation
             node.Type == "orientation" && node.Commands.Any(c =>
                 c.Name is "keydown" or "hold" or "keypress" && c.Key is "W" or "A" or "S" or "D");
 
+        // A grounded approach to a short climb or jump must still converge
+        // on the authored point. Following the terminal tangent after a miss
+        // drives the actor indefinitely away from the wall.
+        internal bool ShortApproach(SeatWaypoint node) => !ScriptedEntry &&
+            node is { Type: "path", Mode: "climb" or "jump", Action: "", Commands.Count: 0,
+                SyncPoint: "", LandingDelay: 0, DirectGlide: false, Strategy: null, RouteLog: null,
+                TravelInterrupt: null } && node.Point == Segment.End &&
+            Segment is { Curve: null, Corridor: null, Length: >= .5 and <= 10 };
+
+        internal bool MissedApproach(WorldPoint point, double best, double radius) =>
+            best <= radius + 1.5 && point.DistanceTo(Segment.End) > best + 1.5 &&
+            PastUnconfirmed(point);
+
         // Only a straight continuation has stopping distance beyond this node.
         // In particular the first turn after a teleport uses the actual spawn.
         internal bool Straight(SeatWaypoint current, SeatWaypoint? next) =>
-            next is { Type: "path" or "target" } && current.Mode == next.Mode &&
-            Transit(current) && current.Action == "" && !current.DirectGlide &&
+            Segment.Curve == null && next is { Type: "path" or "target", Curve: null, Corridor: null } && current.Mode == next.Mode &&
+            Transit(current) && current.Action == "" && !current.DirectGlide && current.LandingDelay == 0 &&
+            current.Strategy == null && current.RouteLog == null && current.TravelInterrupt == null &&
+            current.EditorLayer == next.EditorLayer &&
             Segment.Start.DistanceTo(Segment.End) > .1 && Segment.End.DistanceTo(next.Point) > .1 &&
             Math.Abs(SeatVision.AngleDifference(TargetHeading(Segment.Start, Segment.End),
                 TargetHeading(Segment.End, next.Point))) <= 2;
@@ -72,12 +141,136 @@ internal sealed partial class SeatNavigation
         // Turn only after a measured arrival. A plain ground corner does
         // not need a stationary double fix or a complete release of keys.
         internal bool RollingCorner(SeatWaypoint node, SeatWaypoint? next) =>
-            node is { Type: "path", Mode: "walk" or "run" or "dash", Action: "", SyncPoint: "", DirectGlide: false } &&
-            next is { Type: "path" or "target", Mode: "walk" or "run" or "dash", DirectGlide: false } &&
-            Segment.Start.DistanceTo(Segment.End) > 1.35 && Segment.End.DistanceTo(next.Point) > 1.35 &&
+            Segment.Curve == null && next is { Curve: null, Corridor: null } && PlainGround(node, next) && Segment.End.DistanceTo(next.Point) > 1.35 &&
             Math.Abs(SeatVision.AngleDifference(TargetHeading(Segment.Start, Segment.End),
                 TargetHeading(Segment.End, next.Point))) <
                 (Segment.Start.DistanceTo(Segment.End) > 2 && Segment.End.DistanceTo(next.Point) > 4 ? 115 : 45);
+
+        // Two fresh fixes at the edge of a short walk point can keep mapping
+        // to the same minimap cell. Require progress along the incoming line.
+        internal bool AtShortCorner(SeatWaypoint node, SeatWaypoint? next, WorldPoint here, WorldPoint prior)
+        {
+            if (ScriptedEntry || Segment.Curve != null || next?.Curve != null || next?.Corridor != null ||
+                node is not { Type: "path", Mode: "walk", Action: "", SyncPoint: "",
+                    Commands.Count: 0, LandingDelay: 0, DirectGlide: false, Strategy: null, RouteLog: null,
+                    TravelInterrupt: null } || node.Point != Segment.End ||
+                next is not { Type: "path" or "target", Mode: "walk" or "run" or "dash", DirectGlide: false } ||
+                Segment.Start.DistanceTo(Segment.End) is < 2.5 or > 5 || node.Point.DistanceTo(next.Point) < 4)
+                return false;
+            return here.DistanceTo(prior) <= .3 && here.DistanceTo(node.Point) <= 1.75 &&
+                prior.DistanceTo(node.Point) <= 1.75 && Segment.Offset(here) <= .55 &&
+                Segment.Project(here).DistanceTo(Segment.Start) >= 1 &&
+                new RouteSegment(node.Point, next.Point, Segment.Tolerance).Offset(here) <= Segment.Tolerance;
+        }
+
+        private bool PlainGround(SeatWaypoint node, SeatWaypoint next) =>
+            !ScriptedEntry && node.Point == Segment.End && Segment.Length > 1.35 && Passable(node, next);
+
+        private static bool Passable(SeatWaypoint node, SeatWaypoint next) =>
+            node is { Type: "path", Mode: "walk" or "run" or "dash",
+                Action: "", SyncPoint: "", Commands.Count: 0, LandingDelay: 0, DirectGlide: false,
+                Strategy: null, RouteLog: null, TravelInterrupt: null } &&
+            next is { Type: "path" or "target", Mode: "walk" or "run" or "dash", DirectGlide: false } &&
+            node.EditorLayer == next.EditorLayer;
+
+        // Slow down for a short successor but keep moving through a smooth junction.
+        internal bool SmoothJoin(SeatWaypoint node, SeatWaypoint? next) =>
+            next != null && successor is { } leg && Segment.Corridor == null && leg.Corridor == null &&
+            (Segment.Curve != null || leg.Curve != null) &&
+            node.Mode == next.Mode && PlainGround(node, next) && leg.Length > 4 &&
+            Math.Abs(SeatVision.AngleDifference(leg.Heading(0), Segment.Heading(Segment.Length))) <= 32;
+
+        private const double MaxStep = 28; // same bound as a measured minimap fix
+        internal double NextRemaining(WorldPoint here, SeatWaypoint next) =>
+            successor?.Curve is { } curve ? curve.Length - curve.Project(here, 0, MaxStep + Segment.Tolerance).Distance :
+                here.DistanceTo(next.Point);
+
+        internal bool RoomToRoll(SeatWaypoint next, double distance, MotionPrior prior, long now)
+        {
+            if (next.Type != "target") return true;
+            double length = successor?.Length ?? Segment.End.DistanceTo(next.Point);
+            return !PlanApproach(prior, now, distance + length, GroundTarget.Radius, 0,
+                moving: true, precise: true).Release;
+        }
+
+        // A reversal has no forward continuation to test. Only accept it
+        // after observing an actual in-radius sample while coasting and
+        // confirming a nearby stop on the extension of the incoming line.
+        internal bool ConfirmedReversal { get; set; }
+        internal bool StopReserved { get; set; }
+
+        // A mandatory stop needs room for release latency even after a turn
+        // reset the velocity estimate. Never carry a sprint into a reversal,
+        // a script, or a change of travel mode.
+        internal bool StopAhead(SeatWaypoint node, SeatWaypoint? next) =>
+            node is { Type: "path", Mode: "walk" or "run" or "dash" } && !ScriptedEntry &&
+            (next == null || node.Mode != next.Mode || !Passable(node, next) ||
+                successor is { } leg && Math.Abs(SeatVision.AngleDifference(
+                    Segment.Heading(Segment.Length), leg.Heading(0))) >= 120);
+        internal bool ReversalContact(WorldPoint from, WorldPoint contact, WorldPoint stopped, double arrow)
+        {
+            if (map?.Node(index) is not { } node || map.Node(index + 1) is not { } next ||
+                !PlainGround(node, next) || node.Mode != next.Mode ||
+                next is not { Type: "path", Action: "", SyncPoint: "", Commands.Count: 0,
+                    LandingDelay: 0, Strategy: null, RouteLog: null, TravelInterrupt: null } ||
+                Segment is not { Curve: null, Corridor: null, Length: >= 8 } ||
+                successor is not { Curve: null, Corridor: null, Length: >= 8 } outgoing ||
+                outgoing.Start != node.Point || outgoing.End != next.Point ||
+                !double.IsFinite(arrow) || !PastUnconfirmed(stopped) || PastUnconfirmed(from) ||
+                from.DistanceTo(node.Point) is < 1.35 or > 8 ||
+                contact.DistanceTo(node.Point) > 1.35 || stopped.DistanceTo(node.Point) > 2.1 ||
+                Segment.Offset(from) > .85) return false;
+            var chord = new RouteSegment(from, stopped, .65);
+            double heading = Segment.Heading(0);
+            var (_, along) = chord.Locate(contact);
+            return along > 0 && along < chord.Length && chord.Offset(contact) <= .55 &&
+                chord.Offset(node.Point) <= .65 &&
+                Math.Abs(SeatVision.AngleDifference(heading, outgoing.Heading(0))) >= 160 &&
+                Math.Abs(SeatVision.AngleDifference(heading, chord.Heading(0))) <= 15 &&
+                Math.Abs(SeatVision.AngleDifference(heading, arrow)) <= 20;
+        }
+
+        // A speed spike can also trigger a map recheck or a brake. Hold the
+        // measured pair only until a fresh stationary fix corroborates it.
+        internal readonly record struct StoppedStep(WorldPoint From, WorldPoint Stopped, long At)
+        {
+            internal bool Matches(Pose pose, long now) => now - At is > 0 and <= 900 &&
+                pose.Motion == SeatMotion.Normal && Stopped.DistanceTo(pose.Point) <= .9;
+        }
+
+        // A measured forward step can cross a plain vertex between frames.
+        // Compare local tangents, never the chord to a distant destination.
+        internal bool OnNextLeg(SeatWaypoint node, SeatWaypoint next, WorldPoint from, WorldPoint here, double arrow)
+        {
+            if (Segment.Corridor != null || next.Corridor != null ||
+                !PlainGround(node, next) || !double.IsFinite(arrow) ||
+                from.DistanceTo(here) is < .8 or > MaxStep || here.DistanceTo(node.Point) > MaxStep)
+                return false;
+
+            var outgoing = successor ?? new RouteSegment(node.Point, next.Point, Segment.Tolerance);
+            if (outgoing.Start != node.Point || outgoing.End != next.Point ||
+                (next.Curve != null || next.Corridor != null) != (outgoing.Curve != null)) return false;
+            var (foot, along) = outgoing.Curve?.Project(here, 0, MaxStep + Segment.Tolerance) ?? outgoing.Locate(here);
+            if (along <= 1.35 || along >= outgoing.Length || foot.DistanceTo(here) > outgoing.Tolerance) return false;
+            if (along > here.DistanceTo(node.Point) * 1.5 + outgoing.Tolerance) return false;
+            double heading = outgoing.Heading(along);
+            double travel = TargetHeading(from, here);
+            if (Math.Abs(SeatVision.AngleDifference(outgoing.Heading(0), Segment.Heading(Segment.Length))) > 65 ||
+                Math.Abs(SeatVision.AngleDifference(heading, travel)) > 32 ||
+                Math.Abs(SeatVision.AngleDifference(heading, arrow)) > 32)
+                return false;
+
+            // A nearby return lane must not masquerade as forward progress.
+            var (start, position) = Segment.Locate(from);
+            if (Segment.Length - position > from.DistanceTo(here) * 1.5 + 1)
+                return false;
+            var (prior, before) = outgoing.Curve?.Project(from, 0, along) ?? outgoing.Locate(from);
+            if (before > 0 && before < along && prior.DistanceTo(from) <= outgoing.Tolerance &&
+                along - before <= from.DistanceTo(here) * 1.5 + .5) return true;
+            return start.DistanceTo(from) <= Segment.Tolerance &&
+                Segment.Length - position + along <= from.DistanceTo(here) * 1.5 + .5 &&
+                new RouteSegment(from, here, Segment.Tolerance).Offset(node.Point) <= Segment.Tolerance;
+        }
 
         // Follow the original polyline. Only blend tangents while approaching
         // a plain ground vertex, and bound the miss at that vertex by the
@@ -105,25 +298,81 @@ internal sealed partial class SeatNavigation
 
         internal double Bearing(WorldPoint point, double speed)
         {
-            // A sub-pixel error in the minimap should not steer the camera
-            // left and right. Outside the noise band converge along this leg.
-            // Orientation macros own the movement up to their exit. The
-            // file specifies the next destination, not a return to the chord.
-            if (ScriptedEntry) return TargetHeading(point, Segment.End);
-            var foot = Segment.Project(point);
-            if (foot.DistanceTo(Segment.End) < 2) return TargetHeading(point, Segment.End);
-            double offset = point.DistanceTo(foot);
-            if (offset <= .25) return TargetHeading(foot, Segment.End);
-            // Subtract the noise band continuously. A hard switch from
-            // parallel travel to a full correction makes a slow walk weave.
-            var origin = new WorldPoint(point.X + (foot.X - point.X) * .25 / offset,
-                point.Y + (foot.Y - point.Y) * .25 / offset);
-            return TargetHeading(origin, Segment.Ahead(point, Math.Clamp(speed * .6, 9, 11)));
+            if (ScriptedEntry || Segment.Length < .01) return TargetHeading(point, Segment.End);
+            var (foot, along) = Segment.Locate(point);
+            double tangent = Segment.Heading(along);
+            double left = Math.Max(0, Segment.Length - along);
+            double look = Math.Min(left, Lookahead(speed));
+            // Preview the turn from the foot on the route. Using the actor here
+            // would apply the cross-track correction twice.
+            double lead = 0;
+            if (Segment.Curve is { } curve && look > .1)
+            {
+                do
+                {
+                    lead = SeatVision.AngleDifference(TargetHeading(foot, curve.At(along + look)), tangent);
+                    if (Math.Abs(lead) <= 12 && look <= 6 || look <= .6) break;
+                    look *= .5;
+                } while (true);
+            }
+            // TargetHeading uses the opposite of the world-space displacement.
+            // Along the final tangent the endpoint never becomes a reverse aim.
+            var (sin, cos) = Math.SinCos(tangent * Math.PI / 180);
+            double side = (point.Y - foot.Y) * cos - (point.X - foot.X) * sin;
+            double error = Math.CopySign(Math.Max(0, Math.Abs(side) - .25), side);
+            double merge = Math.Atan2(error, Math.Max(look, .6)) * 180 / Math.PI;
+            return tangent + Math.Clamp(Math.Clamp(lead, -32, 32) + merge, -55, 55);
         }
 
+        internal static double Lookahead(double speed) =>
+            speed > 0 && double.IsFinite(speed) ? Math.Clamp(speed * .8, 8, 20) : 9;
+
+        // Filter only signed cross-track error and lateral speed. No filtered
+        // coordinate is allowed to move the route cursor or authorize an action.
+        private struct LateralFilter
+        {
+            private double error, rate, variance, covariance, rateVariance, bias;
+            private long? stamp;
+
+            internal double Update(double measured, long time, double lookahead, bool learn)
+            {
+                long elapsed = time - (stamp ?? time);
+                stamp = time;
+                if (elapsed is <= 0 or > 450 || Math.Abs(measured - error) > 1.5)
+                {
+                    rate = covariance = bias = 0;
+                    variance = .0625;
+                    rateVariance = 4;
+                    error = measured;
+                    return 0;
+                }
+                // Constant velocity Kalman model, 0.25 unit measurement noise.
+                double dt = elapsed * .001, dt2 = dt * dt;
+                error += rate * dt;
+                variance += 2 * dt * covariance + dt2 * rateVariance + 4 * dt2 * dt2;
+                covariance += dt * rateVariance + 8 * dt2 * dt;
+                rateVariance += 16 * dt2;
+                double innovation = measured - error;
+                double k = variance / (variance + .0625), v = covariance / (variance + .0625);
+                error += k * innovation;
+                rate += v * innovation;
+                rateVariance -= v * covariance;
+                covariance *= 1 - k;
+                variance *= 1 - k;
+                // Learn persistent drift only on corroborated travel.
+                if (learn && Math.Abs(error) > .45 && error * rate >= -.1)
+                    bias = Math.Clamp(bias + dt * error * 12 / lookahead, -3, 3);
+                else bias *= 1 - dt * 2;
+                double predicted = error + Math.Clamp(rate * .16, -.45, .45);
+                double change = Math.Atan2(predicted, lookahead) - Math.Atan2(measured, lookahead);
+                return Math.Clamp(change * 180 / Math.PI + bias, -4, 4);
+            }
+        }
+
+        private LateralFilter lateral;
         private (WorldPoint Point, long At)? stride;
         private double convergence;
-        internal double Follow(Pose pose, double speed, long now, bool moving)
+        internal double Follow(Pose pose, double speed, long now, bool moving, bool ground = false)
         {
             var point = pose.Point;
             double aim = Bearing(point, speed);
@@ -132,9 +381,23 @@ internal sealed partial class SeatNavigation
             {
                 stride = (point, now);
                 convergence = 0;
+                lateral = default;
                 return aim;
             }
-            double offset = Segment.Offset(point);
+            var (foot, position) = Segment.Locate(point);
+            double offset = point.DistanceTo(foot);
+            if (ground && pose.Arrow is double arrow && speed > 0 && offset <= Segment.Tolerance &&
+                Segment.Length - position > Lookahead(speed) && foot != Segment.Start)
+            {
+                double along = Segment.Heading(position);
+                var (sin, cos) = Math.SinCos(along * Math.PI / 180);
+                double side = (point.Y - foot.Y) * cos - (point.X - foot.X) * sin;
+                double trim = lateral.Update(side, now, Lookahead(speed), pose.VerifiedForward &&
+                    Math.Abs(SeatVision.AngleDifference(arrow, along)) <= 12);
+                double limit = Math.Abs(SeatVision.AngleDifference(aim, along));
+                aim += Math.Clamp(trim, -limit, limit);
+            }
+            else lateral = default;
             double travel = point.DistanceTo(prior.Point);
             if (now - prior.At >= 110 && travel >= 1.1)
             {
@@ -146,12 +409,11 @@ internal sealed partial class SeatNavigation
             }
             if (offset < Segment.Tolerance || point.DistanceTo(Segment.End) < 4 || convergence == 0)
                 return aim;
-            var foot = Segment.Project(point);
-            if (foot.DistanceTo(Segment.End) < 3) return aim;
-            double straight = TargetHeading(foot, Segment.End);
+            if (Segment.Length - position < 3) return aim;
+            double straight = Segment.Heading(position);
             double correction = SeatVision.AngleDifference(aim, straight);
             double damping = Math.Clamp(convergence * 9, -5, 5);
-            return straight + Math.CopySign(Math.Max(0, Math.Abs(correction) - damping), correction);
+            return straight + Math.CopySign(Math.Clamp(Math.Abs(correction) - damping, 0, 55), correction);
         }
 
         // A second jump near the end of a leg can carry the actor past
@@ -161,6 +423,32 @@ internal sealed partial class SeatNavigation
         {
             private long? lastProgress;
             private double best;
+
+            private (WorldPoint Point, long At)? blocked;
+            private bool rechecked;
+
+            // A sideways chord can leave the actor pressed against a lip.
+            // Reacquire the camera once, only after consecutive grounded fixes.
+            internal bool RecheckHeading(Pose pose, double desired, double remaining, bool sameKeys, long stamp)
+            {
+                if (rechecked || !sameKeys || remaining is <= 1.85 or > 3.6 ||
+                    pose is not { Motion: SeatMotion.Normal, WaitMs: 0, Arrow: double facing } ||
+                    JumpAligned(SeatVision.AngleDifference(desired, facing), remaining))
+                {
+                    blocked = null;
+                    return false;
+                }
+                if (blocked is not { } prior || stamp <= prior.At || stamp - prior.At > 1200 ||
+                    prior.Point.DistanceTo(pose.Point) > .45)
+                {
+                    blocked = (pose.Point, stamp);
+                    return false;
+                }
+                if (stamp - prior.At < 750) return false;
+                rechecked = true;
+                lastProgress = null;
+                return true;
+            }
 
             internal bool Approaching(double remaining, long wait, long now)
             {
@@ -197,13 +485,29 @@ internal sealed partial class SeatNavigation
             chord is double held && Math.Abs(SeatVision.AngleDifference(arrow, axis + held)) <= 10 &&
             Math.Abs(SeatVision.AngleDifference(arrow, Bearing(pose.Point, 0))) <= 14;
 
-        // After sustained ground contact, recover toward the line. At
-        // a blocked vertex use the inside of the authored turn, staying
-        // within the corridor. No random left/right choice or new waypoint.
+        // For plain ground this is a steering preference only. The authored
+        // containment and arrival checks never consume this value.
+        internal const double SoftHalfWidth = 3;
+        private (WorldPoint Point, double Direction)? lastCorrection;
+        internal bool TryCorrection(WorldPoint point, double heading)
+        {
+            if (Segment.Corridor != null || Segment.Curve != null || ScriptedEntry ||
+                !double.IsFinite(heading) || Segment.Offset(point) > Segment.Tolerance) return false;
+            var probe = ProjectMotion(point, heading, 1.5);
+            if (Segment.Offset(probe) > SoftHalfWidth ||
+                Segment.Along(probe) + .1 < Segment.Along(point)) return false;
+            if (lastCorrection is { } last && point.DistanceTo(last.Point) < 1.1 &&
+                Math.Abs(SeatVision.AngleDifference(heading,last.Direction)) < 30) return false;
+            lastCorrection = (point,heading);
+            return true;
+        }
+
+        // Recover toward the line or the inside of the authored turn.
         internal double? ContactCorrection(WorldPoint point)
         {
             if (ScriptedEntry || point.DistanceTo(Segment.End) < 3 || Segment.Offset(point) > Segment.Tolerance)
                 return null;
+            if (Segment.Curve != null || Segment.Corridor != null) return null;
             double along = TargetHeading(Segment.Start, Segment.End);
             var (sin, cos) = Math.SinCos(along * Math.PI / 180);
             double side = (point.X - Segment.Start.X) * sin - (point.Y - Segment.Start.Y) * cos;
@@ -226,6 +530,19 @@ internal sealed partial class SeatNavigation
 
         // A key change gives a known multiple of 45 degrees, independently of
         // the player's mouse sensitivity. Only steer the residual with the mouse.
+        // Align the view in bounded steps. The chord straddles the camera
+        // rotation, so a rearward leg still advances while the view catches up.
+        internal static (double Chord, double Trim) FollowCamera(double desired, double axis, double? held)
+        {
+            double error = SeatVision.AngleDifference(desired, axis);
+            if (Math.Abs(error) <= 6) return (0, 0);
+            double turn = Math.Clamp(error, -24, 24);
+            double mid = error - turn * .5;
+            double chord = held is double prior && Math.Abs(SeatVision.AngleDifference(mid, prior)) <= 24
+                ? prior : Math.Round(mid / 45) * 45;
+            return (chord, turn);
+        }
+
         internal static (double Chord, double Trim) Select(double desired, double axis, double remaining,
             double? held, bool pending)
         {
@@ -256,7 +573,8 @@ internal sealed partial class SeatNavigation
             // Losing the HUD can also mean slipping back to the foot of a
             // wall. Allow a new approach only after measured ground motion
             // fails to close the gap. Never jump on the first pull-up frame.
-            internal bool RetryApproach(Pose pose, double distance, double radius, bool moving, long now)
+            internal bool RetryApproach(Pose pose, double distance, double radius, bool moving, long now,
+                bool stepOver = false)
             {
                 if (!Cleared || pose.Motion != SeatMotion.Normal || pose.WaitMs > 0 ||
                     !moving || distance <= radius + .5 || retries >= 2)
@@ -272,7 +590,9 @@ internal sealed partial class SeatNavigation
                 if (now - sample.Since < 1150) return false;
                 retries++;
                 onFoot = null;
-                Cleared = false;
+                // A grounded obstruction after climbing a flight leg is
+                // distinct from a new launch. Stay in ground steering.
+                if (!stepOver) Cleared = false;
                 return true;
             }
 
@@ -410,7 +730,7 @@ internal sealed partial class SeatNavigation
             if (start.DistanceTo(pose.Point) >= .85)
             {
                 directionOrigin = pose.Point;
-                bool improving = pose.Point.DistanceTo(Segment.End) < start.DistanceTo(Segment.End) - .35 &&
+                bool improving = Segment.Remaining(pose.Point) < Segment.Remaining(start) - .35 &&
                     Segment.Offset(pose.Point) <= Math.Max(Segment.Tolerance, Segment.Offset(start) + .15);
                 if (improving || Math.Abs(SeatVision.AngleDifference(TargetHeading(start, pose.Point), desired)) <= 28)
                 {

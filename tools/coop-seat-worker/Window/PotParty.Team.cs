@@ -342,6 +342,11 @@ internal sealed partial class PotParty
 
     private int _deployedSlot;
 
+    internal int TravelSlot(Mat frame) => ReadPartyRows(frame, out int slot) != null ? slot : 0;
+
+    internal bool IsTravelSlot(Mat frame, int expected) =>
+        expected is >= 1 and <= 4 && TravelSlot(frame) == expected;
+
     // One snapshot per strategy, not per named row. A missing or ambiguous
     // portrait is not evidence that the named character is absent.
     internal async Task<(string Active, string[] Members)> StrategyPartyAsync(CancellationToken ct)

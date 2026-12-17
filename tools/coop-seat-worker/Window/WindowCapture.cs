@@ -178,7 +178,11 @@ internal sealed class WindowCapture : IDisposable
     }
 
     public Mat Capture(Func<int, int, Rect> cropForFrame, CancellationToken ct, bool fresh)
+        => Capture(cropForFrame, ct, fresh, out _);
+
+    internal Mat Capture(Func<int, int, Rect> cropForFrame, CancellationToken ct, bool fresh, out long receivedAt)
     {
+        receivedAt = 0;
         lock (_copyGate)
         {
             var started = Stopwatch.GetTimestamp();
@@ -201,6 +205,9 @@ internal sealed class WindowCapture : IDisposable
                 {
                     if (frame is not null && Stopwatch.GetElapsedTime(received) < TimeSpan.FromMilliseconds(500))
                     {
+                        // Carry the timestamp of this particular WGC callback through
+                        // GPU readback and recognition, even if another frame arrives.
+                        receivedAt = Environment.TickCount64 - (long)Stopwatch.GetElapsedTime(received).TotalMilliseconds;
                         var size = frame.ContentSize;
                         var crop = cropForFrame(size.Width, size.Height);
                         Mat next;

@@ -19,9 +19,11 @@ internal sealed partial class SeatNavigation : IDisposable
     private SeatTeleportCatalog? _catalog;
     // Keep the same verified snapshot across map releases and subsequent teleports.
     internal MapPack? FileMap { get; init; }
+    internal IMapFeatures? PreflightMap { init => _miniMap = value; }
     private IMapFeatures? _miniMap;
     private PotMinimapWeather? _weatherMap;
     private SeatMapLayer? _mapLayer;
+    private string? _confirmedMapLayer;
     private double? _mapScale, _confirmedScale;
     private double _mapRotation;
     private long _lastMapFix, _lastMapCalibration = -60_000;
@@ -39,6 +41,7 @@ internal sealed partial class SeatNavigation : IDisposable
     }
 
     public string Avatar { get; set; } = "";
+    internal string? TravelAvatar { get; private set; }
     internal Func<string, CancellationToken, Task<string>>? VerifyStrategyAvatar { get; set; }
     public Func<string, Task>? Rendezvous { get; set; }
     public Func<CancellationToken, Func<Task>?, Task>? CollectArtifacts { get; set; }
@@ -85,11 +88,12 @@ internal sealed partial class SeatNavigation : IDisposable
     public Action<string>? SoloProgress { get; set; }
     internal Action<string>? FileRouteMessage { get; set; }
 
-    public async Task RunAsync(string absoluteJsonPath)
+    public async Task RunAsync(string absoluteJsonPath, bool soloRider = false)
     {
         RequireActive();
         var nodes = SeatRoute.Read(absoluteJsonPath, Avatar);
-        await RunNodesAsync(nodes, Path.GetFileName(absoluteJsonPath));
+        await RunNodesAsync(nodes, Path.GetFileName(absoluteJsonPath),
+            soloRider && ExecutionData.Route(absoluteJsonPath) == null && nodes[0].TravelInterrupt == null);
     }
 
     internal Task RunFileAsync(SeatWaypoint[] nodes)
@@ -98,18 +102,20 @@ internal sealed partial class SeatNavigation : IDisposable
         return RunNodesAsync(nodes, "BGI");
     }
 
-    private async Task RunNodesAsync(SeatWaypoint[] nodes, string name)
+    private async Task RunNodesAsync(SeatWaypoint[] nodes, string name, bool soloRider = false)
     {
         // The caller supplies optional synchronization and pickup hooks.
         // Motion, camera, map selection and timings depend only on the file
         // and measured game state. No task ID or account affects steering.
         var rendezvous = Rendezvous;
         bool pickup = CollectArtifacts != null || BeginLiftPickup != null;
+        bool useRider = (nodes[0].MavuikaTravel || soloRider) && StrategyParty != null;
         if (rendezvous is null && SoloProgress is null && nodes.Any(node => node.SyncPoint.Length > 0))
             throw new InvalidOperationException("此路线需要联机同步回调。");
         var teleportPoints = nodes.Where(node => node.Type == "teleport")
             .ToDictionary(node => node.Id, node => Catalog.Resolve(node.Point, node.Action == "force_tp"));
-        var navigationMap = new NavigationMap(nodes, teleportPoints);
+        var preflight = new NavigationMap(nodes, teleportPoints);
+        var navigationMap = preflight;
         // The executor owns the lifetime of the overlay for every map run.
         // Saving debug images is independent of positioning and presentation.
         using var display = _game is GameWindow window ? new GameWindow.NavigationOverlay(window) : null;
@@ -126,16 +132,33 @@ internal sealed partial class SeatNavigation : IDisposable
                 Diagnostic?.Invoke(FormattableString.Invariant($"resume-{ms}"));
             };
             _bgiRouteStarted = Environment.TickCount64;
-            _bgiLastSkillInput.Clear();
+            _skillTimes = null;
             var interrupt = nodes[0].TravelInterrupt is { } profile ? new TravelInterruptSession(profile) : null;
+            MavuikaTravel? travel = null;
             int index = 0, checkpointIndex = 0, replayThrough = 0;
             HashSet<int> replayed = [];
             WorldPoint? liftTarget = null;
             bool hallPlatform = false;
+            bool? movedByOrientation = null;
+            SeatWaypoint? lastOrientation = null;
+
+            async Task<IReadOnlyList<SeatCommand>> TeamCommandsAsync(SeatWaypoint action)
+            {
+                var lineup = await StrategyParty!.StrategyPartyAsync(_ct);
+                Avatar = lineup.Active;
+                var team = lineup.Members.Select(PotRoutes.AvatarKey).ToHashSet(StringComparer.Ordinal);
+                var result = SeatRoute.Compile(action.Strategy!, Avatar, file: true, team: team);
+                if (result.Length == 0)
+                    SoloProgress?.Invoke($"节点 {action.Id} · 队内无匹配角色，跳过本段策略");
+                return result;
+            }
+
             while (index < nodes.Length)
             {
                 _ct.ThrowIfCancellationRequested();
                 var node = nodes[index++];
+                var previousNode = lastOrientation ?? (index > 1 ? nodes[index - 2] : null);
+                lastOrientation = null;
                 movement.BeginLeg();
                 movement.LimitSprint = false;
                 bool traversing = false;
@@ -151,12 +174,40 @@ internal sealed partial class SeatNavigation : IDisposable
                 SoloProgress?.Invoke($"节点 {index}/{nodes.Length} · {action}");
                 try
                 {
+                    // A previous leg can finish before the rider's normal braking window.
+                    if ((node.Curve != null || node.Corridor != null) && travel?.Engaged == true)
+                        await travel.LeaveAsync(movement);
+                    var walking = soloRider && pickup && travel != null
+                        ? WalkingLeg.Plan(node, index < nodes.Length ? nodes[index] : null,
+                            movedByOrientation == true, _liftPickup != null) : default;
+                    if (walking.Walk && previousNode?.Mode != "fly" && travel!.CanResumeWalk)
+                    {
+                        await travel.SelectAsync(movement);
+                        if (travel.Selected) Diagnostic?.Invoke("walk-resume");
+                    }
+                    // A solo guest may execute generic actions as the rider.
+                    // Pot skills and named strategies keep their original actor.
+                    bool keepActor = soloRider && (!pickup || WalkingLeg.MovementOnly(node)) && travel?.Engaged == false &&
+                        node.Type != "teleport" && node.Strategy == null && node.SyncPoint.Length == 0;
+                    if (!keepActor && !walking.ActionAtEnd && travel?.Selected == true && (node.Type is "teleport" or "orientation" ||
+                        node.Commands.Count > 0 || node.SyncPoint.Length > 0 || node.Strategy != null ||
+                        node.Action is not ("" or "stop_flying")))
+                        await travel.RestoreAsync(movement);
                     if (node.Type == "teleport")
                     {
                         hallPlatform = false;
+                        movedByOrientation = null;
                         await TeleportAsync(teleportPoints[node.Id], SoloProgress is { } report
                             ? stage => report($"节点 {index}/{nodes.Length} · {stage}") : null);
+                        if (_lastPosition is { } measuredLanding)
+                            navigationMap = preflight.WithLanding(index - 1, measuredLanding);
                         checkpointIndex = index;
+                        if (useRider)
+                        {
+                            travel = new MavuikaTravel(this, StrategyParty!, soloRider);
+                            await travel.InspectAsync();
+                            if (soloRider && travel.CanSelect) await travel.SelectAsync(movement);
+                        }
                         _routeMap = new RouteProjection(nodes, index, false, navigationMap.Arrival(index - 1),
                             reviewed: false, navigationMap: navigationMap);
                         if (_lastPosition is { } landing && _mapScale is >= .34 and <= 1.72)
@@ -173,12 +224,22 @@ internal sealed partial class SeatNavigation : IDisposable
                         else if (SoloProgress is { } report) report($"节点 {node.Id} · {message}");
                         else Diagnostic?.Invoke("route-log-" + node.Id);
                     }
+                    // Named movement may be absent from the initial parse. Resolve
+                    // it once before facing, and carry only the executed commands
+                    // into the following leg. Keep synchronized actions behind their barrier.
+                    bool teamScript = node.Strategy != null && StrategyParty != null;
+                    bool resolved = teamScript && node.Type == "orientation" && node.SyncPoint.Length == 0;
+                    if (resolved) node = node with { Commands = await TeamCommandsAsync(node) };
+                    if (node.Type == "orientation") lastOrientation = node;
                     if (index < nodes.Length && IsApproachHint(node, nodes[index]) &&
                         _lastPosition is { } here && here.DistanceTo(node.Point) <= 1.3)
                         continue; // No bearing exists when the orientation point coincides with the player.
-                    if (index < nodes.Length && IsTransform(node, nodes[index]))
+                    if (!resolved && index < nodes.Length && IsTransform(node, nodes[index]))
                     {
                         await TransformAsync(node);
+                        // The confirmed transformation now owns the controls.
+                        // A character switch at its endpoint is invalid.
+                        if (soloRider && !pickup) travel = null;
                         continue;
                     }
                     if (node.Type == "orientation" && index < nodes.Length &&
@@ -191,8 +252,18 @@ internal sealed partial class SeatNavigation : IDisposable
                         await FaceAsync(node.Point, scripted: true);
                         continue;
                     }
+                    if (node.Action == "up_down_grab_leaf")
+                    {
+                        movement.Stop();
+                        await GrabLeafAsync(node);
+                        _routeMap?.ConfirmArrival(index);
+                        movedByOrientation = true;
+                        lastOrientation = null;
+                        continue;
+                    }
                     traversing = true;
-                    var controller = navigationMap.Controller(index - 1);
+                    var controller = navigationMap.Controller(index - 1, movedByOrientation);
+                    if (node.Type != "orientation") movedByOrientation = null;
                     if (node.Type == "orientation")
                     {
                         await FaceAsync(node.Point, groundOnly: hallPlatform, scripted: node.Action == "combat_script" && MovesCamera(node.Commands));
@@ -202,16 +273,39 @@ internal sealed partial class SeatNavigation : IDisposable
                     else if (node.DirectGlide)
                         await GlideAsync(node, movement, controller?.Segment ??
                             throw new NavigationFailure("飞行节点缺少导航线。"));
-                    else if (hallPlatform && node.Mode is "dash" or "run")
-                        await WalkPlatformAsync(nodes[index - 2], node, movement);
+                    else if (hallPlatform && node.Curve == null && node.Corridor == null && node.Mode is "dash" or "run")
+                        await WalkPlatformAsync(nodes[index - 2], node, movement, soloRider ? travel : null);
                     else
-                        await MoveAsync(node, movement, index < nodes.Length ? nodes[index] : null, index > 1 ? nodes[index - 2] : null,
+                        await MoveAsync(node, movement, index < nodes.Length ? nodes[index] : null, previousNode,
                             preview: PreviewDistance(nodes, index - 1),
-                            horizon: RouteHorizon.Read(nodes, index - 1), interrupt: interrupt,
-                            route: controller);
+                            horizon: RouteHorizon.Read(nodes, index - 1, controller is { ScriptedEntry: false } ? controller.Segment.Start : null), interrupt: interrupt,
+                            route: controller, travel: travel != null && (travel.Engaged || walking.Ride ||
+                                MavuikaTravel.Eligible(node, controller, travel.ReturningRider)) ? travel : null,
+                            stayMounted: walking.StayMounted,
+                            continuation: walking.Ride ? walking.RidingDistance(nodes, index - 1) :
+                                travel != null ? MavuikaTravel.LookAhead(nodes, index - 1, controller,
+                                travel.ReturningRider) : 0,
+                            straightRun: travel != null ? MavuikaTravel.StraightRun(nodes, index - 1, controller) : 0);
 
                     traversing = false;
+                    if (walking.ActionAtEnd && travel?.Selected == true)
+                        await travel.HandOffAsync(movement);
+                    else if (walking.StayMounted && travel?.Engaged == true)
+                        Diagnostic?.Invoke("travel-continue");
                     if (node.Action != "stop_flying") _routeMap?.ConfirmArrival(index);
+                    // AdditionalPassed covers only measured, action-free, same-layer
+                    // transit nodes. The first stop is always executed normally.
+                    if (controller is { AdditionalPassed: > 0 })
+                    {
+                        for (int n = 0; n < controller.AdditionalPassed; n++)
+                        {
+                            _routeMap?.Advance(++index);
+                            _routeMap?.ConfirmArrival(index);
+                            Diagnostic?.Invoke("route-crossed-" + nodes[index-1].Id);
+                        }
+                        liftTarget = null;
+                        continue;
+                    }
                     bool pot = pickup && node.SyncPoint.StartsWith("fight_", StringComparison.Ordinal);
                     // Replaying a leg reuses its movement and traversal commands.
                     // Completed pot actions, meetings and pickups are never repeated.
@@ -232,22 +326,30 @@ internal sealed partial class SeatNavigation : IDisposable
                         await rendezvous(node.SyncPoint).WaitAsync(_ct);
 
                     if (liftTarget != node.Point) liftTarget = null;
-                    var commands = node.Commands;
-                    bool teamScript = node.Strategy != null && StrategyParty != null;
-                    if (teamScript)
+                    var commands = teamScript && !resolved ? await TeamCommandsAsync(node) : node.Commands;
+                    if (node.Type == "orientation")
                     {
-                        var lineup = await StrategyParty!.StrategyPartyAsync(_ct);
-                        Avatar = lineup.Active;
-                        var team = lineup.Members.Select(PotRoutes.AvatarKey).ToHashSet(StringComparer.Ordinal);
-                        commands = SeatRoute.Compile(node.Strategy!, Avatar, file: true, team: team);
-                        if (commands.Count == 0)
-                            SoloProgress?.Invoke($"节点 {node.Id} · 队内无匹配角色，跳过本段策略");
+                        lastOrientation = node with { Commands = commands };
+                        movedByOrientation = movedByOrientation == true || RouteCourse.MovesOrigin(lastOrientation);
                     }
                     if (node.Action == "stop_flying")
                     {
                         await LandAsync(node, controller, index < nodes.Length ? nodes[index] : null);
+                        if (travel?.Engaged == true) await travel.LeaveAsync(movement);
                         _routeMap?.ConfirmArrival(index);
                         hallPlatform = node.DirectGlide;
+                    }
+                    else if (node.Action == "fight")
+                    {
+                        movement.Stop();
+                        SoloProgress?.Invoke($"节点 {index}/{nodes.Length} · 战斗");
+                        await FightAsync();
+                    }
+                    else if (commands.Count > 0 && commands[0].Name == "bgi-gather")
+                    {
+                        movement.Stop();
+                        SoloProgress?.Invoke($"节点 {index}/{nodes.Length} · 采集");
+                        await GatherAsync(commands);
                     }
                     else if (commands.Count > 0)
                     {
@@ -258,7 +360,7 @@ internal sealed partial class SeatNavigation : IDisposable
                         if (lift) await HoldPotAsync(node.Point, movement, false);
                         bool carryW = index < nodes.Length && TransfersForward(node with { Commands = commands }, nodes[index]);
                         await ExecuteAsync(ExecutionCommands(commands, carryW), carryW ? movement : null,
-                            verifyLift: index > 1 && IsTransform(nodes[index - 2], node) &&
+                            verifyLift: previousNode != null && IsTransform(previousNode, node) &&
                                 commands.Any(c => c is { Name: "keypress", Key: "E" }));
                         if (lift)
                         {
@@ -312,6 +414,7 @@ internal sealed partial class SeatNavigation : IDisposable
                     throw new InvalidOperationException($"{name} · 节点 {node.Id} 执行失败。{ex.Message}", ex);
                 }
             }
+            if (travel?.Selected == true) await travel.RestoreAsync(movement);
             if (display != null)
                 Diagnostic?.Invoke(display.PathRendered ? "navigation-rendered" : "navigation-no-frame");
         }
@@ -320,7 +423,11 @@ internal sealed partial class SeatNavigation : IDisposable
             Overlay = null;
             _routeMap = null;
             _bgiRouteStarted = null;
-            _bgiLastSkillInput.Clear();
+            fightSettings = null;
+            fightScript = null;
+            fightMembers = null;
+            TravelAvatar = null;
+            _skillTimes = null;
             _game.ReleaseAll();
             _liftPickup?.Dispose();
             _liftPickup = null;
@@ -386,6 +493,7 @@ internal sealed partial class SeatNavigation : IDisposable
             _weatherMap = null;
         }
         _mapLayer = point.Layer;
+        _confirmedMapLayer = null;
         groundPace.ForgetSpeed();
         flightPace.ForgetSpeed();
         if (point.Layer is { } layer)
@@ -408,7 +516,7 @@ internal sealed partial class SeatNavigation : IDisposable
         _lastMapFix = 0;
         _bearing.Reset();
         _teleport.Shots = Shots;
-        try { await _teleport.SelectAsync(point, progress); }
+        try { await _teleport.SelectAsync(point, progress, previous); }
         // Reuse the immutable SIFT index only inside this job. Never reuse a frame or projection.
         finally { if (!MoreSoloRoutes) _teleport.ReleaseMap(); }
         Diagnostic?.Invoke("teleport-loading");
@@ -656,9 +764,96 @@ internal sealed partial class SeatNavigation : IDisposable
             // A scripted W run has no steering loop to fix an under-turn.
             // Calibrate to the grounded camera, independently of walking trims.
             if (scripted) Shots?.Stage($"face-{pose.Forward:F0}-to-{TargetHeading(pose.Point, target):F0}");
+            if ((groundOnly || scripted) && pose.Motion == SeatMotion.Normal && Math.Abs(diff) > 120)
+            {
+                await FaceLargeTurnAsync(pose.Point, target, diff);
+                return;
+            }
             await TurnAsync(diff, opening: true, hall: groundOnly || scripted);
         }
     }
+
+    // One stroke saturates at 1440 counts. A stationary actor can keep the old
+    // heading, so require a measured camera sector before issuing the next stroke.
+    private async Task FaceLargeTurnAsync(WorldPoint origin, WorldPoint target, double difference)
+    {
+        SeatCameraChange? change = null;
+        using (var baseline = NavigationFrame(true, out long captured))
+        {
+            if (baseline != null && (captured == 0 || Environment.TickCount64 - captured <= 250) &&
+                _vision.IsMain(baseline) && _vision.Motion(baseline) == SeatMotion.Normal &&
+                Locate(baseline, origin) is { } initial && initial.Point.DistanceTo(origin) <= 1.5)
+                change = new SeatCameraChange(baseline);
+        }
+        double original = TargetHeading(origin, target) - difference - _mapRotation;
+        double rotation = _mapRotation;
+        double? scale = _mapScale;
+        for (int stroke = 0; stroke < 4; stroke++)
+        {
+            double turn = LargeTurnStroke(difference);
+            await TurnAsync(turn, opening: true, hall: true);
+            var start = Environment.TickCount64;
+            double? previous = null;
+            double? measured = null;
+            long previousAt = 0;
+            int confirmations = 0;
+            bool partial = false;
+            while (Environment.TickCount64 - start < 1400)
+            {
+                await Task.Delay(80, _ct);
+                using var frame = NavigationFrame(true, out long at);
+                if (frame == null || at != 0 && (at < start || Environment.TickCount64 - at > 250) || !_vision.IsMain(frame) ||
+                    _vision.Motion(frame) != SeatMotion.Normal ||
+                    Locate(frame, origin) is not { } fix || fix.Point.DistanceTo(origin) > 1.5)
+                {
+                    previous = null;
+                    continue;
+                }
+                double? sector = SeatCameraSector.Heading(frame);
+                bool fallback = sector == null;
+                bool singleEdge = false;
+                if (fallback && change != null && _bearing.Forward is double expected &&
+                    scale is > 0 && _mapScale is > 0 && !ZoomChanged(scale, _mapScale, .035) &&
+                    Math.Abs(SeatVision.AngleDifference(fix.MapRotation, rotation)) <= 2)
+                    sector = change.Heading(frame, original, expected - fix.MapRotation, out singleEdge);
+                if (sector is not double detected)
+                {
+                    previous = null;
+                    continue;
+                }
+                double axis = detected + fix.MapRotation;
+                long sampleAt = at == 0 ? Environment.TickCount64 : at;
+                if (previous is not double first || sampleAt - previousAt is < 40 or > 500 ||
+                    Math.Abs(SeatVision.AngleDifference(axis, first)) > 5)
+                {
+                    confirmations = 0;
+                    partial = false;
+                }
+                partial |= singleEdge;
+                if (++confirmations >= (partial ? 3 : 2))
+                {
+                    if (partial) Diagnostic?.Invoke("camera-edge");
+                    else if (fallback) Diagnostic?.Invoke("camera-difference");
+                    measured = axis;
+                    break;
+                }
+                previous = axis;
+                previousAt = sampleAt;
+            }
+            if (measured is not double heading) break;
+            _bearing.Reset(heading);
+            double remaining = SeatVision.AngleDifference(TargetHeading(origin, target), heading);
+            if (Math.Abs(remaining) <= 7) return;
+            if (LargeTurnStroke(remaining, difference) == 0) break;
+            difference = remaining;
+        }
+        _bearing.Reset();
+        throw new NavigationFailure("大角度转向后未能确认镜头方向，已停止后续动作");
+    }
+
+    private static double LargeTurnStroke(double remaining, double previous = double.PositiveInfinity) =>
+        Math.Abs(remaining) <= 7 || Math.Abs(remaining) >= Math.Abs(previous) - 2
+            ? 0 : Math.Clamp(remaining, -100, 100);
 
     private static bool IsApproachHint(SeatWaypoint hint, SeatWaypoint path) =>
         hint is { Type: "orientation", Action: "log_output", SyncPoint.Length: 0, Commands.Count: 0 } &&
@@ -937,7 +1132,8 @@ internal sealed partial class SeatNavigation : IDisposable
         Math.Abs(SeatVision.AngleDifference(TargetHeading(origin, point), arrow)) <= 26 &&
         Math.Abs(SeatVision.AngleDifference(TargetHeading(point, target), arrow)) is > 8 and < 135;
 
-    private async Task WalkPlatformAsync(SeatWaypoint previous, SeatWaypoint node, SeatMovement movement)
+    private async Task WalkPlatformAsync(SeatWaypoint previous, SeatWaypoint node, SeatMovement movement,
+        MavuikaTravel? travel)
     {
         movement.Stop();
         try
@@ -978,6 +1174,8 @@ internal sealed partial class SeatNavigation : IDisposable
             // Collision clearance belongs to the recorded lane, not to
             // the edge of the previous node's arrival circle.
             var lane = longHall ? new PlatformLeg(previous.Point, node.Point) : null;
+            if (!longHall || travel?.Selected != true) travel = null;
+            bool boarded = false;
             bool passedPost = false;
             double? inputAxis = null, chord = null;
             WorldPoint chordStart = start;
@@ -987,11 +1185,11 @@ internal sealed partial class SeatNavigation : IDisposable
             int inside = 0;
             double radius = Transit(node) ? 3 : 2.6;
             var track = new GroundTrack(new(longHall ? previous.Point : start, node.Point, 1.45));
-            var prediction = new MotionPrior(node.Point, radius, groundPace);
+            var prediction = new MotionPrior(node.Point, radius, SelectGroundPace(node.Mode));
             long paused = 0;
             while (elapsed.ElapsedMilliseconds < 30000 + paused)
             {
-                var pose = await ReadPositionAsync(false, movement, node.Point, radius, prediction: prediction);
+                var pose = await ReadPositionAsync(false, movement, node.Point, radius, prediction: prediction, travel: travel);
                 paused = Math.Min(30000, paused + pose.WaitMs);
                 if (movement.RecoverFromStall()) { inside = 0; continue; }
                 double distance = pose.Point.DistanceTo(node.Point);
@@ -1036,6 +1234,36 @@ internal sealed partial class SeatNavigation : IDisposable
                     longHall && distance > 58 && Math.Abs(pose.Point.X - node.Point.X) < 2.4
                         ? null : pose.Arrow, pose.Motion);
                 if (pose.WaitMs > 0 || pose.Motion != SeatMotion.Normal) track.ResetSamples();
+                // Keep the platform controller in charge. Ride only after a
+                // measured run-up, never boost or jump on a narrow ledge.
+                if (travel != null && pose.Motion == SeatMotion.Normal)
+                {
+                    if (travel.Engaged && (!onTrack || distance <= Math.Max(22, prediction.Lead(Environment.TickCount64) + 12) ||
+                        travel.ShouldLeave(pose, prediction, distance, new(previous.Point, node.Point, 1.45))))
+                    {
+                        await travel.LeaveAsync(movement);
+                        prediction.Reset();
+                        groundPace.ForgetSpeed();
+                        progress = elapsed.ElapsedMilliseconds;
+                        continue;
+                    }
+                    if (!boarded && launchChecked && distance >= 46 && onTrack && pose.WaitMs == 0 &&
+                        movement.Advancing && travel.CanBoard && MavuikaTravel.Aligned(pose, node.Point) &&
+                        await travel.TryBoardAsync(movement, pose.Point, node.Point, rolling: true, inspectLaunch: false))
+                    {
+                        boarded = true;
+                        prediction.Reset();
+                        progress = elapsed.ElapsedMilliseconds;
+                        continue;
+                    }
+                }
+                if (node.Type == "target" && pose.Motion == SeatMotion.Normal &&
+                    GroundTarget.ShouldSettle(track.Segment, pose.Point, distance, movement.Moving))
+                {
+                    if (inputAxis != null) _bearing.Reset();
+                    await SettleTargetAsync(track.Segment, movement);
+                    return;
+                }
                 if (!onTrack || inside > 0 && distance > radius + 0.8 ||
                     pose.Motion == SeatMotion.Normal && distance > radius &&
                     track.NeedsCorrection(pose.Point, Environment.TickCount64))
@@ -1056,12 +1284,12 @@ internal sealed partial class SeatNavigation : IDisposable
                     continue;
                 }
                 if (pose.Motion == SeatMotion.Normal &&
-                    await BrakeAsync(prediction, pose, movement, node.Point, radius))
+                    await BrakeAsync(prediction, pose, movement, node.Point, radius, precise: node.Type == "target"))
                 {
                     inside = 0;
                     continue;
                 }
-                if (distance <= radius && pose.Motion == SeatMotion.Normal)
+                if (node.Type != "target" && distance <= radius && pose.Motion == SeatMotion.Normal)
                 {
                     movement.Stop();
                     if (++inside >= 2)
@@ -1132,8 +1360,15 @@ internal sealed partial class SeatNavigation : IDisposable
 
     private async Task MoveAsync(SeatWaypoint node, SeatMovement movement, SeatWaypoint? next,
         SeatWaypoint? previous = null, double preview = 0, RouteHorizon? horizon = null,
-        TravelInterruptSession? interrupt = null, RouteCourse? route = null)
+        TravelInterruptSession? interrupt = null, RouteCourse? route = null, MavuikaTravel? travel = null,
+        double continuation = 0, double straightRun = 0, bool stayMounted = false)
     {
+        if (SoloGround && travel == null && interrupt == null && !stayMounted &&
+            route is { ScriptedEntry: false, Segment.Length: 0 } && WaitAtSamePoint(previous, node))
+        {
+            await SettleTargetAsync(route.Segment, movement, waitOnly: true);
+            return;
+        }
         var watch = Stopwatch.StartNew();
         var lastProgress = Stopwatch.StartNew();
         var groundStall = node.Type is "path" or "target" && node.Mode is "walk" or "run" or "dash"
@@ -1192,8 +1427,16 @@ internal sealed partial class SeatNavigation : IDisposable
         long? lostIcons = null;
         double arrivalRadius = Transit(node) ? 3.0 : 2.6;
         bool straightThrough = route?.Straight(node, next) == true;
-        bool rollingCorner = route?.RollingCorner(node, next) == true;
+        bool precise = node is { Type: "target", Mode: "walk" or "run" or "dash" };
+        RouteSegment? targetLine = precise ? route?.Segment ?? groundTrack?.Segment : null;
+        bool smoothJoin = route?.SmoothJoin(node, next) == true;
+        bool rollingCorner = route?.RollingCorner(node, next) == true || smoothJoin;
+        bool mayBoard = travel is { Engaged: false };
+        int launchAlignment = 0;
         WorldPoint? brakeContact = null;
+        RouteCourse.StoppedStep? stoppedStep = null;
+        bool previousWalkPulse = false;
+        WorldPoint? shortContact = null;
         if (route != null && !scriptedJump)
         {
             arrivalRadius = Math.Min(arrivalRadius, straightThrough ? 1.6 : 1.35);
@@ -1202,13 +1445,25 @@ internal sealed partial class SeatNavigation : IDisposable
         var water = air != null ? WaterLeg(node.Point, arrivalRadius, SeatMotion.Flying, flightStart)
             : groundTrack != null ? WaterLeg(node.Point, arrivalRadius, SeatMotion.Normal, groundTrack.Segment.Start) : null;
         var prediction = node.Mode is "walk" or "run" or "dash" or "fly"
-            ? new MotionPrior(node.Point, arrivalRadius, air == null ? groundPace : flightPace) : null;
+            ? new MotionPrior(node.Point, arrivalRadius, air == null ? SelectGroundPace(node.Mode) : flightPace) : null;
         while (watch.Elapsed < TimeSpan.FromSeconds(60))
         {
             bool needBearing = !scriptedJump && seatCamera == null && traversal?.Attached != true;
-            bool wasMoving = movement.Moving;
-            var pose = await ReadPositionAsync(needBearing, movement, node.Point, arrivalRadius, null, checkpoint,
-                water, prediction, route != null && !scriptedJump && (air == null || traversal?.Cleared == true));
+            // A completed short step can cross a vertex even though its keys are up.
+            bool wasMoving = movement.Moving || previousWalkPulse;
+            previousWalkPulse = false;
+            var priorPoint = _lastPosition;
+            long priorAt = _lastMapFix;
+            var coast = stoppedStep;
+            stoppedStep = null;
+            // Passing close to a curve's destination midway must not suppress
+            // heading acquisition or point the optical flow down the end chord.
+            var sight = route?.Segment.Curve != null && priorPoint is WorldPoint onCurve
+                ? route.Segment.Ahead(onCurve, 12) : node.Point;
+            var pose = await ReadPositionAsync(needBearing, movement, sight,
+                route?.Segment.Curve == null ? arrivalRadius : 0, null, checkpoint,
+                water, prediction, route != null && !scriptedJump && (air == null || traversal?.Cleared == true),
+                travel?.Selected == true ? travel : null);
             if (pose.Motion != SeatMotion.Flying || pose.WaitMs > 0 || !movement.Moving) air?.Interrupt();
             checkpoint = false;
             // Time spent stopped waiting for terrain to reappear is not a movement stall.
@@ -1235,13 +1490,83 @@ internal sealed partial class SeatNavigation : IDisposable
                 inRange = 0;
                 checkpoint = true;
             }
-            var distance = pose.Point.DistanceTo(node.Point);
+            if (route != null && pose is { Motion: SeatMotion.Normal, WaitMs: 0 })
+                route.Segment.Progress?.Observe(route.Segment, pose.Point);
+            var distance = route?.Segment.Remaining(pose.Point) ?? pose.Point.DistanceTo(node.Point);
             Shots?.Pose(pose.Point, pose.Arrow, distance, movement.Keys);
+            if (route?.Segment.Corridor is { } boundary &&
+                (pose.Motion != SeatMotion.Normal || !boundary.AvoidsHoles(pose.Point, pose.Point) ||
+                 priorPoint is { } measured && !boundary.AvoidsHoles(measured, pose.Point)))
+            {
+                movement.Stop();
+                throw new NavigationFailure($"节点 {node.Id} 的位置或移动轨迹无法确认避开禁行区，已停止。");
+            }
+            if (travel != null && prediction != null && route != null)
+            {
+                bool switched = false;
+                if (air != null && travel.Engaged) travel.CheckLaunchTimeout();
+                if ((mayBoard || air == null) && !travel.Engaged && pose.Motion == SeatMotion.Normal &&
+                    travel.ShouldBoard(distance, continuation,
+                        groundPace.Recent(Environment.TickCount64), air == null) &&
+                    route.Segment.Offset(pose.Point) <= route.Segment.Tolerance)
+                {
+                    if (travel.CanSelect)
+                    {
+                        await travel.SelectAsync(movement);
+                        switched = true;
+                    }
+                    else if ((travel.CanBoard || groundLaunch && travel.CanInspectLaunch) &&
+                        MavuikaTravel.Aligned(pose, node.Point))
+                    {
+                        mayBoard = false;
+                        if (air != null)
+                        {
+                            await CenterAsync(pose.Arrow);
+                            groundLaunch = false;
+                            launchRun = null;
+                        }
+                        // VerifiedForward is an edge (each new 1.9-unit
+                        // baseline), not the validity of the current chord.
+                        bool rolling = air == null && movement.Moving && pose.WaitMs == 0 &&
+                            !_bearing.NeedsConfirmation && pose.Forward is double axis &&
+                            movement.Chord is double currentChord && pose.Arrow is double facing &&
+                            Math.Abs(SeatVision.AngleDifference(axis + currentChord, facing)) <= 15;
+                        // During a bend let the active route finish its trim
+                        // instead of stopping to acquire a second camera axis.
+                        if (rolling || air != null || !movement.Moving)
+                            switched = await travel.TryBoardAsync(movement, pose.Point, node.Point, rolling, air != null);
+                    }
+                }
+                else if (travel.Engaged && air == null && travel.ShouldLeave(pose, prediction,
+                    distance + continuation, route.Segment, stayMounted))
+                {
+                    await travel.LeaveAsync(movement);
+                    switched = true;
+                }
+                else if (travel.Engaged && distance + continuation > 24)
+                    travel.CompleteBoard(pose, node.Point);
+                if (switched)
+                {
+                    // A confirmed chord can run through E or natural expiry.
+                    // A switch or explicit dismount already stopped the keys.
+                    bool movingThrough = movement.Moving && (air == null || travel.OwnsLaunch);
+                    if (!movingThrough) movement.Stop();
+                    prediction.Reset();
+                    prediction.Memory.ForgetSpeed();
+                    if (!movingThrough && (air == null || !travel.Engaged)) _bearing.Reset();
+                    groundTrack?.ResetSamples();
+                    water?.Reset();
+                    seatCamera = travelDirection = null;
+                    checkpoint = !movingThrough;
+                    lastProgress.Restart();
+                    continue;
+                }
+            }
             // A ground leg may brush a side wall under an overhang. Climbing
             // there turns a horizontal input into vertical travel. Confirm the
             // side contact and move tangentially toward the actual waypoint.
             if (groundTrack != null && route != null && pose.Motion == SeatMotion.Climbing &&
-                pose.Arrow is double sideWall && Math.Abs(SeatVision.AngleDifference(TargetHeading(pose.Point, node.Point), sideWall)) >= 42)
+                pose.Arrow is double sideWall && Math.Abs(SeatVision.AngleDifference(route.Bearing(pose.Point, 0), sideWall)) >= 42)
             {
                 movement.Stop();
                 await Task.Delay(100, _ct);
@@ -1254,10 +1579,10 @@ internal sealed partial class SeatNavigation : IDisposable
                     _game.Press("X");
                     await Task.Delay(340, _ct);
                     var foot = await ReadPositionAsync(destination: node.Point);
-                    if (foot.Motion == SeatMotion.Normal && foot.Point.DistanceTo(node.Point) > arrivalRadius)
+                    if (foot.Motion == SeatMotion.Normal && route.Segment.Remaining(foot.Point) > arrivalRadius)
                     {
                         await CenterAsync(normal);
-                        double delta = SeatVision.AngleDifference(TargetHeading(foot.Point, node.Point), normal);
+                        double delta = SeatVision.AngleDifference(route.Bearing(foot.Point, 0), normal);
                         movement.Hold(delta < 0 ? "A" : "D", null, false);
                         await Task.Delay(240, _ct);
                     }
@@ -1322,6 +1647,9 @@ internal sealed partial class SeatNavigation : IDisposable
                 wasMoving && pose.WaitMs > 0 && pose.Motion == SeatMotion.Normal && !movement.Moving))
             {
                 if (attached) faceWall = true;
+                if (!attached && pose is { Motion: SeatMotion.Normal, WaitMs: > 0 } && wasMoving &&
+                    priorPoint is WorldPoint beforeGap && priorAt > 0 && _lastMapFix - priorAt is > 0 and <= 650)
+                    stoppedStep = new(beforeGap, pose.Point, _lastMapFix);
                 // The camera may have rotated to the wall while W was held.
                 // Reacquire it before choosing any direction on the platform.
                 movement.Stop();
@@ -1336,10 +1664,33 @@ internal sealed partial class SeatNavigation : IDisposable
             }
             bool climbing = pose.Motion == SeatMotion.Climbing &&
                 (node.Mode is "jump" or "climb" || route != null && node.Mode != "fly");
-            bool nearTarget = distance <= arrivalRadius;
+            if (precise) targetLine ??= new RouteSegment(flightStart ?? pose.Point, node.Point, 1.6);
+            if (targetLine is { } line && pose.Motion == SeatMotion.Normal &&
+                GroundTarget.ShouldSettle(line, pose.Point, distance, movement.Moving))
+            {
+                bool soloLanding = SoloGround &&
+                    route is { ScriptedEntry: false } && travel?.Engaged != true && interrupt == null &&
+                    AllowTapLanding(node, next, line);
+                await SettleTargetAsync(line, movement, soloLanding);
+                return;
+            }
+            bool nearTarget = !precise && distance <= arrivalRadius;
+            if (!precise && !nearTarget && distance <= 1.75 && route != null && movement.Moving &&
+                pose is { Motion: SeatMotion.Normal, WaitMs: 0 } && !_bearing.NeedsConfirmation &&
+                lastProgress.ElapsedMilliseconds >= 550)
+            {
+                if (shortContact is WorldPoint prior && route.AtShortCorner(node, next, pose.Point, prior))
+                {
+                    movement.Stop();
+                    Diagnostic?.Invoke("short-corner");
+                    return;
+                }
+                shortContact = pose.Point;
+            }
+            else shortContact = null;
             // A measured entry followed by a verified stop can straddle a
             // quantized minimap cell. Do not reverse for the last half cell.
-            if (brakeContact is WorldPoint contact && pose.Motion == SeatMotion.Normal &&
+            if (!precise && brakeContact is WorldPoint contact && pose.Motion == SeatMotion.Normal &&
                 !movement.Moving && pose.WaitMs == 0 && contact.DistanceTo(pose.Point) <= 1.5 &&
                 distance <= arrivalRadius + .5) nearTarget = true;
             else brakeContact = null;
@@ -1366,15 +1717,78 @@ internal sealed partial class SeatNavigation : IDisposable
                 (pose.Motion == SeatMotion.Normal || node.Mode == "fly" && pose.Motion == SeatMotion.Flying) &&
                 CanCarryForward(node, next, pose.Point, pose.Arrow) &&
                 (route != null ? straightThrough : horizon?.AllowsCarry != false);
-            bool roll = rollingCorner && movement.Moving && pose.Motion == SeatMotion.Normal &&
+            bool measuredGround = movement.Moving && pose.Motion == SeatMotion.Normal &&
                 pose.WaitMs == 0 && pose.Forward.HasValue && !_bearing.NeedsConfirmation &&
                 movement.Chord.HasValue && pose.Arrow.HasValue;
-            if (roll && nearTarget) return;
+            bool roll = rollingCorner && measuredGround && route != null && next != null && prediction != null &&
+                route.RoomToRoll(next, distance, prediction, Environment.TickCount64);
+            // A short next leg can require stopping even after a valid crossing.
+            // Do not reverse back to the previous point in that case.
+            // A turn can reset the speed model. A brake can also coast over a
+            // vertex while keys are up. Both require a fresh measured pair.
+            WorldPoint? stepStart = prediction?.GroundStepStart;
+            if (stepStart == null && wasMoving && priorPoint is WorldPoint previousFix && priorAt > 0 &&
+                _lastMapFix - priorAt is > 0 and <= 450)
+                stepStart = previousFix;
+            if (!wasMoving && coast is { } release && release.Matches(pose, _lastMapFix))
+            {
+                if (pose.WaitMs > 0)
+                {
+                    stoppedStep = release;
+                    continue;
+                }
+                stepStart = release.From;
+            }
+            if (!nearTarget && pose is { Motion: SeatMotion.Normal, WaitMs: 0, Arrow: double arrowAtStep } &&
+                stepStart is WorldPoint from && route != null && next != null && prediction != null &&
+                (route.AdvanceMeasured(from, pose.Point, arrowAtStep) ||
+                 route.OnNextLeg(node, next, from, pose.Point, arrowAtStep)))
+            {
+                if (!measuredGround || node.Mode != next.Mode || route.AdditionalPassed > 0 ||
+                    next.Corridor != null || !route.RoomToRoll(next, 0, prediction, Environment.TickCount64) ||
+                    route.NextRemaining(pose.Point, next) <= Math.Max(3, prediction.Lead(Environment.TickCount64)))
+                    movement.Stop();
+                Diagnostic?.Invoke("route-advance");
+                return;
+            }
+            bool targetEase = false;
+            if (route != null && prediction != null && !route.ScriptedEntry && node.Mode is "walk" or "run" or "dash" &&
+                pose.Motion == SeatMotion.Normal && pose.WaitMs == 0)
+            {
+                if (!nearTarget && straightThrough && movement.Moving && !_bearing.NeedsConfirmation &&
+                    prediction.PassedStraight(route.Segment) && route.NextRemaining(pose.Point, next!) > 0 &&
+                    pose.Point.DistanceTo(node.Point) < node.Point.DistanceTo(next!.Point))
+                {
+                    if (!carry || prediction.Lead(Environment.TickCount64) >= pose.Point.DistanceTo(next.Point))
+                        movement.Stop();
+                    return;
+                }
+                if (!precise && !nearTarget && route.PastUnconfirmed(pose.Point))
+                {
+                    movement.Stop();
+                    throw new NavigationFailure($"越过节点 {node.Id} 后无法确认前方路段，已停止移动。");
+                }
+                if (route.UpcomingTarget(distance) is double remaining)
+                {
+                    var approach = PlanApproach(prediction, Environment.TickCount64, remaining, GroundTarget.Radius, 0,
+                        movement.Moving, precise: true);
+                    targetEase = approach.Ease;
+                    if (approach.Release) roll = carry = false;
+                }
+            }
+            if (roll && nearTarget && !straightThrough) return;
             bool adjustCurve = horizon != null;
             if (adjustCurve && route == null) preview = horizon!.StopCredit;
-            bool easeForBend = adjustCurve && prediction != null &&
-                horizon!.SlowForBend(distance, arrivalRadius, prediction, Environment.TickCount64);
             long approachTime = Environment.TickCount64;
+            string obstaclePace = route?.Segment.Corridor?.PaceAt(pose.Point,
+                Math.Clamp((prediction?.Lead(approachTime) ?? 0) + 2, 5, 28)) ?? "auto";
+            bool stopAhead = distance <= 20 && route?.StopAhead(node, next) == true;
+            if (stopAhead) roll = carry = false;
+            bool easeForBend = stopAhead || obstaclePace != "auto" || prediction != null &&
+                (adjustCurve && horizon!.SlowForBend(distance, arrivalRadius, prediction, approachTime) ||
+                groundTrack != null && route?.EaseAhead(pose.Point, prediction, approachTime) == true);
+            // Rolling corners skip stationary braking but still need the speed cap.
+            if (roll) movement.LimitSprint = targetEase || easeForBend || smoothJoin && distance < 7;
             if (interrupt != null && prediction != null && air == null && pose is { Motion: SeatMotion.Normal, WaitMs: 0 } &&
                 movement.Moving && node.Mode is "walk" or "run" or "dash" &&
                 (easeForBend || PlanApproach(prediction, approachTime, distance, arrivalRadius, carry ? preview : 0, true).Ease) &&
@@ -1388,7 +1802,7 @@ internal sealed partial class SeatNavigation : IDisposable
             if (carry && preview > 0 && prediction != null)
             {
                 if (node is { Action: "", LandingDelay: 0, DirectGlide: false } &&
-                    prediction.CrossedGoal) nearTarget = true;
+                    (route == null || node.Mode == "fly") && prediction.CrossedGoal) nearTarget = true;
                 if (nearTarget &&
                     prediction.Lead(Environment.TickCount64) >= pose.Point.DistanceTo(next!.Point))
                 {
@@ -1397,6 +1811,7 @@ internal sealed partial class SeatNavigation : IDisposable
                     return;
                 }
             }
+            long beforeBrake = _lastMapFix;
             if (prediction != null && !roll &&
                 !flightAction &&
                 pose.Motion == (air == null ? SeatMotion.Normal : SeatMotion.Flying) &&
@@ -1404,9 +1819,17 @@ internal sealed partial class SeatNavigation : IDisposable
                 await BrakeAsync(prediction, pose, movement, node.Point, arrivalRadius, carry ? preview : 0,
                     allowPulse: !nearTarget &&
                         (route == null || air != null || !_bearing.NeedsConfirmation &&
-                            CanAccelerate(pose.Forward, TargetHeading(pose.Point, node.Point))),
-                    easeForBend: easeForBend))
+                            CanAccelerate(pose.Forward, route.Bearing(pose.Point, 0))),
+                    easeForBend: easeForBend, course: route, precise: precise, stopAhead: stopAhead))
             {
+                if (measuredGround && route?.ConfirmedReversal == true)
+                {
+                    Diagnostic?.Invoke("turn-contact");
+                    return;
+                }
+                if (measuredGround && route != null && _lastPosition is WorldPoint stopped &&
+                    beforeBrake > 0 && _lastMapFix - beforeBrake is > 0 and <= 900)
+                    stoppedStep = new(pose.Point, stopped, _lastMapFix);
                 if (route != null && groundTrack != null && distance <= arrivalRadius)
                     brakeContact = pose.Point;
                 air?.Interrupt();
@@ -1449,7 +1872,7 @@ internal sealed partial class SeatNavigation : IDisposable
                     // A small cross-track error is corrected while moving.
                     // Stopping and turning perpendicular here causes a visible
                     // zigzag even on an unobstructed straight.
-                    if (overdue && (route == null || segment.Offset(pose.Point) > 3.1))
+                    if (overdue && segment.Corridor == null && (route == null || segment.Offset(pose.Point) > RouteCourse.SoftHalfWidth))
                     {
                         var fresh = await CorrectGroundAsync(groundTrack,movement);
                         prediction?.Reset();
@@ -1457,7 +1880,7 @@ internal sealed partial class SeatNavigation : IDisposable
                         seatCamera = null;
                         travelDirection = null;
                         offCourse = 0;
-                        best = fresh.DistanceTo(node.Point);
+                        best = segment.Remaining(fresh);
                         lastProgress.Restart();
                         checkpoint = true;
                         continue;
@@ -1479,6 +1902,14 @@ internal sealed partial class SeatNavigation : IDisposable
                         (!_bearing.NeedsConfirmation || aligned))
                     {
                         var keys = DirectionKeys(SeatVision.AngleDifference(correction, reference));
+                        if (!route.TryCorrection(pose.Point, ChordHeading(reference, keys.First, keys.Second)))
+                        {
+                            _bearing.Reset();
+                            prediction?.Reset();
+                            checkpoint = true;
+                            Diagnostic?.Invoke("line-contact-recheck");
+                            continue;
+                        }
                         Diagnostic?.Invoke("line-contact");
                         _ct.ThrowIfCancellationRequested();
                         movement.Hold(keys.First, keys.Second, false);
@@ -1517,6 +1948,34 @@ internal sealed partial class SeatNavigation : IDisposable
             }
             WorldPoint? curveAim = route == null && adjustCurve && pose.WaitMs == 0 && pose.Motion != SeatMotion.Climbing
                 ? horizon!.Aim(pose.Point, arrivalRadius, prediction, Environment.TickCount64) : null;
+            if (groundLaunch && travel != null && pose.Motion == SeatMotion.Normal && distance > 15 &&
+                pose.Arrow is double actorHeading)
+            {
+                movement.Stop();
+                if (!MavuikaTravel.Aligned(pose, node.Point))
+                {
+                    if (++launchAlignment > 2)
+                        throw new NavigationFailure("飞行起点方向未对准，已停止起跳。");
+                    await CenterAsync(actorHeading);
+                    var (chord, trim) = RouteCourse.Select(TargetHeading(pose.Point, node.Point),
+                        actorHeading, distance, null, false);
+                    long wait = _centerReadyAt - Environment.TickCount64;
+                    if (wait > 0) await Task.Delay((int)wait, _ct);
+                    if (trim != 0) await TurnAsync(trim, hall: true);
+                    var keys = DirectionKeys(chord);
+                    Diagnostic?.Invoke("launch-align");
+                    movement.Hold(keys.First, keys.Second, false);
+                    await Task.Delay(165, _ct);
+                    movement.Stop();
+                    await Task.Delay(120, _ct);
+                    _bearing.Reset();
+                    checkpoint = true;
+                    continue;
+                }
+                await CenterAsync(actorHeading);
+                pose = pose with { Forward = actorHeading };
+                groundLaunch = mayBoard = false;
+            }
             if (groundLaunch)
             {
                 groundLaunch = false;
@@ -1579,6 +2038,12 @@ internal sealed partial class SeatNavigation : IDisposable
                     }
                 }
             }
+            if (air != null && travel?.OwnsLaunch == true && prediction != null &&
+                await travel.RepeatAsync(movement, pose, node.Point, prediction, air: true))
+            {
+                impulse.Restart();
+                continue;
+            }
             if (route != null && air != null && (node.Action == "stop_flying" ||
                 previous is { Type: "path", Mode: "walk" or "dash" or "run" }) && !_bearing.NeedsConfirmation &&
                 air.StartTrim(pose) is double airTrim && airTrim != 0)
@@ -1603,8 +2068,34 @@ internal sealed partial class SeatNavigation : IDisposable
             {
                 long now = Environment.TickCount64;
                 double speedNow = prediction?.ApproachSpeed(now) ?? 0;
-                double desired = route.Follow(pose, speedNow, now, movement.Moving);
+                double desired = route.Follow(pose, speedNow, _lastMapFix, movement.Moving,
+                    groundTrack != null && !_bearing.NeedsConfirmation);
+                bool shortApproach = route.ShortApproach(node) && !crossedLaunch &&
+                    traversal is { Attached: false } && pose.WaitMs == 0;
+                if (shortApproach && route.MissedApproach(pose.Point, best, arrivalRadius))
+                {
+                    movement.Stop();
+                    throw new NavigationFailure($"节点 {node.Id} 越过短途接近段，未确认到达，已停止移动。");
+                }
+                if (shortApproach && distance <= 4 && !route.PastUnconfirmed(pose.Point))
+                    desired = TargetHeading(pose.Point, node.Point);
                 if (roll) desired = route.CurveBearing(desired, pose, speedNow, arrivalRadius, node, next);
+                // After pulling up, a short obstacle can block the remaining
+                // walk to a fly waypoint. One tap, then remeasure on foot.
+                if (node is { Type: "path", Mode: "fly", Action: "", SyncPoint: "", DirectGlide: false } &&
+                    !route.ScriptedEntry && traversal?.Cleared == true && travel?.Engaged != true &&
+                    traversal.RetryApproach(pose, distance, arrivalRadius,
+                        distance is >= 3.5 and <= 9 && movement.Moving && !_bearing.NeedsConfirmation &&
+                        CanAccelerate(pose.Arrow, TargetHeading(pose.Point, node.Point)), now, stepOver: true))
+                {
+                    movement.MaintainChord();
+                    _ct.ThrowIfCancellationRequested();
+                    _game.Press("SPACE");
+                    Diagnostic?.Invoke("wall-step-over");
+                    impulse.Restart();
+                    prediction?.Reset();
+                    continue;
+                }
                 if (node.Mode is "jump" or "climb" &&
                     traversal?.RetryApproach(pose, distance, arrivalRadius, movement.Moving, now) == true)
                 {
@@ -1617,7 +2108,8 @@ internal sealed partial class SeatNavigation : IDisposable
                 // The actor follows the measured chord. Center on that actor
                 // once aligned, then drive straight ahead. An in-air script
                 // or an already reached waypoint must never be delayed.
-                if (faceApproach && pose.WaitMs == 0 && (node.Mode == "climb" || distance <= 6 || !firstJump && lastProgress.ElapsedMilliseconds > 900) &&
+                if (faceApproach && !(shortApproach && distance <= 3) &&
+                    pose.WaitMs == 0 && (node.Mode == "climb" || distance <= 6 || !firstJump && lastProgress.ElapsedMilliseconds > 900) &&
                     pose.Arrow is double approach &&
                     Math.Abs(SeatVision.AngleDifference(desired, approach)) <= 18)
                 {
@@ -1640,9 +2132,28 @@ internal sealed partial class SeatNavigation : IDisposable
                     continue;
                 }
 
-                var (chord, trim) = RouteCourse.Select(desired, routeAxis, distance, held, _bearing.NeedsConfirmation);
+                bool followView = node.Mode is "walk" or "run" or "dash" && distance >= 12 &&
+                    !route.ScriptedEntry && pose.WaitMs == 0 && pose.Arrow.HasValue &&
+                    previous?.Type != "orientation" && !stayMounted && travel?.Engaged != true &&
+                    water?.NearWater != true && obstaclePace == "auto" && !stopAhead && !easeForBend &&
+                    route.Segment.Offset(pose.Point) <= 1.6 && _bearing.CanFollow(now);
+                var (chord, trim) = followView ? RouteCourse.FollowCamera(desired, routeAxis, held)
+                    : RouteCourse.Select(desired, routeAxis, distance, held, _bearing.NeedsConfirmation);
+                if (node.Mode is "walk" or "run" or "dash" && !route.ScriptedEntry)
+                {
+                    double span = Math.Clamp((speedNow > 0 ? speedNow : 8) *
+                        ((prediction?.Cadence ?? .14) + (prediction?.Processing(now) ?? 0)), .6, 12);
+                    if (!route.SafeChord(pose.Point, routeAxis, desired, span, ref chord, ref trim))
+                    {
+                        movement.Stop();
+                        throw new NavigationFailure($"节点 {node.Id} 前方没有可用的按键方向，已停止以避免回头、离开走廊或进入禁行区。");
+                    }
+                }
                 bool sameKeys = held == chord;
-                if (route.LostHeading(pose, sameKeys, desired, now))
+                bool stalledJump = node is { Mode: "jump", Type: "path", Action: "", Commands.Count: 0, SyncPoint: "" } &&
+                    !firstJump && !route.ScriptedEntry && !crossedLaunch && next?.Mode != "climb" &&
+                    traversal?.Cleared != true && jumpApproach.RecheckHeading(pose, desired, distance, sameKeys, _lastMapFix);
+                if (stalledJump || route.LostHeading(pose, sameKeys, desired, now))
                 {
                     StopForHeading(movement);
                     prediction?.Reset();
@@ -1661,17 +2172,35 @@ internal sealed partial class SeatNavigation : IDisposable
                         if (delay > 0) await Task.Delay((int)delay, _ct);
                     }
                     else movement.Hold(keys.First, keys.Second, false);
+                    if (followView)
+                        Diagnostic?.Invoke(FormattableString.Invariant($"follow-turn-{trim:F1}-key{chord:F0}"));
                     await TurnAsync(trim, routeTrim: true);
                     prediction?.Reset();
                 }
                 // Never sprint into an unverified heading. Keep the same
                 // chord while measuring its effect, including on rear legs.
                 _ct.ThrowIfCancellationRequested();
-                if (!sameKeys || _bearing.NeedsConfirmation || !CanAccelerate(pose.Arrow, desired) ||
+                if (stopAhead || obstaclePace != "auto" || !sameKeys || _bearing.NeedsConfirmation || water?.NearWater == true || !CanAccelerate(pose.Arrow, desired) ||
                     rollingCorner && distance < 7 ||
                     !route.ScriptedEntry && route.Segment.Offset(pose.Point) > .9)
                     movement.Hold(keys.First, keys.Second, false);
+                else if (travel?.Engaged == true && trim == 0 && !easeForBend && prediction != null &&
+                    pose.Motion == SeatMotion.Normal &&
+                    await travel.RepeatAsync(movement, pose, node.Point, prediction, air: false, straight: straightRun))
+                    continue;
                 else movement.HoldTravel(keys.First, keys.Second, node.Mode, distance, now);
+                if (obstaclePace == "walk")
+                {
+                    // Limit each step near a walk-only zone. Reacquire a real
+                    // position before commanding the next step. Never toggle
+                    // the user's persistent walk/run setting.
+                    try { await Task.Delay(RouteCourse.WalkPulse(speedNow), _ct); }
+                    finally { movement.Stop(); }
+                    previousWalkPulse = true;
+                    prediction?.Reset();
+                    checkpoint = true;
+                    continue;
+                }
                 if (firstJump && node.Mode == "jump" && next?.Mode == "climb" && !route.ScriptedEntry)
                 {
                     long heldSince = Environment.TickCount64;
@@ -1715,7 +2244,8 @@ internal sealed partial class SeatNavigation : IDisposable
             var (primary, secondary) = DirectionKeys(travelDirection.Value);
             _ct.ThrowIfCancellationRequested();
             movement.HoldTravel(primary, secondary, node.Mode, distance, Environment.TickCount64);
-            if (node.Mode == "fly" && pose.Motion == SeatMotion.Normal && impulse.ElapsedMilliseconds >= 300)
+            if (node.Mode == "fly" && pose.Motion == SeatMotion.Normal && impulse.ElapsedMilliseconds >= 300 &&
+                travel?.OwnsLaunch != true)
             {
                 _game.Press("SPACE");
                 impulse.Restart();
@@ -1894,14 +2424,34 @@ internal sealed partial class SeatNavigation : IDisposable
         }
     }
 
+    private Mat? NavigationFrame(bool fresh, out long receivedAt)
+    {
+        receivedAt = 0;
+        if (!fresh || _game is not GameWindow window) return GameVision.CaptureIfAvailable(_game, fresh);
+        try { return window.Capture(true, true, out receivedAt); }
+        catch (TimeoutException) { return null; }
+    }
+
     private async Task<Pose> ReadPositionAsync(bool heading = false, SeatMovement? movement = null,
         WorldPoint? destination = null, double radius = 0, ForwardCourse? course = null, bool checkpoint = false,
-        WaterCourse? water = null, MotionPrior? prediction = null, bool routeChords = false)
+        WaterCourse? water = null, MotionPrior? prediction = null, bool routeChords = false, MavuikaTravel? travel = null)
     {
+#if SOLO_MAP_REPLAY
+        if (_game is SoloCheck && _replayFix != null)
+        {
+            _ct.ThrowIfCancellationRequested();
+            var observed = _replayFix();
+            _lastPosition = observed.Point;
+            _lastMapFix = Environment.TickCount64;
+            return observed;
+        }
+#endif
         var expected = _lastPosition ?? throw new InvalidOperationException("当前尚无可验证的传送落点，无法进行局部小地图定位。");
         bool recovered = false;
+        string? lastMiss = null;
         bool located = false;
         bool retriedSurface = false;
+        WorldPoint? tracked = null;
         bool crossing = false;
         bool triedCalibration = false, calibrated = false, obscuredTerrain = false;
         WeakTerrain terrain = WeakTerrain.None;
@@ -1915,7 +2465,7 @@ internal sealed partial class SeatNavigation : IDisposable
         while (watch.ElapsedMilliseconds < 30000)
         {
             _ct.ThrowIfCancellationRequested();
-            using var frame = GameVision.CaptureIfAvailable(_game, movement != null || heading || retry != null);
+            using var frame = NavigationFrame(movement != null || heading || retry != null, out long receivedAt);
             if (frame != null && _pendingShield.HasValue) ObserveNextShieldFrame(frame);
             if (movement?.RecoverFromStall() == true)
             {
@@ -1928,9 +2478,26 @@ internal sealed partial class SeatNavigation : IDisposable
             bool world = frame is not null && _vision.IsMain(frame);
             if (!world) _weatherMap?.Interrupt();
             long now = Environment.TickCount64;
+            long sampleAt = receivedAt > 0 ? receivedAt : now;
+            if (movement is { Moving: true } && now - sampleAt > 250)
+            {
+                movement.Stop();
+                _bearing.Reset();
+                prediction?.Reset();
+                prediction?.Memory.ForgetSpeed();
+                water?.Reset();
+                retry = new SeatRetry();
+                continue;
+            }
+            if (world && travel != null)
+            {
+                travel.Observe(frame!);
+                if (movement is { Moving: true } && destination is WorldPoint flightGoal)
+                    travel.CheckFlight(frame!, sampleAt, expected.DistanceTo(flightGoal), movement);
+            }
             hudMissingSince = world ? null : hudMissingSince ?? now;
             var forecast = world && retry == null && !crossing && movement is { Moving: true }
-                ? prediction?.Predict(expected, now, movement.Keys) : null;
+                ? prediction?.Predict(expected, sampleAt, movement.Keys) : null;
             // Keep a stable reference to catch a gradual zoom too.
             double? priorScale = _confirmedScale ?? _mapScale;
             var previousMap = (_mapScale, _mapRotation, _lastMapFix);
@@ -1940,13 +2507,44 @@ internal sealed partial class SeatNavigation : IDisposable
                 now - _lastMapFix is > 0 and <= GroundFlow.LimitMs;
             var locatedAt = world ? Locate(frame!, forecast ?? retry?.SearchAnchor(expected, now) ?? expected,
                 travelSpeed: prediction?.ApproachSpeed(now) ?? 0, deferRescan: deferRescan, repeated: retriedSurface) : null;
+            if (locatedAt != null) _lastMapFix = sampleAt;
             if (locatedAt is { } candidate && (candidate.Point.DistanceTo(expected) > 28 ||
                 crossing && !calibrated && !water!.Plausible(expected, candidate.Point, crossingUncertainty)))
             {
+                _fixRejection = candidate.Point.DistanceTo(expected) > 28 ? "jump" : "water";
                 locatedAt = null;
                 (_mapScale, _mapRotation, _lastMapFix) = previousMap;
             }
             if (locatedAt == null) _bearing.ForgetCamera();
+            // Sparse uncovered terrain can briefly lose SIFT while the map
+            // itself still scrolls coherently. This never commits a coordinate.
+            if (locatedAt == null && world && retry == null && routeChords && !crossing &&
+                !retriedSurface && _mapLayer == null && _weatherMap?.CoversPosition(expected) == false &&
+                prediction?.Memory == groundPace && destination is WorldPoint endpoint &&
+                movement is { Moving: true, Sprinting: false, Chord: not null } && !_bearing.NeedsConfirmation &&
+                _mapScale is double fixedScale && _vision.Motion(frame!) == SeatMotion.Normal &&
+                _groundFlow.Track(frame!, prediction, _lastMapFix, sampleAt - _lastMapFix,
+                    expected, endpoint, fixedScale, _mapRotation, SeatArrow.Heading(frame!) + _mapRotation) is WorldPoint trace &&
+                Environment.TickCount64 - _lastMapFix < GroundFlow.BridgeMs &&
+                (tracked == null || trace.DistanceTo(endpoint) <= tracked.Value.DistanceTo(endpoint) + .25))
+            {
+                movement.LimitHold(_lastMapFix + GroundFlow.BridgeMs);
+                if (tracked == null) Diagnostic?.Invoke("ground-flow");
+                tracked = trace;
+                _routeMap?.Paint(Overlay, trace, fixedScale, _mapRotation, estimate: true);
+                continue;
+            }
+            if (tracked is WorldPoint checkFlow)
+            {
+                tracked = null;
+                if (locatedAt is not { } reacquired || reacquired.Point.DistanceTo(checkFlow) > 3)
+                {
+                    movement?.Stop();
+                    prediction?.Reset();
+                    _bearing.Interrupt();
+                    retry = new SeatRetry();
+                }
+            }
             if (locatedAt != null && ZoomChanged(priorScale, _mapScale))
             {
                 _confirmedScale = null;
@@ -1971,13 +2569,23 @@ internal sealed partial class SeatNavigation : IDisposable
                 prediction!.Reset();
                 water?.Reset();
                 retry = new SeatRetry();
+                _fixRejection = "prediction";
                 locatedAt = null;
                 (_mapScale, _mapRotation, _lastMapFix) = previousMap;
                 _weatherMap?.Interrupt();
             }
+            // Positive water evidence takes precedence over the brief ground
+            // flow retry. Uniform water cannot corroborate a ground flow vector.
+            double? waterChord = movement is { Moving: true, Sprinting: false } && water != null
+                ? movement.Chord : null;
+            bool steadyInput = water?.SameInput(waterChord) == true &&
+                (waterChord == 0 || routeChords && !_bearing.NeedsConfirmation);
+            bool openWater = world && deferRescan && locatedAt == null && retry == null && steadyInput &&
+                _weatherMap is { DeferredSurface: true, AwaitingConfirmation: false } &&
+                WaterCourse.Classify(frame!, false, out _) == WeakTerrain.Water;
             // The prior moves the search window, never the confirmed position.
             // Beyond the first weak sample require independent terrain motion.
-            if (deferRescan && locatedAt == null && world && retry == null && !crossing &&
+            if (!openWater && deferRescan && locatedAt == null && world && retry == null && !crossing &&
                 forecast is WorldPoint projected && destination is WorldPoint goal &&
                 movement is { Moving: true, Sprinting: false } && !_bearing.NeedsConfirmation &&
                 _weatherMap?.DeferredSurface == true && _vision.Motion(frame!) == SeatMotion.Normal &&
@@ -1996,7 +2604,7 @@ internal sealed partial class SeatNavigation : IDisposable
                     continue;
                 }
             }
-            if (retriedSurface && retry == null && (locatedAt == null ||
+            if (!openWater && !crossing && retriedSurface && retry == null && (locatedAt == null ||
                 Environment.TickCount64 - previousMap._lastMapFix > GroundFlow.LimitMs))
             {
                 movement!.Stop();
@@ -2006,21 +2614,23 @@ internal sealed partial class SeatNavigation : IDisposable
                 retry = new SeatRetry();
                 Diagnostic?.Invoke("ground-recheck");
             }
-            bool gap = water != null && locatedAt == null && world && retry == null &&
-                _weatherMap?.AwaitingConfirmation != true &&
-                movement is { Moving: true, Forward: true };
-            WeakTerrain texture = WeakTerrain.None;
-            if (gap || water != null && world && locatedAt == null && !triedCalibration &&
-                !obscuredTerrain && movement is { Moving: true })
+            bool gap = steadyInput && locatedAt == null && world && retry == null &&
+                _weatherMap?.AwaitingConfirmation != true;
+            WeakTerrain texture = openWater ? WeakTerrain.Water : WeakTerrain.None;
+            if (!openWater && (gap || water != null && world && locatedAt == null && !triedCalibration &&
+                !obscuredTerrain && movement is { Moving: true }))
             {
                 texture = WaterCourse.Classify(frame!, crossing, out bool veiled);
                 obscuredTerrain |= veiled;
             }
             if (texture > terrain) terrain = texture;
-            if (gap && texture != WeakTerrain.None && !(terrain >= WeakTerrain.Ice && texture == WeakTerrain.Water) &&
-                water!.Predict(Environment.TickCount64, SeatArrow.Heading(frame!), _vision.Motion(frame!), out var prior,
+            if (gap && waterChord is double held && (held == 0 || texture == WeakTerrain.Water) &&
+                texture != WeakTerrain.None && !(terrain >= WeakTerrain.Ice && texture == WeakTerrain.Water) &&
+                Environment.TickCount64 - sampleAt <= 250 &&
+                water!.Predict(sampleAt, SeatArrow.Heading(frame!), _vision.Motion(frame!), out var prior,
                     ice: terrain == WeakTerrain.Ice, coastSeconds: prediction?.Memory.CoastSeconds ?? 0,
-                    snow: terrain == WeakTerrain.Snow))
+                    snow: terrain == WeakTerrain.Snow,
+                    steer: routeChords && terrain == WeakTerrain.Water && !_bearing.NeedsConfirmation))
             {
                 if (!crossing)
                 {
@@ -2038,7 +2648,15 @@ internal sealed partial class SeatNavigation : IDisposable
                 expected = prior;
                 water.Draw(Overlay, prior, _mapScale, _routeMap);
                 _ct.ThrowIfCancellationRequested();
-                movement!.ContinueForward();
+                movement!.ContinueStraight(held);
+                if (water.TrimDegrees != 0)
+                {
+                    _ct.ThrowIfCancellationRequested();
+                    _game.Move(_bearing.TrimCounts(water.TrimDegrees), 0);
+                    // Do not reuse a camera axis inferred during dead reckoning.
+                    _bearing.Reset();
+                    Diagnostic?.Invoke("water-trim");
+                }
                 await Task.Delay(60, _ct);
                 continue;
             }
@@ -2072,7 +2690,7 @@ internal sealed partial class SeatNavigation : IDisposable
                 if ((straight || chord.HasValue) && destination.HasValue)
                 {
                     var reference = _bearing.Forward;
-                    verified = _bearing.Observe(estimate.Point, arrow, now, chord ?? 0);
+                    verified = _bearing.Observe(estimate.Point, arrow, sampleAt, chord ?? 0);
                     recenter = verified && course != null && reference is double planned &&
                         arrow is double actual && Math.Abs(SeatVision.AngleDifference(actual, planned)) > 35 &&
                         Math.Abs(SeatVision.AngleDifference(actual, TargetHeading(estimate.Point, destination.Value))) > 30;
@@ -2127,7 +2745,15 @@ internal sealed partial class SeatNavigation : IDisposable
                     if (crossing || notifyAt > 750) Diagnostic?.Invoke("seat-fix-restored");
                     var pose = new Pose(estimate.Point, _bearing.Forward, motion, arrow,
                         WaitMs: retry != null ? watch.ElapsedMilliseconds : 0, OnBearing: aligned, Recenter: recenter, VerifiedForward: verified);
-                    water?.Observe(pose, now, movement is { Moving: true, Advancing: true }, estimate.MapRotation);
+                    if (water != null)
+                    {
+                        // Ease off sprint while shore features still give real fixes.
+                        water.NearWater = routeChords && motion == SeatMotion.Normal &&
+                            WaterCourse.OpenWater(frame!, crossing: true);
+                        bool steady = movement is { Moving: true, Sprinting: false } &&
+                            (waterChord == 0 || routeChords && waterChord.HasValue && !_bearing.NeedsConfirmation);
+                        water.Observe(pose, sampleAt, steady, estimate.MapRotation, waterChord ?? 0);
+                    }
                     if (prediction != null)
                     {
                         if (motion == SeatMotion.Climbing || (motion == SeatMotion.Flying) != (prediction.Memory == flightPace))
@@ -2135,10 +2761,10 @@ internal sealed partial class SeatNavigation : IDisposable
                             prediction.Reset();
                             prediction.Memory.ForgetSpeed();
                         }
-                        else prediction.Observe(pose, now, movement?.Keys ?? "stop");
+                        else prediction.Observe(pose, sampleAt, movement?.Keys ?? "stop");
                     }
                     if (routeChords && motion == SeatMotion.Normal && prediction?.Memory == groundPace &&
-                        prediction.Speed > 0 && movement is { Moving: true, Sprinting: false } &&
+                        movement is { Moving: true, Sprinting: false } &&
                         destination is WorldPoint far && estimate.Point.DistanceTo(far) > 9)
                         _groundFlow.Remember(frame!, prediction, _lastMapFix);
                     return pose;
@@ -2151,8 +2777,17 @@ internal sealed partial class SeatNavigation : IDisposable
                     Overlay?.ClearPath();
                 else Overlay?.HoldPath();
             }
-            if (routeChords && movement?.Moving == true)
-                Diagnostic?.Invoke(!world ? "hud-miss" : located ? "arrow-miss" : "map-miss");
+            if (routeChords)
+            {
+                string miss = !world ? "hud" : locatedAt != null ? "heading" : _fixRejection;
+                if (miss != lastMiss)
+                {
+                    Diagnostic?.Invoke("fix-miss-" + miss);
+                    lastMiss = miss;
+                }
+                if (movement?.Moving == true)
+                    Diagnostic?.Invoke(!world ? "hud-miss" : located ? "arrow-miss" : "map-miss");
+            }
             water?.Reset();
             prediction?.Reset();
             prediction?.Memory.ForgetSpeed();
@@ -2222,10 +2857,12 @@ internal sealed partial class SeatNavigation : IDisposable
         throw new NavigationFailure(located ? "已定位，无法确认小地图角色三角箭头" : "小地图定位失败或坐标跳变");
     }
 
+    private string _fixRejection = "no-match";
     private (WorldPoint Point, double MapRotation)? Locate(Mat frame, WorldPoint expected, string? arrivalLayer = null,
         double travelSpeed = 0, bool deferRescan = false, bool repeated = false)
     {
         var now = Environment.TickCount64;
+        _fixRejection = "no-match";
         double limit = _lastPosition == null ? 12 : _lastMapFix == 0 ? 24 :
             Math.Clamp(7 + (now - _lastMapFix) * Math.Max(.016, travelSpeed * .0012), 7, 28);
         _weatherMap ??= new PotMinimapWeather(AppContext.BaseDirectory, _mapLayer?.Area ?? "snow");
@@ -2234,7 +2871,16 @@ internal sealed partial class SeatNavigation : IDisposable
         {
             if (_weatherMap.Observe(frame, expected, _mapScale, _mapRotation, limit, now, travelSpeed, deferRescan, repeated) is { } local)
             {
-                if (arrivalLayer != null && local.Layer != arrivalLayer) return null;
+                if (arrivalLayer != null && local.Layer != arrivalLayer)
+                {
+                    _fixRejection = "wrong-layer";
+                    return null;
+                }
+                if (_confirmedMapLayer == null || !PotMinimapWeather.SamePositionLayer(_confirmedMapLayer, local.Layer))
+                {
+                    _confirmedMapLayer = local.Layer;
+                    Diagnostic?.Invoke("map-fix-" + local.Layer);
+                }
                 _mapScale = local.Scale;
                 _mapRotation = local.Rotation;
                 _lastMapFix = now;
@@ -2242,7 +2888,11 @@ internal sealed partial class SeatNavigation : IDisposable
             }
             // A new layer or scale must be confirmed before moving. A pending match
             // must not be overridden by SIFT on that same frame.
-            if (_mapLayer != null || !_weatherMap.CanTryFeatures) return null;
+            if (_mapLayer != null || !_weatherMap.CanTryFeatures)
+            {
+                _fixRejection = _weatherMap.AwaitingConfirmation ? "confirm-layer-scale" : "terrain";
+                return null;
+            }
         }
         if (_vision.LocateMinimap(MiniMap, frame, expected) is { } fit)
         {
@@ -2256,6 +2906,7 @@ internal sealed partial class SeatNavigation : IDisposable
                 _lastMapFix = now;
                 return (point, fit.Rotation);
             }
+            _fixRejection = point.DistanceTo(expected) > (covered ? limit : 28) ? "distance" : "terrain-conflict";
         }
         return null;
     }
@@ -2283,6 +2934,7 @@ internal sealed partial class SeatNavigation : IDisposable
         private long turnAt, nextCameraAt;
         private CameraSample? previousCamera, confirmedCamera, turnAnchor;
         public bool NeedsConfirmation => pendingMove != 0;
+        internal int TrimCounts(double degrees) => (int)Math.Round(Math.Clamp(degrees, -5, 5) * trimUnits);
 
         public void Reset(double? bearing = null)
         {
@@ -2319,6 +2971,10 @@ internal sealed partial class SeatNavigation : IDisposable
             Interrupt();
             return pendingMove;
         }
+
+        internal bool CanFollow(long now) => !NeedsConfirmation && now - turnAt >= 200 &&
+            confirmedCamera is { } sample && now - sample.At is >= 0 and <= 320 &&
+            Forward is double axis && Math.Abs(SeatVision.AngleDifference(axis, sample.Heading)) <= 8;
 
         internal bool WantsCamera(long now) => Forward.HasValue && now >= nextCameraAt;
 
@@ -2594,6 +3250,24 @@ internal sealed partial class SeatNavigation : IDisposable
                             await Task.Delay(200 - ScriptClickMs, _ct);
                         }
                         break;
+                    case "bgi-check":
+                        if (battleFinished = await FightEndedAsync()) return;
+                        break;
+                    case "bgi-ready": await WaitBgiReadyAsync(); break;
+                    case "bgi-fast":
+                        if (ReadBgiSkillCooldown() <= 0)
+                        {
+                            if (command.A == 0) _game.Press("E");
+                            else
+                            {
+                                _game.KeyDown("E");
+                                try { await Task.Delay(command.A,_ct); }
+                                finally { _game.KeyUp("E"); }
+                            }
+                            BgiSkillInput();
+                        }
+                        break;
+                    case "bgi-gadget": await WaitGadgetAsync(command.A); break;
                     case "bgi-pick-around": await PickAroundBgiAsync(command.A); break;
                     case "bgi-skill-wait": await WaitAndUseBgiSkillAsync(command.A); break;
                     case "attack": await HoldMouseAsync("left", Math.Max(20, command.A)); break;

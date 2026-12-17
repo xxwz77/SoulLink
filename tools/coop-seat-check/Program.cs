@@ -48,10 +48,20 @@ public sealed partial class GameAutomation
         plugin.SetLobbyViewActive(preview, false);
         Check(plugin.CreateLobbyView() == preview);
         plugin.VerifyModes();
+        Check(plugin.GetService(typeof(Func<string, bool>)) is Func<string, bool> supports && supports(Job.EnsureWorld));
+        foreach (bool authorized in new[] { true, false })
+        {
+            try
+            {
+                _ = plugin.ExecuteAsync("one", Job.EnsureWorld, authorized ? "{}" : "", _ => { }, () => authorized, default);
+                throw new InvalidDataException("Invalid world probe was accepted.");
+            }
+            catch (UnauthorizedAccessException) { }
+        }
         var job = new Job("", 0, "", "", "", [], "万叶", ["07"], null);
         using var stop = new CancellationTokenSource();
         Task StartTask() => plugin.RunAsync("one", job, null, _ => { }, () => true, stop.Token);
-        var work = StartTask();
+        var work = plugin.ExecuteAsync("one", Job.EnsureWorld, "", _ => { }, () => true, stop.Token);
         Check(binding.Busy.Task.IsCompletedSuccessfully && !plugin.TrySuspendForUpdate());
         Check(StartTask().Exception?.InnerException is InvalidOperationException);
         stop.Cancel();
@@ -177,6 +187,23 @@ public sealed partial class GameAutomation
             static Func<CancellationToken, Task<IDisposable>> Bind(object queue, string method) =>
                 queue.GetType().GetMethod(method, flags, [typeof(CancellationToken)])!
                     .CreateDelegate<Func<CancellationToken, Task<IDisposable>>>(queue);
+            File.WriteAllText(file, """{"Enabled":true,"Seconds":1,"CloseGameByAccount":{"first":true}}""");
+            object Load() => Activator.CreateInstance(type, flags, null, [root.FullName], null)!;
+            object? Read(string account) => type.GetMethod("RecoveryFor", flags)!.Invoke(Load(), [account]);
+            bool Close(string account) => (bool)type.GetMethod("CloseGameBeforeLaunch", flags)!.Invoke(Load(), [account])!;
+            var recovery = type.GetNestedType("Recovery", BindingFlags.NonPublic)!;
+            var defaults = Activator.CreateInstance(recovery, false, false);
+            Check(Close("first") && !Close("second") && Read("first") == null && Equals(Read("second"), defaults));
+            type.GetMethod("SaveDeparture", flags)!.Invoke(Load(), ["second", false, null]);
+            Check(!Close("second") && Read("second") == null && Equals(Read("third"), defaults));
+            var policy = Activator.CreateInstance(recovery, true, false);
+            type.GetMethod("SaveDeparture", flags)!.Invoke(Load(), ["second", false, policy]);
+            Check(Close("first") && !Close("second") && Equals(Read("second"), policy));
+            type.GetMethod("SaveDeparture", flags)!.Invoke(Load(), ["second", true, null]);
+            Check(Close("first") && Close("second") && Read("second") == null);
+            File.Delete(file);
+            Check(!Close("first") && Equals(Read("first"), defaults));
+            Console.WriteLine("Legacy defaults, per-account recovery and close-game modes passed");
             var queue = Queue(true);
             var launch = Bind(queue, "WaitForGameAsync");
             var old = Bind(queue, "WaitAsync");

@@ -92,6 +92,7 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
         ExecutionData.SharedMap(256) ?? SeatMapFeatures.PrepareGlobal(bgiRoot));
     private static int MapPoll(TimeSpan elapsed) => elapsed.TotalMilliseconds < 1200 ? 50 : PollInterval(elapsed);
     private readonly MapZoom _zoom = new();
+    private int _pans, _zooms, _switches;
     private CancellationTokenSource? _selectionLimit;
     private CancellationToken ct => _selectionLimit?.Token ?? lifetime;
     internal Action<string>? Diagnostic { get; set; }
@@ -100,54 +101,67 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
     internal static int PollInterval(TimeSpan elapsed) =>
         elapsed.TotalMilliseconds < 850 ? 100 : elapsed.TotalSeconds < 4 ? 190 : elapsed.TotalSeconds < 12 ? 400 : 650;
 
-    public async Task SelectAsync(SeatTeleportPoint point, Action<string>? progress)
+    public async Task SelectAsync(SeatTeleportPoint point, Action<string>? progress, WorldPoint? player = null)
     {
         if (_selectionLimit != null) throw new InvalidOperationException("大地图操作已在执行。");
         using var limit = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
         limit.CancelAfter(SelectionBudget);
         _selectionLimit = limit;
-        try { await SelectCoreAsync(point, progress); }
+        _pans = _zooms = _switches = 0;
+        try { await SelectCoreAsync(point, progress, player); }
         catch (OperationCanceledException) when (limit.IsCancellationRequested && !lifetime.IsCancellationRequested)
         {
             throw new NavigationFailure("大地图定位超时，未能确认目标锚点并传送");
         }
-        finally { _selectionLimit = null; }
+        finally
+        {
+            _selectionLimit = null;
+            Diagnostic?.Invoke($"map-total-pan-{_pans}-zoom-{_zooms}-region-{_switches}");
+        }
     }
 
-    private async Task SelectCoreAsync(SeatTeleportPoint point, Action<string>? progress)
+    private async Task SelectCoreAsync(SeatTeleportPoint point, Action<string>? progress, WorldPoint? player)
     {
         // Build the immutable global index while the map is opening.
         _ = MapIndex;
         int slider = await PrepareMapAsync(progress);
         slider = await ReturnMapToSurfaceAsync(slider, progress);
+        if (!SeatMapDrag.Regions.TryGetValue(point.Country, out var region))
+            throw new NotSupportedException($"区域 {point.Country} 的大地图入口不受支持。");
+        bool layered = point.Layer != null;
         var view = await TryReadMapAsync(2, slider);
-        if (view == null && Math.Abs(slider - 585) >= 8)
+        // The player is only a hint for skipping a redundant search zoom.
+        // Never turn it into a measured canvas, drag origin or click location.
+        if (view == null && Math.Abs(slider - 585) >= 8 &&
+            !PreferRegion(player, point.Marker, region.Center, slider, layered))
         {
             slider = await SetZoomAsync(585);
             view = await TryReadMapAsync(2, slider);
         }
-        if (!SeatMapDrag.Regions.TryGetValue(point.Country, out var region))
-            throw new NotSupportedException($"区域 {point.Country} 的大地图入口不受支持。");
-
-        var plan = Plan(view, point.Marker, region.Center, slider);
+        var plan = Plan(view, point.Marker, region.Center, slider, layered: layered);
         bool triedRegion = plan.SwitchRegion;
         if (plan.SwitchRegion)
         {
             progress?.Invoke($"切换至{point.Country}");
-            if (await SelectRegionAsync(point.Country, region.Template))
-                view = null;
+            if (await SelectRegionAsync(point.Country, region.Template) is int actual)
+            {
+                slider = actual;
+                view = await TryReadMapAsync(1, slider, point);
+                plan = Plan(view, point.Marker, region.Center, slider, allowSwitch: view == null, layered: layered);
+            }
             else
             {
                 // Closing the menu can shift the map. Discard the pre-menu
                 // transform and only drag from a newly measured canvas.
                 (view, slider) = await RecoverRegionAsync(progress);
-                plan = Plan(view, point.Marker, region.Center, slider, allowSwitch: false);
+                plan = Plan(view, point.Marker, region.Center, slider, allowSwitch: false, layered: layered);
             }
         }
         var start = plan.SwitchRegion ? region.Center : SeatMapDrag.Position(view!.Value);
-        progress?.Invoke($"估算距离 {start.DistanceTo(point.Marker):F0} · 滑块 {slider} → {plan.Travel}");
+        progress?.Invoke($"估算距离 {start.DistanceTo(point.Marker):F0} · 滑块 {slider} → {plan.Travel} · 预计拖动 {plan.Pans} 次 · 缩放 {plan.Zooms} 次");
+        Diagnostic?.Invoke($"map-plan-pan-{plan.Pans}-zoom-{plan.Zooms}-region-{_switches}");
         var drag = new SeatMapDrag(start);
-        if (plan.SwitchRegion || plan.Travel != slider)
+        if (plan.Travel != slider)
         {
             slider = await SetZoomAsync(plan.Travel);
             view = null;
@@ -157,18 +171,20 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
         {
             await SelectFromMapAsync(point, progress, drag, slider, view);
         }
-        catch (NavigationFailure) when (drag.Stalled && !triedRegion)
+        catch (NavigationFailure) when ((drag.Stalled || drag.LostProjection) && !triedRegion)
         {
             // A stalled gesture is detected before clicking. Never retry a confirmation
             // or reuse a projection from the old region.
             ct.ThrowIfCancellationRequested();
-            progress?.Invoke($"地图连续两次未移动 · 切换至{point.Country}重新定位");
+            progress?.Invoke($"地图移动未确认 · 切换至{point.Country}重新定位");
             await CloseSidePanelAsync();
-            if (!await SelectRegionAsync(point.Country, region.Template))
+            if (await SelectRegionAsync(point.Country, region.Template) is not int actual)
                 throw new NavigationFailure("地图拖动未响应且未找到目标区域入口");
-            var zoom = Plan(null, point.Marker, region.Center, slider).Travel;
-            slider = await SetZoomAsync(zoom);
-            await SelectFromMapAsync(point, progress, new(region.Center), slider, null);
+            view = await TryReadMapAsync(1, actual, point);
+            var retry = Plan(view, point.Marker, region.Center, actual, allowSwitch: view == null, layered: layered);
+            var center = view is { } observed ? SeatMapDrag.Position(observed) : region.Center;
+            slider = retry.Travel == actual ? actual : await SetZoomAsync(retry.Travel);
+            await SelectFromMapAsync(point, progress, new(center), slider, slider == actual ? view : null);
         }
     }
 
@@ -372,9 +388,19 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
         return Safe(960 + (marker.X - 960) * ratio, 540 + (marker.Y - 540) * ratio, 35);
     }
 
-    internal readonly record struct MapPlan(bool SwitchRegion, int Travel);
+    internal readonly record struct MapPlan(bool SwitchRegion, int Travel, int Pans = 0, int Zooms = 0);
 
-    internal static MapPlan Plan(MapTransform? view, WorldPoint target, WorldPoint region, int slider, bool allowSwitch = true)
+    internal static bool PreferRegion(WorldPoint? player, WorldPoint target, WorldPoint region, int slider, bool layered)
+    {
+        if (player is not { } at || !double.IsFinite(at.X) || !double.IsFinite(at.Y)) return false;
+        var point = SeatMapFeatures.ImagePoint(at, 256);
+        double scale = .25 / SeatMapDrag.PixelsPerUnit(slider);
+        var estimate = new MapTransform(scale, 0, point.X - 960*scale, point.Y - 540*scale);
+        return Plan(estimate, target, region, slider, layered: layered).SwitchRegion;
+    }
+
+    internal static MapPlan Plan(MapTransform? view, WorldPoint target, WorldPoint region, int slider,
+        bool allowSwitch = true, bool layered = false)
     {
         // Estimate input + settling time. Use the live map scale for the current
         // region. Only switch regions if even the extra menu time is worthwhile.
@@ -382,46 +408,58 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
         double bestCost = double.PositiveInfinity;
         void Consider(WorldPoint start, bool change, double calibration)
         {
-            foreach (int zoom in new[] { slider, 532, 540, 565, 585, 596, 606 })
+            foreach (int zoom in new[] { slider, 510, 532, 540, 565, 575, 585, 596, 606 })
             {
+                // A layer badge requires a closer selection view. Never pay
+                // for an intermediate selection zoom that will be discarded.
+                if (layered ? zoom is > 518 and <= 545 : zoom is 510 or 575 && zoom != slider) continue;
                 if (zoom != slider && ZoomReached(slider, zoom)) continue;
                 double scale = SeatMapDrag.PixelsPerUnit(zoom) * calibration;
                 double x = (target.X - start.X) * scale, y = (target.Y - start.Y) * scale;
-                double cost = (change ? 700 : 0) + (zoom != slider ? ZoomCost(slider, zoom) : 0);
-                if (zoom > 545) cost += ZoomCost(zoom, 532);
-                double ratio = zoom > 545 ? SeatMapDrag.PixelsPerUnit(532) / SeatMapDrag.PixelsPerUnit(zoom) : 1;
-                if (!Safe(960 - x * ratio, 540 - y * ratio, 35))
+                double cost = (change ? 1050 : 0) + (zoom != slider ? ZoomCost(slider, zoom) : 0);
+                int final = layered ? 510 : 532;
+                int pans = 0, zooms = zoom == slider ? 0 : 1;
+                if (zoom > 545) { cost += ZoomCost(zoom, final); zooms++; }
+                double ratio = zoom > 545 ? SeatMapDrag.PixelsPerUnit(final) / SeatMapDrag.PixelsPerUnit(zoom) : 1;
+                bool Fits() => layered ? Math.Abs(x * ratio) <= 290 && Math.Abs(y * ratio) <= 210
+                    : Safe(960 - x * ratio, 540 - y * ratio, 35);
+                if (!Fits())
                 {
                     // Compare actual bounded strokes at each zoom before touching
-                    // the map. Include pointer limits and 8% travel loss.
+                    // the map. Expected already includes friction. Reserve
+                    // another 4% for input loss when comparing candidates.
                     var preview = new SeatMapDrag(start);
                     for (int step = 0; step < 8; step++)
                     {
-                        var pan = SeatMapDrag.Estimate(x, y, zoom, measured: true);
+                        var pan = layered ? SeatMapDrag.FocusMove(x, y) : SeatMapDrag.Estimate(x, y, zoom, measured: true);
                         var pointer = preview.Gesture(pan.X, pan.Y, zoom);
-                        var shift = preview.Expected(pointer.X, pointer.Y, zoom);
-                        cost += 475 + 5 * PanSteps(pointer.X, pointer.Y) +
-                            (double.Hypot(pointer.X, pointer.Y) > 750 ? 45 : 0);
-                        x -= shift.X * 0.92;
-                        y -= shift.Y * 0.92;
-                        if (Safe(960 - x * ratio, 540 - y * ratio, 35)) break;
+                        double factor = SeatMapDrag.InteriorScale(pointer.X, pointer.Y, false);
+                        int dx = (int)Math.Round(pointer.X * factor), dy = (int)Math.Round(pointer.Y * factor);
+                        var shift = preview.Expected(dx, dy, zoom);
+                        pans++;
+                        cost += 430 + 16 * PanSteps(dx, dy);
+                        x -= shift.X * 0.96;
+                        y -= shift.Y * 0.96;
+                        if (Fits()) break;
                     }
+                    if (!Fits()) continue;
                     // Prefer the better detailed map when the widest view saves no gesture.
                     if (zoom > 590 && zoom != slider) cost += 90;
                 }
                 if (cost >= bestCost) continue;
                 bestCost = cost;
-                best = new(change, zoom);
+                best = new(change, zoom, pans, zooms);
             }
         }
         if (view is { } map && SeatMapDrag.ScaleMatches(map, slider))
         {
-            if (CanSelect(map, target, slider)) return new(false, slider);
-            if (!ZoomReached(slider, 532) && FitsAfterZoom(map, target, slider)) return new(false, 532);
+            if (CanSelect(map, target, slider) && (!layered || slider <= 518 &&
+                WithinLayerFocus(map.ToScreen(SeatMapFeatures.ImagePoint(target, 256))))) return new(false, slider);
+            if (!layered && !ZoomReached(slider, 532) && FitsAfterZoom(map, target, slider)) return new(false, 532, Zooms: 1);
             Consider(SeatMapDrag.Position(map), false, 0.25 / map.Scale / SeatMapDrag.PixelsPerUnit(slider));
         }
         if (allowSwitch) Consider(region, true, 1);
-        else if (!double.IsFinite(bestCost)) throw new NavigationFailure("缺少区域入口且无法确认当前地图位置");
+        if (!double.IsFinite(bestCost)) throw new NavigationFailure("没有可验证的地图起点或目标超出安全拖动范围");
         return best;
     }
 
@@ -432,9 +470,9 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
     private static int ZoomCost(int from, int to)
     {
         int ticks = (int)Math.Round(Math.Abs(to - from) / MapZoom.InitialStep);
-        return ticks <= 14 ? 375 : 480 + 12 * ZoomSteps(from - to);
+        return ticks <= 14 ? 285 : 460 + 12 * ZoomSteps(from - to);
     }
-    private static int PanSteps(int dx, int dy) => Math.Clamp((int)Math.Ceiling(double.Hypot(dx, dy) / 58), 6, 21);
+    private static int PanSteps(int dx, int dy) => Math.Clamp((int)Math.Ceiling(double.Hypot(dx, dy) / 145), 5, 8);
 
     private Point? PanelClose(Mat frame) =>
         vision.Find(frame, "MapCloseButtonWhite.png", SeatVision.MapClose, minimum: 0.85);
@@ -527,6 +565,7 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
     {
         int choiceClicks = 0;
         long retryChoiceAt = 0;
+        long? ambiguousSince = null;
         Point? lastChoice = null, clickedChoice = null;
         using var verifiedHeader = new Mat();
         Point? verifiedAction = null;
@@ -590,7 +629,13 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
             lastRejection = null;
             // This click only opens details. Recheck the original projection,
             // layer, selection ring, header and action before committing.
-            var candidate = vision.TeleportChoice(frame, target.Type);
+            var candidate = vision.TeleportChoice(frame, target.Type, target.Layer != null, out bool ambiguous);
+            if (!ambiguous) ambiguousSince = null;
+            else if (watch.ElapsedMilliseconds - (ambiguousSince ??= watch.ElapsedMilliseconds) >= 550)
+            {
+                reason = "同类传送候选无法区分，调整缩放重新定位";
+                break;
+            }
             if (candidate is not { } choice || clickedChoice is { } sent && sent.DistanceTo(choice) > 3)
             {
                 lastChoice = null;
@@ -737,7 +782,39 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
         return (measured.Value, slider);
     }
 
-    private async Task<bool> SelectRegionAsync(string country, string name)
+    // Windows OCR can emit one word per Chinese character. Only assemble
+    // adjacent glyphs in a single menu cell, rejecting ambiguous duplicates.
+    internal static Point? RegionText(IReadOnlyList<OcrWord> words, string country)
+    {
+        if (string.IsNullOrWhiteSpace(country)) return null;
+        Point? match = null;
+        foreach (var column in words.GroupBy(w => w.X < 1600))
+        {
+            var cells = column.OrderBy(w => w.X).ToArray();
+            foreach (var first in cells)
+            {
+                if (first.Width < 1 || first.Height < 1) continue;
+                int mid = first.Y + first.Height / 2;
+                if (cells.Any(w => w.X < first.X && Math.Abs(w.Y + w.Height / 2 - mid) <= 8 &&
+                    first.X - w.X - w.Width <= 16)) continue;
+                int right = first.X;
+                string text = "";
+                foreach (var word in cells)
+                {
+                    if (word.X < first.X || Math.Abs(word.Y + word.Height / 2 - mid) > 8) continue;
+                    if (word.X - right > 16 || word.X < right - 6) break;
+                    text += word.Text.Replace(" ", "").Trim();
+                    right = word.X + word.Width;
+                }
+                if (text != country) continue;
+                if (match != null) return null;
+                match = new Point((first.X + right) / 2, mid);
+            }
+        }
+        return match;
+    }
+
+    private async Task<int?> SelectRegionAsync(string country, string name)
     {
         // The same anchor opens the region menu in the 1920x1080 layout.
         Diagnostic?.Invoke("map-region");
@@ -768,16 +845,18 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
             {
                 read = true;
                 nextRead = watch.ElapsedMilliseconds + 240;
-                var word = game.ReadText(frame, menu).FirstOrDefault(x => x.Text.Trim() == country);
-                if (word is not null)
-                    region = new Point(word.X + word.Width / 2, word.Y + word.Height / 2);
+                region = RegionText(game.ReadText(frame, menu), country);
+                // The full list sometimes segments the first label into
+                // radicals. Re-read the cell alone, never click a fixed point.
+                if (region == null && name == "mengde")
+                    region = RegionText(game.ReadText(frame, new Rect(1310, 96, 285, 91)), country);
             }
             if (region is { } select && previous is { } prior && prior.DistanceTo(select) <= 4)
             {
                 ct.ThrowIfCancellationRequested();
                 game.Click(select.X, select.Y);
-                await WaitForMapAsync(MapRenderBudget);
-                return true;
+                _switches++;
+                return await WaitForMapAsync(MapRenderBudget);
             }
             if (region != null) previousMenu = null;
             else if (read)
@@ -790,7 +869,7 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
                     watch.ElapsedMilliseconds >= 850 && PanelClose(frame) != null)
                 {
                     await CloseSidePanelAsync(close);
-                    return false;
+                    return null;
                 }
                 previousMenu = known;
             }
@@ -835,7 +914,7 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
                     matched = map is { } retry && drag.Observe(retry, slider, target);
                 }
             }
-            bool centerTarget = slider <= 545 && point.Layer != null;
+            bool centerTarget = point.Layer != null;
             if (matched && map is { } measured &&
                 (slider > 545 ? FitsAfterZoom(measured, target, slider) : CanSelect(measured, target, slider)) &&
                 (!centerTarget || WithinLayerFocus(measured.ToScreen(SeatMapFeatures.ImagePoint(target, 256)))))
@@ -849,6 +928,17 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
             if (attempt == 12 || drag.BlindSteps >= 8)
                 throw new TimeoutException("大地图拖动超出定位上限。");
             using var canvas = await ReadCanvasFrameAsync(slider);
+            if (!matched)
+            {
+                using var area = MapStability.Snapshot(canvas);
+                if (map != null || !MapStability.IsBlackTerrain(area)) throw drag.Lost();
+                if (drag.LimitBlind(move, target, slider) is not { } limited)
+                {
+                    if (slider > 545) return null;
+                    throw drag.Lost();
+                }
+                move = limited;
+            }
             move = drag.Gesture(move.X, move.Y, slider);
             // Keep both ends clear of the floor selector and the offscreen player button.
             // A missed gesture must not replay the same edge-to-edge sweep.
@@ -860,10 +950,11 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
             }
             if (start == null) throw new NavigationFailure("未找到避开图标的地图拖动位置");
             if (double.Hypot(move.X, move.Y) <= SeatMapDrag.Lead) return null;
+            ++_pans;
             Diagnostic?.Invoke("map-pan");
             Shots?.Pan(start.Value, move.X, move.Y, drag.RetryGesture);
             var gesture = drag.RetryGesture ? "地图未移动，换起点重拖" : matched ? "实测拖动" : "推算拖动";
-            progress?.Invoke($"{gesture} · 滑块 {slider} · 位移 ({move.X},{move.Y})");
+            progress?.Invoke($"{gesture} · 滑块 {slider} · 位移 ({move.X},{move.Y}) · 第 {_pans} 拖 · 已缩放 {_zooms} 次");
             using var terrain = MapStability.Snapshot(canvas);
             await DragAsync(start.Value.X, start.Value.Y, move.X, move.Y, drag.RetryGesture);
             var expected = drag.Expected(move.X, move.Y, slider);
@@ -887,6 +978,7 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
             using var frame = await ReadCanvasFrameAsync();
             var slider = CanvasSlider(frame)!.Value;
             if (ZoomReached(slider.Y, y)) return slider.Y;
+            ++_zooms;
             Diagnostic?.Invoke("map-zoom");
             int ticks = wheelTried ? 0 : _zoom.WheelNotches(slider.Y, y);
             if (ticks != 0)
@@ -938,7 +1030,7 @@ internal sealed partial class SeatTeleport(string bgiRoot, IGameWindow game, Sea
                 await Task.Delay(brisk ? 36 : 80, ct);
             }
             int steps = retry ? Math.Clamp((int)Math.Ceiling(double.Hypot(dx, dy) / 42), 6, 30)
-                : zoom ? ZoomSteps(dy) : Math.Clamp((int)Math.Ceiling(length / 120), 5, 10);
+                : zoom ? ZoomSteps(dy) : PanSteps(dx, dy);
             for (int step = 1; step <= steps; step++)
             {
                 ct.ThrowIfCancellationRequested();

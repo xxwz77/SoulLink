@@ -46,6 +46,9 @@ internal sealed partial class SeatNavigation
         VerifyWeakTerrain();
         VerifyCourseCorrection();
         VerifyRouteCourse();
+        RouteCorridor.Verify();
+        VerifyForwardControl();
+        VerifyGroundDecisions();
         VerifyCameraHeading();
         if (RouteProjection.Project(new(100,100),new(95,100),.5,0) != new Point(178,125) ||
             RouteProjection.Project(new(100,100),new(95,100),.5,90) != new Point(168,115) ||
@@ -577,6 +580,14 @@ internal sealed partial class SeatNavigation
 
     private static void VerifyDrags(IEnumerable<SeatTeleportPoint> destinations)
     {
+        OcrWord left = new("蒙", 1332, 127, 25, 26), right = new("德", 1362, 128, 25, 26);
+        if (SeatTeleport.RegionText([right, left], "蒙德") != new Point(1359, 140) ||
+            SeatTeleport.RegionText([left, right with { X = 1630 }], "蒙德") != null ||
+            SeatTeleport.RegionText([left, right with { Y = 240 }], "蒙德") != null ||
+            SeatTeleport.RegionText([left, right, new("蒙德", 1630, 230, 54, 26)], "蒙德") != null ||
+            SeatTeleport.RegionText([left, right, new("城", 1391, 126, 25, 26)], "蒙德") != null)
+            throw new InvalidDataException("区域菜单拆字、跨格或歧义检测错误。");
+
         static MapTransform Fit(WorldPoint center, int y)
         {
             var image = SeatMapFeatures.ImagePoint(center, 256);
@@ -639,7 +650,7 @@ internal sealed partial class SeatNavigation
                     if (gain == 1) pans += steps;
                     else if (gain == 0.92) pansWithLoss += steps;
                     if (destination.Area == "悠悠度假村" && steps > 2)
-                        throw new InvalidDataException("纳塔远距离传送多余拖动。");
+                        throw new InvalidDataException($"纳塔远距离传送多余拖动。{plan.Travel} {gain} {steps} {dest}");
                 }
             }
             foreach (var y in new[] { 579, 585, 590 })
@@ -700,10 +711,35 @@ internal sealed partial class SeatNavigation
             SeatTeleport.CanSelect(Fit(origin, 585), origin, 585) ||
             SeatTeleport.CanSelect(Fit(origin, 585), origin, 532))
             throw new InvalidDataException("大地图直点范围或缩放校验错误。");
+        var blind = new SeatMapDrag(origin);
+        double units = SeatMapDrag.PixelsPerUnit(540);
+        var endpoint = new WorldPoint(-1000 / units, 600 / units);
+        blind.Advance(-650, 400, 540);
+        var limited = blind.LimitBlind((-350, 200), endpoint, 540);
+        if (limited is not { X: >= -150 and < 0, Y: > 0 and <= 80 } ||
+            blind.LimitBlind((350,-200), endpoint, 540) != null)
+            throw new InvalidDataException("丢失定位时推算越过剩余预算或方向反转。");
+        try
+        {
+            SeatTeleport.Plan(Fit(new(15000,12000), 532), new(-6000,-6000), origin, 532, allowSwitch:false);
+            throw new InvalidDataException("超出拖动预算的方案不应执行。");
+        }
+        catch (NavigationFailure) { }
         var distant = new WorldPoint(9000, 9000);
+        if (!SeatTeleport.PreferRegion(distant, origin, origin, 534, false) ||
+            SeatTeleport.PreferRegion(origin, offCenter, distant, 534, false) ||
+            SeatTeleport.PreferRegion(null, origin, origin, 534, false))
+            throw new InvalidDataException("玩家参考位置影响了近距离直点或缺失时跳过复测。");
+        var hallPlan = SeatTeleport.Plan(null, new(5390, -2430), SeatMapDrag.Regions["须弥"].Center,
+            533, layered: true);
+        if (hallPlan.Travel <= 545 ||
+            SeatTeleport.Plan(Fit(origin, 510), origin, distant, 510, layered: true) != new SeatTeleport.MapPlan(false, 510) ||
+            SeatMapDrag.InteriorScale(690, -680, false) * 680 > 621 ||
+            SeatMapDrag.InteriorScale(310, 205, false) != 1)
+            throw new InvalidDataException("地下传送应在远景平移后一次放大，近景可直点时保留原缩放。");
         if (SeatTeleport.Plan(Fit(origin, 532), offCenter, distant, 532) != new SeatTeleport.MapPlan(false, 532) ||
-            SeatTeleport.Plan(Fit(origin, 490), new(-440, 0), distant, 490) != new SeatTeleport.MapPlan(false, 532) ||
-            SeatTeleport.Plan(Fit(origin, 585), origin, distant, 585) != new SeatTeleport.MapPlan(false, 532) ||
+            SeatTeleport.Plan(Fit(origin, 490), new(-440, 0), distant, 490) != new SeatTeleport.MapPlan(false, 532, Zooms: 1) ||
+            SeatTeleport.Plan(Fit(origin, 585), origin, distant, 585) != new SeatTeleport.MapPlan(false, 532, Zooms: 1) ||
             !SeatTeleport.Plan(Fit(origin, 532), distant, distant, 532).SwitchRegion ||
             !SeatTeleport.Plan(null, origin, distant, 532).SwitchRegion ||
             SeatTeleport.CanSelect(Fit(origin, 532), new(930, 240), 532) ||
@@ -1362,12 +1398,14 @@ internal sealed partial class SeatNavigation
         {
             var p = new WorldPoint(80, side * 3.8);
             double measured = 0;
-            for (int i = 0; i < 7 && !track.BackOnLine(p); i++)
+            for (int i = 0; i < 14 && !track.BackOnLine(p); i++)
             {
                 double d = segment.Offset(p);
                 int ms = GroundTrack.Pulse(d, measured);
                 var prior = p;
-                p = new(p.X, p.Y - Math.Sign(p.Y) * speed * ms / 1000);
+                var (sin, cos) = Math.SinCos(track.RejoinChord(p, 0) * Math.PI / 180);
+                p = new(p.X - cos * speed * ms / 1000, p.Y - sin * speed * ms / 1000);
+                if (p.X >= prior.X) throw new InvalidDataException("地面回线没有向前汇入。");
                 measured = prior.DistanceTo(p) * 1000 / ms;
             }
             if (!track.BackOnLine(p)) throw new InvalidDataException("地面短步未能回线。");

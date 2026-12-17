@@ -123,7 +123,7 @@ internal sealed class CoopAlternateIdleClose(CoopLaunchSettings settings, CoopRo
         finally { gate?.Release(); }
     }
 
-    private static System.Diagnostics.Process? OpenSessionGame(int session, string ownerSid)
+    internal static System.Diagnostics.Process? OpenSessionGame(int session, string ownerSid)
     {
         var games = System.Diagnostics.Process.GetProcessesByName("YuanShen");
         System.Diagnostics.Process? selected = null;

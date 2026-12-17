@@ -65,10 +65,13 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
     public Mat CaptureFresh() => Capture(true);
 
     private Mat Capture(bool fresh, bool saveDebugScreenshot = true)
+        => Capture(fresh, saveDebugScreenshot, out _);
+
+    internal Mat Capture(bool fresh, bool saveDebugScreenshot, out long receivedAt)
     {
         RequireForeground();
         Mat frame;
-        try { frame = (_capture ??= new WindowCapture(_window)).Capture(ClientCrop, _ct, fresh); }
+        try { frame = (_capture ??= new WindowCapture(_window)).Capture(ClientCrop, _ct, fresh, out receivedAt); }
         catch (TimeoutException)
         {
             RequireForeground();

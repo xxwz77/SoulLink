@@ -4,11 +4,6 @@ using System.Text.RegularExpressions;
 
 namespace SoulLink.CoopSeat;
 
-internal readonly record struct WorldPoint(double X, double Y)
-{
-    public double DistanceTo(WorldPoint other) => double.Hypot(X - other.X, Y - other.Y);
-}
-
 internal sealed record SeatWaypoint(int Id, WorldPoint Point, string Type, string Mode,
     string Action, string SyncPoint, int LandingDelay, IReadOnlyList<SeatCommand> Commands, bool DirectGlide = false)
 {
@@ -18,7 +13,26 @@ internal sealed record SeatWaypoint(int Id, WorldPoint Point, string Type, strin
     internal string? RouteLog { get; init; }
     [System.Text.Json.Serialization.JsonInclude]
     internal bool LandingDelaySpecified { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    internal CurveHandles? Curve { get; init; }
+    [System.Text.Json.Serialization.JsonInclude, System.Text.Json.Serialization.JsonIgnore(
+        Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    internal RouteCorridor? Corridor { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    internal string EditorLayer { get; init; } = "";
     internal TravelInterruptProfile? TravelInterrupt { get; init; }
+    internal bool MavuikaTravel { get; init; }
+
+    internal AuthoredCurve? GroundPath(WorldPoint start, out CorridorPlan? corridor)
+    {
+        var curve = Curve == null ? null : new AuthoredCurve(start, Point, Curve);
+        try { corridor = Corridor?.Plan(start, Point, curve); }
+        catch (InvalidDataException error)
+        {
+            throw new InvalidDataException($"节点 {Id} · {error.Message}", error);
+        }
+        return corridor?.Path ?? curve;
+    }
 }
 
 internal readonly record struct SeatCommand(string Name, string Key = "", int A = 0, int B = 0);
@@ -152,7 +166,8 @@ internal static partial class SeatRoute
                 mode is not ("walk" or "run" or "dash" or "jump" or "climb" or "fly"))
                 throw new NotSupportedException($"路线节点 {id} 的类型或移动方式不受支持。");
             bool ordinaryAction = action is "" or "log_output" or "stop_flying" or "combat_script";
-            bool importedAction = (collection || file) && action is ("pick_around" or "use_gadget");
+            bool gather = file && (ElementAction(action) || action is "nahida_collect" or "pick_up_collect");
+            bool importedAction = gather || file && action is ("fight" or "up_down_grab_leaf") || (collection || file) && action is ("pick_around" or "use_gadget");
             if (type == "teleport" ? action is not ("" or "force_tp") || sync.Length > 0 : !ordinaryAction && !importedAction)
                 throw new NotSupportedException($"路线节点 {id} 的动作 {action} 不受支持。");
             if (sync.Length > 0 && (!SyncPattern().IsMatch(sync) || !syncIds.Add(sync) || sync.StartsWith("tp_", StringComparison.Ordinal)))
@@ -172,14 +187,31 @@ internal static partial class SeatRoute
             IReadOnlyList<SeatCommand> commands = action switch
             {
                 "combat_script" => Compile(parameters, avatar, collection, file),
+                _ when gather => GatherCommands(action, parameters, type),
+                "fight" when type is "path" or "target" && parameters.Length==0 && sync.Length==0 => [new("bgi-fight")],
+                "fight" => throw new NotSupportedException("战斗节点需要普通路径或目标点，使用当前会话战斗策略。"),
+                "up_down_grab_leaf" when parameters is "" or "up" or "down" && sync.Length==0 =>
+                    [new("bgi-leaf", A:parameters=="down" ? 1 : -1)],
+                "up_down_grab_leaf" => throw new NotSupportedException("四叶印方向须为 up 或 down。"),
                 "pick_around" or "use_gadget" => BgiAfterCommands(action, parameters, type),
                 _ => []
             };
             if (action == "combat_script" && commands.Count == 0 &&
                 (collection || file && !BgiScriptNeedsAvatar(parameters)))
                 throw new NotSupportedException($"路线节点 {id} 没有可执行动作。");
+            var layer = GetString(item, "soullink_layer");
+            var previous = points.LastOrDefault();
+            if (item.TryGetProperty("soullink_curve", out var handles) &&
+                (previous == null || previous.Type == "orientation" || previous.EditorLayer != layer ||
+                 type is not ("path" or "target") || mode is not ("walk" or "run" or "dash")))
+                throw new NotSupportedException($"节点 {id} 的曲线仅支持同层地面移动。");
+            item.TryGetProperty("soullink_bends", out var bends);
+            var curve = CurveHandles.Parse(handles, bends, previous?.Point ?? default, point, id);
             points.Add(new SeatWaypoint(id, point, type, mode, action, sync, delay, commands)
             {
+                Curve = curve,
+                Corridor = RouteCorridor.Read(item, previous, point, id, type, mode, layer),
+                EditorLayer = layer,
                 RouteLog = action == "log_output" ? BgiLog(parameters) : null,
                 LandingDelaySpecified = action == "stop_flying" && parameters.Length > 0,
                 Strategy = action == "combat_script" && (BgiScriptNeedsAvatar(parameters) ||
@@ -191,6 +223,12 @@ internal static partial class SeatRoute
         inspect?.Invoke(0);
         if (points.Count == 0 || points[0].Type != "teleport")
             throw new InvalidDataException("路线必须以传送点开始。");
+        if (file && info.TryGetProperty("soullink_travel", out var travel))
+        {
+            if (travel.ValueKind != JsonValueKind.String || travel.GetString() != "mavuika" || interrupt != null)
+                throw new InvalidDataException("赶路方式无效或与主动打断配置冲突。");
+            points[0] = points[0] with { MavuikaTravel = true };
+        }
         if (interrupt != null)
         {
             if (interrupt.Key is "1" or "2" or "3" or "4" && points.Any(p => p.Action == "combat_script"))
@@ -215,7 +253,7 @@ internal static partial class SeatRoute
         element.TryGetProperty(name, out var value) ? value.GetString()?.Trim() ?? "" : "";
 
     internal static SeatCommand[] Compile(string script, string avatar, bool collection = false, bool file = false,
-        IReadOnlySet<string>? team = null)
+        IReadOnlySet<string>? team = null, bool fight = false)
     {
         var result = new List<SeatCommand>();
         // The route supplies the order. The verified local lineup only filters
@@ -251,7 +289,7 @@ internal static partial class SeatRoute
                         continue;
                     }
                 }
-                var row = ReadCommands(part[role.Length..], collection || file);
+                var row = ReadCommands(part[role.Length..], collection || file, fight);
                 if (collection || file) ValidateBgiSkillWait(row, current, allowUnknown: file);
                 if ((collection || file) && row.Any(c => c.Name == "bgi-charge") &&
                     (current is "那维莱特" or "恰斯卡" or "桑多涅" || collection && current.Length == 0))
@@ -260,17 +298,20 @@ internal static partial class SeatRoute
                 if (team != null)
                     foreach (var command in row)
                     {
+                        if (command.Name == "bgi-check" && held.Count!=0)
+                            throw new NotSupportedException("检测战斗结束前须先松开按键。");
                         if (command.Name is "keydown" or "mousedown") held.Add(command.Key);
                         if (command.Name is "keyup" or "mouseup") held.Remove(command.Key);
                     }
                 if (result.Count > 100) throw new InvalidDataException("路线单个动作的指令数过多。");
             }
         }
+        if (fight && held.Count>0) throw new NotSupportedException("战斗策略收尾时仍有按键未松开。");
         if (collection || file) ValidateBgiSkillSequence(result);
         return result.ToArray();
     }
 
-    private static SeatCommand[] ReadCommands(string text, bool collection)
+    private static SeatCommand[] ReadCommands(string text, bool collection, bool fight = false)
     {
         if (collection) text = text.TrimEnd().TrimEnd(',').TrimEnd();
         var result = new List<SeatCommand>();
@@ -281,10 +322,17 @@ internal static partial class SeatRoute
             if (!match.Success || match.Index != cursor)
                 throw new InvalidDataException("路线动作脚本语法无效。");
             var command = match.Groups[1].Value.ToLowerInvariant();
+            if (collection) command = command switch
+            {
+                "普攻" or "普通攻击" => "attack", "重击" => "charge", "after" or "等待" => "wait",
+                "行走" => "walk", "冲刺" => "dash", "跳跃" => "jump", "完成" => "ready",
+                "verticalscroll" => "scroll", _ => command
+            };
             string arguments = match.Groups[2].Value;
             var args = string.IsNullOrWhiteSpace(arguments) ? [] : arguments.Split(',', StringSplitOptions.TrimEntries);
             result.Add((collection ? BgiScriptCommand(command, args) : null) ?? (command switch
             {
+                "check" or "检测" when fight && args.Length == 0 => new("bgi-check"),
                 "wait" or "attack" when args.Length == 1 => new(command, A: Delay(args[0])),
                 "keydown" or "keyup" or "keypress" when args.Length == 1 => new(command, Key(args[0], collection)),
                 "w" or "a" or "s" or "d" when collection && args.Length == 1 =>
@@ -339,7 +387,7 @@ internal static partial class SeatRoute
     [GeneratedRegex(@"^[\u3400-\u9fff]{1,12}(?=\s)", RegexOptions.CultureInvariant)]
     private static partial Regex AvatarPattern();
 
-    [GeneratedRegex(@"\G\s*([a-z]+)(?:\(([^()]*)\))?\s*(?:,\s*(?=[a-z])|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
+    [GeneratedRegex(@"\G\s*([a-z\u3400-\u9fff]+)(?:\(([^()]*)\))?\s*(?:,\s*(?=[a-z\u3400-\u9fff])|$)", RegexOptions.IgnoreCase | RegexOptions.CultureInvariant)]
     private static partial Regex CommandPattern();
 
     [GeneratedRegex(@"^[A-Za-z0-9_]{1,40}$", RegexOptions.CultureInvariant)]

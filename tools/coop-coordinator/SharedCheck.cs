@@ -37,13 +37,19 @@ internal static class SharedCheck
             using var first = await Join(me.Id);
             using var second = await Join(me.Id);
             if (pool.Loads != (0, 0, 0, 0)) throw new InvalidDataException("eager resources");
+            var identityHash = SharedResources.GlobalIdentity() ?? throw new InvalidDataException("missing global layer");
+            using var mismatch = first.TryGlobal(identityHash[..64], new string('0',64));
+            if (mismatch != null || pool.Loads.Global != 0) throw new InvalidDataException("unrelated map shared");
+            using var matching = second.TryGlobal(identityHash[..64], identityHash[64..]);
+            if (matching == null) throw new InvalidDataException("equivalent global layer not shared");
             var file = PotRoutes.Resolve(Path.Combine(GameVision.Assets, "routes"), "07");
             var original = SeatRoute.Read(file, "万叶");
-            var hash = PotRoutes.Hashes["07"];
-            void Run(SharedCompute client)
+
+            void Run(SharedCompute client, string taskId)
             {
-                var route = client.Route(hash, "万叶");
-                if (JsonSerializer.Serialize(route) != JsonSerializer.Serialize(original))
+                var route = client.Route(PotRoutes.Hashes[taskId], "万叶");
+                var expected = taskId == "07" ? original : SeatRoute.Read(PotRoutes.Resolve(Path.Combine(GameVision.Assets, "routes"),taskId), "万叶");
+                if (JsonSerializer.Serialize(route) != JsonSerializer.Serialize(expected))
                     throw new InvalidDataException("route serialization changed actions");
                 route[0] = route[0] with { Id = -1 };
                 using var map = client.Map(256);
@@ -54,10 +60,10 @@ internal static class SharedCheck
                 using var crop = new Mat(82, 82, MatType.CV_8UC3, Scalar.White);
                 _ = client.Portrait(crop);
             }
-            await Task.WhenAll(Task.Run(() => Run(first)), Task.Run(() => Run(second))).WaitAsync(ct);
+            await Task.WhenAll(Task.Run(() => Run(first,"07")), Task.Run(() => Run(second,"09"))).WaitAsync(ct);
             var reads = pack?.Reads;
             first.Dispose();
-            Run(second);
+            Run(second,"09");
             if (pack != null && (reads == 0 || reads >= pack.Manifest.Tiles.Length || pack.Reads != reads))
                 throw new InvalidDataException("unused or duplicated map blocks");
             if (pool.Loads != (1, 1, 1, 1)) throw new InvalidDataException("duplicated resources");
@@ -86,7 +92,7 @@ internal static class SharedCheck
             try { second.Route(new string('0', 64), ""); throw new InvalidDataException("accepted unknown route"); }
             catch (IOException) { }
             using var last = await Join(me.Id);
-            Run(last);
+            Run(last,"07");
             writer.Dispose();
             if (await serve.WaitAsync(ct) != 0) throw new InvalidDataException();
             Console.WriteLine("Shared executor: isolated pipes, peer rejection, map/model sharing, route parity and EOF passed.");

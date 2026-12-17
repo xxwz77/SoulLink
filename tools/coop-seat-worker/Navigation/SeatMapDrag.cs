@@ -17,6 +17,29 @@ internal sealed class SeatMapDrag(WorldPoint center)
     internal int BlindSteps { get; private set; }
     internal bool RetryGesture => _noMovement == 1;
     internal bool Stalled => _noMovement >= 2;
+    internal bool LostProjection { get; private set; }
+
+    // Reserve the full accumulated uncertainty from the last fix, not just
+    // the last gesture. An unmeasured sweep cannot authorize a click.
+    internal (int X, int Y)? LimitBlind((int X, int Y) pan, WorldPoint target, int slider)
+    {
+        var origin = BlindSteps == 0 ? Center : _blindOrigin;
+        double scale = PixelsPerUnit(slider) * _calibration;
+        int Limit(int delta, double from, double now, double end)
+        {
+            double room = (from + .8 * (end-from) - now) * scale;
+            if (delta == 0 || delta * room <= 0) return 0;
+            return Math.Sign(delta) * (int)Math.Min(Math.Abs(delta), Math.Abs(room));
+        }
+        var result = (Limit(pan.X, origin.X, Center.X, target.X), Limit(pan.Y, origin.Y, Center.Y, target.Y));
+        return result == (0,0) ? null : result;
+    }
+
+    internal NavigationFailure Lost()
+    {
+        LostProjection = true;
+        return new NavigationFailure("无法核实地图移动方向，停止推算拖动");
+    }
     private double _calibration = 1;
     private int _noMovement;
     private double _motion = 1;
@@ -137,10 +160,20 @@ internal sealed class SeatMapDrag(WorldPoint center)
         // A panel may require a centred target even when the normal viewport
         // already admits the pin. Aim towards the centre with overshoot margin.
         var move = measured && centerTarget
-            ? Estimate(.8 * x, .8 * y, sliderY, false)
+            ? FocusMove(x, y)
             : Estimate(x, y, sliderY, measured);
         return move == (0, 0) ? null : move;
     }
+
+    internal static (int X, int Y) FocusMove(double x, double y) =>
+        ((int)Math.Round(Math.Clamp(.8 * x, -MaxX, MaxX)),
+         (int)Math.Round(Math.Clamp(.8 * y, -MaxY, MaxY)));
+
+    // The usable interior is narrower than the full input rectangle.
+    // Scale both axes together before testing collision-free start points.
+    internal static double InteriorScale(int dx, int dy, bool retry) =>
+        Math.Min(1, Math.Min((retry ? 730 : 1080) / Math.Max(1, double.Hypot(dx, dy)),
+            620d / Math.Max(1, Math.Abs(dy))));
 
     // The initial held movement engages the pan. A2 measured ~306 and 337
     // canvas pixels for the same 370 px gesture at slider 533 and 585.

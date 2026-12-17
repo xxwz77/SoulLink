@@ -33,6 +33,18 @@ internal sealed partial class PotParty
             {
                 sawWorld = true;
                 var uids = ReadUids(frame, AccountUidArea);
+                // White digits on sand or snow can merge with the background.
+                // Only retry a missing reading, never override a conflicting ID.
+                if (uids.Count == 0 && frame.Type() == MatType.CV_8UC3 &&
+                    frame.Width >= AccountUidArea.Right && frame.Height >= AccountUidArea.Bottom)
+                {
+                    using var strip = new Mat(frame, AccountUidArea);
+                    using var mask = new Mat();
+                    using var contrast = new Mat();
+                    Cv2.InRange(strip, Scalar.All(221), Scalar.All(255), mask);
+                    Cv2.CvtColor(mask, contrast, ColorConversionCodes.GRAY2BGR);
+                    uids = ReadUids(contrast, new Rect(0, 0, contrast.Width, contrast.Height));
+                }
                 if (uids.Count == 1) current = uids.Single();
             }
             if (current is not null && current == previous)

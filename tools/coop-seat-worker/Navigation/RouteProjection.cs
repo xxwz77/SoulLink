@@ -8,12 +8,50 @@ internal sealed partial class SeatNavigation
     internal GameWindow.NavigationOverlay? Overlay { get; private set; }
     private RouteProjection? _routeMap;
 
-    private readonly record struct RouteSegment(WorldPoint Start, WorldPoint End, double Tolerance)
+    // Per-controller state. The compiled map and overlay keep their original geometry.
+    private sealed class CurveProgress
     {
-        public WorldPoint Project(WorldPoint p) => RouteProjection.Foot(p,Start,End);
+        private (WorldPoint Point, double Along)? anchor;
+        public (WorldPoint Foot, double Distance) Locate(AuthoredCurve curve, WorldPoint p)
+        {
+            if (anchor is not { } last) return curve.Project(p);
+            double reach = last.Point.DistanceTo(p) * 1.5 + 1;
+            return curve.Project(p, Math.Max(0, last.Along - reach), last.Along + reach);
+        }
+
+        public void Observe(RouteSegment line, WorldPoint p)
+        {
+            anchor ??= (line.Start, 0);
+            var (foot, along) = line.Locate(p);
+            if (foot.DistanceTo(p) <= line.Tolerance) anchor = (p, along);
+        }
+    }
+
+    private readonly record struct RouteSegment(WorldPoint Start, WorldPoint End, double Tolerance, AuthoredCurve? Curve = null)
+    {
+        public CorridorPlan? Corridor { get; init; }
+        public CurveProgress? Progress { get; init; }
+        public double Length => Curve?.Length ?? Start.DistanceTo(End);
+        public (WorldPoint Foot, double Distance) Locate(WorldPoint p)
+        {
+            if (Curve != null) return Progress?.Locate(Curve, p) ?? Curve.Project(p);
+            var foot = RouteProjection.Foot(p, Start, End);
+            return (foot, Start.DistanceTo(foot));
+        }
+        public WorldPoint Project(WorldPoint p) => Locate(p).Foot;
+        public double Along(WorldPoint p) => Locate(p).Distance;
+        public double Heading(double along)
+        {
+            if (Curve == null) return TargetHeading(Start, End);
+            return TargetHeading(Curve.At(along - .5), Curve.At(along + .5));
+        }
+        // For a curve the endpoint can be nearby even with an entire loop ahead.
+        public double Remaining(WorldPoint p) => Curve == null ? p.DistanceTo(End) :
+            Math.Max(Length - Along(p), p.DistanceTo(End));
         public double Offset(WorldPoint p) => p.DistanceTo(Project(p));
         public WorldPoint Ahead(WorldPoint p, double lookahead)
         {
+            if (Curve != null) return Curve.At(Along(p) + lookahead);
             var foot = Project(p);
             double left = foot.DistanceTo(End);
             if (left <= lookahead) return End;
@@ -57,7 +95,7 @@ internal sealed partial class SeatNavigation
         {
             if (ActiveSegment is not { } segment || segment.Offset(here) > segment.Tolerance) return;
             var foot = segment.Project(here);
-            if (Passed is { } previous && segment.Start.DistanceTo(previous) >= segment.Start.DistanceTo(foot)) return;
+            if (Passed is { } previous && segment.Along(previous) >= segment.Along(foot)) return;
             _progressIndex = _cursor;
             _passed = foot;
         }
@@ -80,6 +118,7 @@ internal sealed partial class SeatNavigation
         public bool Straight(WorldPoint goal) =>
             _paces.TryGetValue(goal,out var v) && (v.Steering == "straight" || v.Steering == null && HasGround(goal));
         private readonly WorldPoint _origin;
+        private readonly Dictionary<int, AuthoredCurve> _curves = [];
         private readonly Dictionary<WorldPoint, WorldPoint[]> _ground = [];
         private readonly Dictionary<WorldPoint, SoulRoute.Corridor> _limits = [];
         public RouteProjection(SeatWaypoint[] nodes, int first, bool descending, WorldPoint? arrival = null, bool reviewed = true, SoulRoute.Leg? plan = null, NavigationMap? navigationMap = null)
@@ -112,7 +151,9 @@ internal sealed partial class SeatNavigation
                 {
                     var marker = LootArrival(nodes,j) ? Mark.Pickup :
                         n.Mode is "jump" or "climb" or "fly" || n.Action != "" ? Mark.Strategy : Mark.None;
-                    var target = navigationMap?.Segment(j)?.End ?? n.Point;
+                    var segment = navigationMap?.Segment(j);
+                    if (segment?.Curve is { } curve) _curves[_line.Count] = curve;
+                    var target = segment?.End ?? n.Point;
                     _line.Add((j+1,target,marker));
                     continue;
                 }
@@ -240,7 +281,7 @@ internal sealed partial class SeatNavigation
                 if (_cursor >= _line.Count) return null;
                 var end = _line[_cursor].Point;
                 var start = _cursor == 0 ? _origin : _line[_cursor-1].Point;
-                return new(start,end,_limits.GetValueOrDefault(end)?.Tolerance ?? 1.6);
+                return new(start,end,_limits.GetValueOrDefault(end)?.Tolerance ?? 1.6, _curves.GetValueOrDefault(_cursor));
             }
         }
 
@@ -274,10 +315,16 @@ internal sealed partial class SeatNavigation
 
         internal Point[] ProjectRoute(WorldPoint here, double scale, double rotation)
         {
-            var plan = new Point[_line.Count + 1];
+            var plan = new Point[_line.Count + 1 + _curves.Count * 31];
             plan[0] = Project(here, _origin, scale, rotation);
+            int index = 1;
             for (int i = 0; i < _line.Count; ++i)
-                plan[i + 1] = Project(here, _line[i].Point, scale, rotation);
+            {
+                if (_curves.TryGetValue(i, out var curve))
+                    for (int k = 1; k < 32; k++)
+                        plan[index++] = Project(here, curve.At(k * curve.Length / 32), scale, rotation);
+                plan[index++] = Project(here, _line[i].Point, scale, rotation);
+            }
             return plan;
         }
 
@@ -293,7 +340,13 @@ internal sealed partial class SeatNavigation
             // No map vertex moves. Future overlapping legs remain visible.
             var plan = ProjectRoute(here, scale, rotation);
             WorldPoint start = Passed ?? ActiveSegment?.Start ?? _origin;
-            var done = plan.Take(_cursor + 1).ToList();
+            int completed = _cursor + 1 + 31 * _curves.Keys.Count(i => i < _cursor);
+            var done = plan.Take(completed).ToList();
+            if (Passed is { } progress && _curves.TryGetValue(_cursor, out var active))
+            {
+                double length = active.Project(progress).Distance;
+                for (int k = 1; k < 32; k++) done.Add(Pixel(active.At(k * length / 32)));
+            }
             if (Passed is { } passed) done.Add(Pixel(passed));
             var line = new List<Point> { Pixel(start) };
             var targets = new List<(Point,Mark)>();
@@ -302,7 +355,17 @@ internal sealed partial class SeatNavigation
             {
                 var end = _line[j].Point;
                 double d = start.DistanceTo(end);
-                if (d > .01 && _paces.TryGetValue(end,out var v))
+                if (_curves.TryGetValue(j, out var curve))
+                {
+                    double from = j == _cursor ? curve.Project(start).Distance : 0;
+                    for (int k = 1; k < 32; k++)
+                    {
+                        line.Add(Pixel(curve.At(from + k * (curve.Length - from) / 32)));
+                        colors.Add("run");
+                    }
+                    colors.Add("run");
+                }
+                else if (d > .01 && _paces.TryGetValue(end,out var v))
                 {
                     double remaining = d;
                     void Split(double radius)

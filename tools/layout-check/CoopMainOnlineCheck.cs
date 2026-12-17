@@ -446,6 +446,35 @@ try
     var now = DateTime.Now.AddSeconds(-10);
     string file = BgiDailyLogProbe.ExpectedPath(exe, now.Date);
     Directory.CreateDirectory(Path.GetDirectoryName(file)!);
+    const string selectLogger = "BetterGenshinImpact.ViewModel.Pages.ScriptControlViewModel";
+    const string controlLogger = "BetterGenshinImpact.GameTask.Common.TaskControl";
+    const string taskLogger = "BetterGenshinImpact.GameTask.TaskRunner";
+    const string selectionMessage = "开始连续执行选中配置组:\"联机狗粮\"";
+    const string startupFailure = "游戏启动准备失败，未开始执行任务：\"等待游戏就绪超时\"";
+    var attemptTime = new DateTimeOffset(now);
+    var first = new FlowBgiRunReceipt(exe, "联机狗粮", false, pid, now.ToUniversalTime(), now.Date, 0, "", "");
+    BgiDispatchedGroupStatus State(FlowBgiRunReceipt run) => BgiDispatchedGroupEvidence.ReadHostedGroup(run, attemptTime);
+    File.WriteAllText(file, Log(1, selectionMessage, selectLogger));
+    Require(State(first).State == BgiDispatchedGroupState.AwaitingStart, "selection is not execution");
+    File.AppendAllText(file, Log(2, startupFailure, controlLogger).Replace("P4200:", "P4201:") +
+        Log(2, startupFailure, controlLogger).Replace("S4:", "S5:") +
+        Log(2, startupFailure, controlLogger).Replace(":T1]", ":T2]") + Log(2, startupFailure, script));
+    Require(State(first).State == BgiDispatchedGroupState.AwaitingStart, "unrelated process or script cannot authorize retry");
+    File.AppendAllText(file, Log(3, startupFailure, controlLogger));
+    Require(State(first).State == BgiDispatchedGroupState.StartupFailed &&
+        State(first with { TaskName = "其他任务" }).State == BgiDispatchedGroupState.Superseded,
+        "startup failure belongs to the selected group and process");
+    var retryBase = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, now);
+    var second = first with { LogOffset = retryBase.Offset, LogIdentity = retryBase.Identity, LogFingerprint = retryBase.Fingerprint };
+    Require(State(second).State == BgiDispatchedGroupState.AwaitingStart, "retry ignores old failure");
+    File.AppendAllText(file, Log(4, selectionMessage, selectLogger) +
+        Log(5, "配置组 \"联机狗粮\" 加载完成，共1个脚本，开始执行"));
+    Require(!State(second).TaskStarted && State(first).State == BgiDispatchedGroupState.Superseded,
+        "new selection disarms old retry and loading alone does not confirm execution");
+    File.AppendAllText(file, Log(6, "→ \"任务启动！\"", taskLogger) + Log(7, startupFailure, controlLogger));
+    Require(State(second) is { State: BgiDispatchedGroupState.Running, TaskStarted: true },
+        "runner confirms startup and late failure cannot replay a running task");
+    Console.WriteLine("Coop dispatch startup checks passed");
     File.WriteAllText(file, Log(-1, "配置组 \"采集\" 执行结束"));
     var baseline = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, now);
     var evidence = new FlowBgiRunReceipt(exe, "采集", false, pid, now.ToUniversalTime(), baseline.Day,
@@ -831,6 +860,44 @@ try
         manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 6,
         "handoff goes only to the owning daily plan without starting a separate manual task");
     CoopMainOnlineRuntime.Flow = null;
+    var retryRide = await ReserveManualRideAsync(deferDispatch: true);
+    access.RideIsCurrent = true;
+    var retryRequest = new CoopRideRequest("local", "联机", retryRide.Ride, selection.Seat, [new(selection.Seat, retryRide.HostUid!, 1)]);
+    const string retrySid = "S-1-5-21-Fixture";
+    FlowBgiRunReceipt AttemptReceipt(DateTimeOffset time, int process)
+    {
+        var cursor = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, DateTime.Now);
+        return new(exe, "联机", false, process, time.UtcDateTime, cursor.Day, cursor.Offset, cursor.Identity, cursor.Fingerprint);
+    }
+    var dispatchedAt = retryRide.DispatchedAt!.Value;
+    var original = AttemptReceipt(dispatchedAt, pid);
+    Require(manualTasks.RecordDispatch(access, retryRequest, 42, retrySid, dispatchedAt, original), "original receipt");
+    await Task.Delay(5);
+    void AppendAttempt(string logger, string body) =>
+        File.AppendAllText(file, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [INF] [Primary:S42:P{pid}:T1] {logger}\r\n{body}\r\n\r\n");
+    AppendAttempt(selectLogger, "开始连续执行选中配置组:\"联机\"");
+    var retryAt = DateTimeOffset.UtcNow;
+    Require(!manualTasks.RecordDispatch(access, retryRequest, 42, retrySid, retryAt, AttemptReceipt(retryAt, pid + 1), original),
+        "a selection without a verified startup failure cannot be replaced");
+    AppendAttempt(controlLogger, startupFailure);
+    Require(Terminal(retryRide, ended) == "host-stopped", "startup failure terminates the original receipt");
+    retryAt = DateTimeOffset.UtcNow;
+    var nextReceipt = AttemptReceipt(retryAt, pid + 1);
+    Require(!manualTasks.RecordDispatch(access, retryRequest, 42, "wrong-sid", retryAt, nextReceipt, original) &&
+        !manualTasks.RecordDispatch(access, retryRequest, 42, retrySid, retryAt, nextReceipt, original with { Pid = 10 }) &&
+        manualTasks.RecordDispatch(access, retryRequest, 42, retrySid, retryAt, nextReceipt, original),
+        "only the exact failed launch on the same session can be replaced");
+    manualTasks = LoadTasks();
+    Require(Terminal(retryRide, ended) == null, "first failure does not contaminate second process");
+    await Task.Delay(5);
+    foreach (var (logger, body) in new[] { (selectLogger, "开始连续执行选中配置组:\"联机\""), (controlLogger, startupFailure) })
+        File.AppendAllText(file, $"[{DateTime.Now:yyyy-MM-dd HH:mm:ss.fff}] [INF] [Primary:S42:P{pid + 1}:T2] {logger}\r\n{body}\r\n\r\n");
+    var thirdAt = DateTimeOffset.UtcNow;
+    Require(Terminal(retryRide, ended) == "host-stopped" &&
+        !manualTasks.RecordDispatch(access, retryRequest, 42, retrySid, thirdAt, AttemptReceipt(thirdAt, pid + 2), nextReceipt) &&
+        manualHost.GameSeats.ReadPresenceRide(selection)!.DispatchedAt == dispatchedAt,
+        "retry retains one dispatch after reload and old failure is excluded");
+    Console.WriteLine("PASS single retry receipt, owner, process and dispatch continuity");
     Console.WriteLine("PASS foreground unconfirmed, cleanup error, normal finish after lease expiry, daily handoff, cancellation and replacement");
     Console.WriteLine("PASS shared host recovery, signed waiting and freezes, daily lineage, manual stop, assignment priority, and restart idempotency");
 
