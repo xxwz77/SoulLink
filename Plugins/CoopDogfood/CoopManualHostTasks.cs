@@ -151,7 +151,7 @@ internal sealed class CoopManualHostTasks
                 match.Ride.DispatchedAt == ride.DispatchedAt && match.Ride.GroupName == ride.GroupName ? match.State : null;
     }
 
-    private enum LocalGroup { Pending, Finished, Failed, Stopped }
+    private enum LocalGroup { Pending, Finished, Failed, Stopped, ReplacedAfterFinish }
 
     // Returning to single-player can precede the end of the script or group.
     // A missing return signal alone also does not establish an interruption.
@@ -173,7 +173,9 @@ internal sealed class CoopManualHostTasks
             new DateTimeOffset(started).ToUnixTimeMilliseconds() != evidence.GroupStartedAtMs) return null;
         return group.State switch
         {
-            BgiDispatchedGroupState.Completed => group.EndedAt <= DateTime.Now &&
+            // A later launch blocks our follow-up, but does not change the outcome of this ride.
+            BgiDispatchedGroupState.Completed or BgiDispatchedGroupState.Superseded when group.WasCompleted =>
+                group.EndedAt <= DateTime.Now &&
                 DispatchSessionStillAvailable(dispatch) ? "host-returned" : null,
             BgiDispatchedGroupState.StartupFailed or BgiDispatchedGroupState.Failed or BgiDispatchedGroupState.Stopped or
                 BgiDispatchedGroupState.Superseded => "host-stopped",
@@ -191,6 +193,8 @@ internal sealed class CoopManualHostTasks
             return LocalGroup.Stopped;
 
         var group = ReadDispatchGroup(dispatch);
+        if (group is { State: BgiDispatchedGroupState.Superseded, WasCompleted: true })
+            return LocalGroup.ReplacedAfterFinish;
         if (group.State is BgiDispatchedGroupState.StartupFailed or BgiDispatchedGroupState.Stopped or BgiDispatchedGroupState.Superseded) return LocalGroup.Stopped;
         if (group.State == BgiDispatchedGroupState.AwaitingStart && now > dispatch.AttemptAt.AddMinutes(7)) return LocalGroup.Stopped;
         if (group.State is not (BgiDispatchedGroupState.Completed or BgiDispatchedGroupState.Failed) ||
@@ -456,8 +460,24 @@ internal sealed class CoopManualHostTasks
                     DailyOwner(access, key, selection, accountId, ride.CompletedOnlineCommand) == null && ActionFor(key, accountId) == action;
                 if (successEnabled && Pending(id, ride.Ride) && CompletionEligible())
                 {
+                    var dispatch = DispatchFor(selection, ride);
+                    if (dispatch != null)
+                    {
+                        var group = ReadDispatchGroup(dispatch);
+                        if (group.State == BgiDispatchedGroupState.Unavailable) continue;
+                        if (group.State == BgiDispatchedGroupState.Superseded)
+                        {
+                            if (CompletionEligible() && TryClaim(id, ride.Ride, Guid.Empty))
+                                CoopModuleActivity.Write(accountId, selection.Seat, "大号联机后续任务",
+                                    "已确认联机完成，检测到新任务，跳过后续", $"车次标识 {ride.Ride:N}");
+                            continue;
+                        }
+                        // Preserve the existing signed completion path when no local finish was observed.
+                        if (!group.WasCompleted) dispatch = null;
+                    }
                     await LaunchAsync(selection, ride, action, "已确认联机完成并下线", () => TryClaim(id, ride.Ride, Guid.Empty),
-                        CompletionEligible, ct).ConfigureAwait(false);
+                        CompletionEligible, ct, dispatch: dispatch)
+                        .ConfigureAwait(false);
                     continue;
                 }
                 await CheckRecoveryAsync(access, key, selection, ride, id, Current, ct).ConfigureAwait(false);
@@ -490,7 +510,7 @@ internal sealed class CoopManualHostTasks
         if (recovery == null)
         {
             var last = LastObserved(selection, ride);
-            if (last == LocalGroup.Stopped) return;
+            if (last is LocalGroup.Stopped or LocalGroup.ReplacedAfterFinish) return;
             // A verified lease ending closes online admission only. A delayed
             // history response must not gate local BGI completion or its continuation.
             bool SameRide() => Current() && !access.HasHostedAssignment(selection) &&
@@ -502,13 +522,18 @@ internal sealed class CoopManualHostTasks
             if (!SameRide()) return;
             var group = await ReadLocalGroupAsync(ride, dispatch, ct).ConfigureAwait(false);
             if (!SameRide()) return;
-            if (group is LocalGroup.Pending or LocalGroup.Stopped)
+            if (group is LocalGroup.Pending or LocalGroup.Stopped or LocalGroup.ReplacedAfterFinish)
             {
                 if (last != group)
                 {
                     lock (_gate) _observed[selection.Seat] = (selection, ride, group);
                     CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "大号联机后续任务",
-                        group == LocalGroup.Pending ? "等待本车配置组结束" : "未确认本车正常完成，跳过后续",
+                        group switch
+                        {
+                            LocalGroup.Pending => "等待本车配置组结束",
+                            LocalGroup.ReplacedAfterFinish => "本车配置组已完成，检测到新任务，跳过后续",
+                            _ => "未确认本车正常完成，跳过后续",
+                        },
                         $"车次标识 {ride.Ride:N} · 本地配置组");
                 }
                 return;
@@ -648,7 +673,7 @@ internal sealed class CoopManualHostTasks
                 if (dispatch == null || prepared) return true;
                 var evidence = ReadDispatchGroup(dispatch);
                 return evidence.State != BgiDispatchedGroupState.Superseded &&
-                    (recovery || evidence.WasCompleted) && DispatchSessionStillAvailable(dispatch);
+                    (recovery || evidence.State == BgiDispatchedGroupState.Completed) && DispatchSessionStillAvailable(dispatch);
             }
             bool PrepareAfterStop(Func<bool> authorized) => prepared = authorized() &&
                 !BgiTaskPreparer.HasRunningProcess(session.Id, fullExe);

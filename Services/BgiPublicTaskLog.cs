@@ -324,6 +324,10 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             return;
         }
 
+        // Keep watching for a replacement above, but a stop during idle time
+        // cannot revoke the completed dispatch or move its end timestamp.
+        if (group.State == BgiDispatchedGroupState.Completed) return;
+
         if ((logger == HotkeyLogger && BgiLogParser.IsStopHotkey(message)) ||
             (logger == ControlLogger && message == "启动等待已取消，未开始执行任务") ||
             (logger == ScriptLogger && message.StartsWith("取消执行配置组", StringComparison.Ordinal)) ||

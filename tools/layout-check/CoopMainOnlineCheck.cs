@@ -854,6 +854,9 @@ try
     Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 5,
         "a confirmed failure followed by manual offline never automatically renews the command");
 
+    const string hotkeyLogger = "BetterGenshinImpact.ViewModel.Pages.HotKeyPageViewModel";
+    const string endKey = "检测到您配置的停止快捷键\"End\"按下，停止当前执行任务";
+    const string groupFinish = "配置组 \"联机\" 执行结束";
     var lateFinish = await ReserveManualRideAsync(running: true);
     access.RideIsCurrent = true;
     Require(Terminal(lateFinish, ended) == null && Terminal(lateFinish, ended with { HostReturned = true }) == null,
@@ -867,7 +870,8 @@ try
     manualTasks = LoadTasks();
     AppendGroup(cleanupError, "ERR");
     AppendGroup("→ 脚本执行结束: \"AAA狗粮联机团购\", 耗时: 39分51.953秒");
-    AppendGroup("配置组 \"联机\" 执行结束");
+    AppendGroup(groupFinish);
+    AppendAttempt(hotkeyLogger, endKey);
     await manualTasks.CheckAsync(access, default);
     await manualTasks.CheckAsync(access, default);
     Require(manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 6 &&
@@ -890,6 +894,7 @@ try
         "normal group completion settles only this dispatch even without a return signal");
     Require(Terminal(dailyFinish, ended with { RosterCanceled = true }) == "host-stopped",
         "roster cancellation cannot masquerade as normal completion");
+    AppendAttempt(hotkeyLogger, endKey);
     await SettleManualRideAsync(dailyFinish);
     onlineWrites = manualPorts.OnlineWrites;
     await manualTasks.CheckAsync(access, default);
@@ -897,6 +902,51 @@ try
         manualPorts.OnlineWrites == onlineWrites && SystemLauncher.Launches.Count == 6,
         "handoff goes only to the owning daily plan without starting a separate manual task");
     CoopMainOnlineRuntime.Flow = null;
+    var stoppedEarly = await ReserveManualRideAsync(running: true);
+    access.RideIsCurrent = true;
+    AppendAttempt(hotkeyLogger, endKey);
+    AppendGroup(groupFinish);
+    Require(Terminal(stoppedEarly, ended) == "host-stopped", "stop during the group survives a trailing finish");
+    await SettleManualRideAsync(stoppedEarly);
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 6, "a real stop cannot start a continuation");
+
+    var stoppedLate = await ReserveManualRideAsync(running: true);
+    access.RideIsCurrent = true;
+    AppendGroup("命令2: start-dragon");
+    AppendGroup("→ 脚本执行结束: \"AAA狗粮联机团购\", 耗时: 5分43.657秒");
+    AppendAttempt(taskLogger, "→ \"任务结束\"");
+    AppendGroup(groupFinish);
+    AppendAttempt(hotkeyLogger, endKey);
+    Require(Terminal(stoppedLate, ended) == "host-returned", "an idle stop after a group finish cannot interrupt the ride");
+    await SettleManualRideAsync(stoppedLate, completed: true);
+    manualTasks = LoadTasks();
+    await manualTasks.CheckAsync(access, default);
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 7 && SystemLauncher.Launches.Last().Contains(successAction.Name),
+        "after reload the completed group starts its configured follow-up exactly once");
+
+    var nextTask = await ReserveManualRideAsync(running: true);
+    access.RideIsCurrent = true;
+    AppendGroup(groupFinish);
+    Require(Terminal(nextTask, ended) == "host-returned", "finish recorded before the next poll");
+    AppendAttempt(hotkeyLogger, endKey);
+    AppendAttempt(taskLogger, "→ \"任务启动！\"");
+    Require(Terminal(nextTask, ended) == "host-returned", "a later task cannot undo the original completion");
+    await SettleManualRideAsync(nextTask, completed: true);
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 7, "do not replace a task that started after the group finished");
+    var autoDragon = await ReserveManualRideAsync(running: true);
+    access.RideIsCurrent = true;
+    AppendGroup(groupFinish);
+    AppendAttempt("BetterGenshinImpact.GameTask.OneDragon.OneDragonTask", "启用一条龙配置: 后续");
+    Require(Terminal(autoDragon, ended) == "host-returned", "a new dragon belongs to a separate task");
+    await SettleManualRideAsync(autoDragon);
+    await manualTasks.CheckAsync(access, default);
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 7, "local completion cannot replace an already started dragon");
+    Console.WriteLine("PASS stop before/after completion, reload and a new task after completion");
+
     var retryRide = await ReserveManualRideAsync(deferDispatch: true);
     access.RideIsCurrent = true;
     var retryRequest = new CoopRideRequest("local", "联机", retryRide.Ride, selection.Seat, [new(selection.Seat, retryRide.HostUid!, 1)]);
