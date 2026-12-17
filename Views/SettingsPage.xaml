@@ -526,8 +526,8 @@
                                        Foreground="{DynamicResource TextMuted}" Margin="0,0,0,4" />
                             <ComboBox x:Name="DeliveryModeCombo" Margin="0,0,0,0"
                                       SelectionChanged="DeliveryMode_Changed">
-                                <ComboBoxItem Content="Windows 服务（默认，自动投送）" />
-                                <ComboBoxItem Content="SYSTEM 计划任务（兼容模式）" />
+                                <ComboBoxItem Content="Windows 服务（默认，常驻守护）" />
+                                <ComboBoxItem Content="SYSTEM 计划任务（主程序守护）" />
                                 <ComboBoxItem Content="手动代理模式（不自动投送）" />
                             </ComboBox>
 

@@ -771,7 +771,14 @@ namespace SoulLink.Controls
         /// </summary>
         public const int SessionSettleSeconds = 3;
 
-        public async Task<bool> StartInputBySessionAsync(Func<bool>? authorize = null)
+        private bool HasReadyInput(Account account, int sessionId) =>
+            Input?.Relay is { } attached && attached.SessionId == sessionId &&
+            ReferenceEquals(attached, RelayClient.ReadyFor(account, sessionId));
+
+        public Task<bool> StartInputBySessionAsync(Func<bool>? authorize = null) =>
+            StartInputBySessionAsync(authorize, 0);
+
+        internal async Task<bool> StartInputBySessionAsync(Func<bool>? authorize, int expectedSessionId)
         {
             try
             {
@@ -782,15 +789,10 @@ namespace SoulLink.Controls
                 var acc = Account ?? _boundAccount;
                 if (acc == null) { Debug("投送通道失败：账号未绑定"); return false; }
                 if (!CanDeliverLocalAgent(acc) || !RdpSessionOperation.IsAuthorized(authorize)) return false;
-                if (Input?.Relay is { IsConnected: true } current && current.DeliveryMode == App.Config.Settings.DeliveryMode)
-                {
-                    Debug("投送通道：已有连接，直接复用");
-                    return true;
-                }
                 Debug("投送通道：开始查询会话（账号 " + acc.UserName + "）");
 
                 // ★ 这里只做「查会话 + 投送」，**不在这里等待**。
-                //   "在线满 12 秒"由会话监控层统一计时（见 ConsolePage.ScanAndDeployAsync），
+                //   会话稳定期由会话监控层统一计时（见 ConsolePage.ScanAndDeployAsync），
                 //   否则两处各自计时会互相打架、重复等待。
                 var sessions = await SessionService.QueryAsync().ConfigureAwait(true);
                 if (!CanDeliverLocalAgent(acc) || !RdpSessionOperation.IsAuthorized(authorize)) return false;
@@ -801,29 +803,14 @@ namespace SoulLink.Controls
                     return false;
                 }
 
+                if ((expectedSessionId > 0 && expectedSessionId != s.Id) ||
+                    (acc.SessionId > 0 && acc.SessionId != s.Id)) return false;
                 CurrentSessionId = s.Id;
-                Debug("投送通道：「" + acc.UserName + "」→ 会话 " + s.Id);
+                if (HasReadyInput(acc, s.Id)) return true;
 
-                // ★★ 不能立刻 return true。★★
-                //
-                //   原来这里 BeginInput（异步 void）一发出就返回 true，
-                //   调用方（会话监控）据此记「通道投送成功」，并写进 _deployHandled。
-                //   但投送是异步的：代理进程没起来、管道没建立、甚至失败了，
-                //   日志里照样是"投送成功"。
-                //
-                //   用户实测：日志 01:53:59 两条"通道投送成功"，
-                //   而实际 Get-Process SoulLink.Agent 为空、relay 管道也没有。
-                //
-                //   现在：真正发出投送，然后等一次结果（最多 8 秒），按真实结果返回。
-                //   等不到也不算失败 —— 仍返回 true，但会记一条"已发起未确认"，
-                //   由调用方的 6 秒去抖与状态刷新兜底。
-
-                // ★★ 这一行绝不能少：它才是真正发起投送的地方。★★
-                //   上一轮改"等待确认"时把它误删了，结果只等不投 ——
-                //   表现为日志一直"已发起未确认"，代理进程永远不存在。
                 _ = BeginInputAsync(s.Id, acc, authorize);
 
-                bool started = await WaitForRelayConnectedAsync(timeoutMs: 8000, authorize).ConfigureAwait(false);
+                bool started = await WaitForRelayConnectedAsync(acc, s.Id, 8000, authorize).ConfigureAwait(false);
                 if (!RdpSessionOperation.IsAuthorized(authorize) || !CanDeliverLocalAgent(acc)) return false;
                 if (started)
                 {
@@ -832,7 +819,7 @@ namespace SoulLink.Controls
                 }
 
                 Debug("投送通道：「" + acc.UserName + "」已发起，但未在 8 秒内确认连接");
-                return true;   // 仍然算"已发起"，不阻塞监控循环；状态由实际探测决定
+                return false;
             }
             catch (Exception ex)
             {
@@ -845,24 +832,17 @@ namespace SoulLink.Controls
         /// 等待注入通道真正连上（代理进程 + relay 管道都就绪）。
         /// 只做轮询观察，不主动探测管道（探测会占掉代理的单连接名额）。
         /// </summary>
-        private async Task<bool> WaitForRelayConnectedAsync(int timeoutMs, Func<bool>? authorize)
+        private async Task<bool> WaitForRelayConnectedAsync(Account account, int sessionId, int timeoutMs, Func<bool>? authorize)
         {
-            var sw = System.Diagnostics.Stopwatch.StartNew();
-            while (sw.ElapsedMilliseconds < timeoutMs)
+            long start = Environment.TickCount64;
+            do
             {
-                if (_disposed || !RdpSessionOperation.IsAuthorized(authorize)) return false;
-                if (Input?.Relay is { IsConnected: true } current && current.DeliveryMode == App.Config.Settings.DeliveryMode)
-                    return true;
-
-                // ★ ConfigureAwait(false)：绝不能回 UI 线程。
-                //   投送会被并发触发（监控、切页、重建三条路径），
-                //   每个等待循环若每 200ms 往 UI 线程排一次队，
-                //   叠起来会把 UI 线程占满 —— 实测单线程累计 98 秒 CPU、
-                //   日志停摆、界面卡顿。
-                //   这里只读取一个字段，不需要回到 UI 线程。
+                if (_disposed || CurrentSessionId != sessionId || !RdpSessionOperation.IsAuthorized(authorize)) return false;
+                if (HasReadyInput(account, sessionId)) return true;
+                if (System.Threading.Volatile.Read(ref _inputStartPending) == 0 && !ManualAgentMode.Enabled) return false;
                 await Task.Delay(200).ConfigureAwait(false);
-            }
-            return Input?.Relay is { IsConnected: true } relay && relay.DeliveryMode == App.Config.Settings.DeliveryMode;
+            } while (Environment.TickCount64 - start < timeoutMs);
+            return false;
         }
 
         /// <summary>切回画面时调用：如果输入通道已断开，重建一次。</summary>
@@ -871,10 +851,9 @@ namespace SoulLink.Controls
             try
             {
                 if (_disposed || !IsConnected) return;
-                if (Input?.Relay.IsConnected == true) return;
                 if (CurrentSessionId <= 0) return;
                 var acc = Account;
-                if (acc == null || !CanDeliverLocalAgent(acc)) return;
+                if (acc == null || !CanDeliverLocalAgent(acc) || HasReadyInput(acc, CurrentSessionId)) return;
                 InputTrace.Write("ENSURE_RESTORE", "切回画面触发重建 会话=" + CurrentSessionId
                     + " 旧Input=" + TraceId(Input) + " IsConnected=" + IsConnected
                     + " 调用方=" + InputTrace.Caller(3));
@@ -1111,7 +1090,7 @@ namespace SoulLink.Controls
             try
             {
                 if (_disposed || !IsConnected) return;
-                if (Input?.Relay.IsConnected == true) return;   // 已经好了
+                if (Account is { } acc && HasReadyInput(acc, CurrentSessionId)) return;
                 if (CurrentSessionId <= 0) return;
 
                 // ★ P0-3：不可恢复错误已停止重试 → 一切退避重建都暂停，
@@ -1152,7 +1131,7 @@ namespace SoulLink.Controls
                             try
                             {
                                 if (_disposed || !IsConnected) return;
-                                if (Input?.Relay.IsConnected == true) { _rebuildAttempt = 0; return; }
+                                if (Account is { } bound && HasReadyInput(bound, CurrentSessionId)) { _rebuildAttempt = 0; return; }
                                 Debug("执行通道重建 #" + _rebuildAttempt);
                                 InputActivity?.Invoke(this, "正在重建注入通道…");
                                 EnsureInputRestored();
@@ -2735,7 +2714,8 @@ namespace SoulLink.Controls
             SetVerifiedConnectedLogin(null);
             _fileDropSession = null;
             _fileDropRemoteSize = default;
-            _ = StopInputAsync();
+            if (!localSession || CurrentSessionId <= 0 || (sessionId > 0 && sessionId != CurrentSessionId) ||
+                !HasReadyInput(account, CurrentSessionId)) _ = StopInputAsync();
             if (!localSession) { CurrentSessionId = 0; sessionId = 0; }
 
             Account = account;
@@ -3605,8 +3585,7 @@ namespace SoulLink.Controls
             //   RelayClient 每次投送都会新建一条命名管道和一个代理进程，
             //   重复投送会在同一会话里留下多个 --relay（实测会话 4 出现三个），
             //   它们争用同一个桌面输入，表现为"切到该账号后操作异常 / 无法切换"。
-            if (Input?.Relay is { IsConnected: true } current && current.DeliveryMode == App.Config.Settings.DeliveryMode
-                && CurrentSessionId == sessionId)
+            if (HasReadyInput(account, sessionId))
             {
                 System.Threading.Interlocked.Exchange(ref _inputStartPending, 0);
                 Debug("通道已存在且会话相同（" + sessionId + "），跳过重复投送");

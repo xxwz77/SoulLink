@@ -16,6 +16,7 @@ internal sealed class GuestScriptBridge(
     private int _routesCompleted;
     private (double X, double Y) _lastPoint;
     private bool _uidEntered;
+    private string? _lastQuery;
     private bool _searchClicked;
     private bool _requestSent;
     private bool _hostConfirmed;
@@ -75,6 +76,7 @@ internal sealed class GuestScriptBridge(
                 break;
             case "press":
                 var key = args[0].GetString()!;
+                if (key == "F2") _uidEntered = _searchClicked = false;
                 if (key is "F2" or "1" or "2" or "3" or "4" || key == "F" && _routeActive)
                     game.Press(key);
                 else throw new InvalidOperationException("团购脚本请求了超出动作范围的按键。");
@@ -89,11 +91,20 @@ internal sealed class GuestScriptBridge(
                     throw new InvalidOperationException("团购脚本请求了超出范围的点击。");
                 game.Click(960, 540);
                 break;
+            case "hasQuery":
+                if (_hostConfirmed || _lastQuery == null || _lastQuery != args[0].GetString()) return "false";
+                using (var query = Capture())
+                using (var screens = new GameScreens())
+                {
+                    _uidEntered = screens.MatchesQuery(game, query.Bgr, _lastQuery);
+                    return Encode(_uidEntered);
+                }
             case "text":
                 string uid = args[0].GetString()!;
                 if (_hostConfirmed || uid.Length is < 9 or > 10 || !uid.All(char.IsAsciiDigit))
                     throw new InvalidOperationException("团购脚本请求了无效的 UID 输入。");
                 game.InputText(uid);
+                _lastQuery = uid;
                 _uidEntered = true;
                 break;
             default: throw new InvalidOperationException("团购脚本请求了未支持的操作。");
@@ -138,6 +149,7 @@ internal sealed class GuestScriptBridge(
                 if (_currentSeat is < 2 or > 4)
                     throw new InvalidOperationException("尚未核实当前游戏内队伍编号。");
                 _hostConfirmed = true;
+                diagnostic("guest-joined");
                 break;
             case "verifyRoute":
                 await VerifyRouteAsync().ConfigureAwait(false);
@@ -306,16 +318,22 @@ internal sealed class GuestScriptBridge(
                 break;
             case GuestScriptAssets.Recognition + "search.png" when !_hostConfirmed && _uidEntered:
                 _searchClicked = true;
+                diagnostic("guest-search");
                 break;
             case GuestScriptAssets.Recognition + "requestEnter.png" when !_hostConfirmed && _searchClicked && y < 300:
                 _searchClicked = false;
-                _requestSent = true;
                 break;
             case GuestScriptAssets.LeaveTeam when _holding:
                 break;
             default: throw new InvalidOperationException("团购脚本请求了超出当前状态的界面点击。");
         }
+        ct.ThrowIfCancellationRequested();
         game.Click(x, y);
+        if (path == GuestScriptAssets.Recognition + "requestEnter.png")
+        {
+            diagnostic(_requestSent ? "guest-apply-again" : "guest-apply");
+            _requestSent = true;
+        }
     }
 
     private string[] ReadLines(Mat frame, Rect area)
@@ -438,6 +456,7 @@ internal sealed class GuestScriptBridge(
             log: noop,
             notification: noop,
             __seat: {
+              hasQuery: uid => sync("hasQuery", uid),
               requireGuest: async position => {
                 await run("guest", position);
                 sync("press", "F2");

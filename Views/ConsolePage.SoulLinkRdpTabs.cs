@@ -14,6 +14,7 @@ public partial class ConsolePage
     private sealed record NativeTab(string Key,UserRow Row,Account Account,SoulLinkNativeTarget? Target,ManualDevRdpPanel Surface)
     {
         internal bool BackgroundStartup { get; init; }
+        internal NativeAutomationLogin? Automation { get; init; }
         internal NativeTabLiveView? Live {get;set;}
         internal DevRdpRasterSize? Raster {get;set;}
         internal Task<NativeAuthorizationResult>? Preparation { get; set; }
@@ -249,7 +250,8 @@ public partial class ConsolePage
         }, System.Windows.Threading.DispatcherPriority.Normal, ct).Task.Unwrap();
 
     private async Task<string?> OpenNativeTabAsync(UserRow row,bool automatic=false,bool startupPrepared=false,
-        Func<bool>? scheduledLogin=null, Func<bool>? commandLogin=null)
+        Func<bool>? scheduledLogin=null, Func<bool>? commandLogin=null,
+        NativeAutomationLogin? automation=null, RdpSessionOperation.Session? expectedLogin=null)
     {
         if (RdpSessionOperation.IsDesktopExiting || _closedForNativeStartup || Dispatcher.HasShutdownStarted)
             return "应用正在退出。";
@@ -279,8 +281,10 @@ public partial class ConsolePage
         }
         if(_nativeTabs.TryGetValue(account.Id,out var opened))
         {
-            if(NativePictureOpenGuard.Reuse(automatic,
-                _normalDevRdpEnrollment==null || opened.ManualPreparing || opened.Live?.IsOpeningOrConnected==true,
+            bool busy = _normalDevRdpEnrollment==null || opened.ManualPreparing || opened.Live?.IsOpeningOrConnected==true;
+            // An explicit flow request can retry a failed tab, but must not focus or replace a live one.
+            if (automation != null && busy) return null;
+            if(automation == null && NativePictureOpenGuard.Reuse(automatic, busy,
                 ()=>{
                     ActivateNativeTab(row);
                     if(_normalDevRdpEnrollment==null)opened.Live?.RequestManualOpen();
@@ -303,6 +307,8 @@ public partial class ConsolePage
             }
         }
         bool verified=TryReadVerifiedTarget(account,target,automatic,out var managed,out var size);
+        if (expectedLogin != null && !verified)
+            return "无法在后台恢复原桌面。请从账号页手动打开画面。";
         bool scopedLogin=(scheduledLogin!=null || commandLogin!=null) && !verified && target is { LocalDelivery:true };
         if(automatic && ((!verified && !scopedLogin) || !AutoAllowed()))
         {
@@ -312,7 +318,11 @@ public partial class ConsolePage
         var surface=new ManualDevRdpPanel(_nativeTabProvider,null,true);
         surface.Bind(target,true);
         surface.SelectManual(true);
-        var tab=new NativeTab(account.Id,row,account,target,surface) { BackgroundStartup = startupPrepared };
+        var tab=new NativeTab(account.Id,row,account,target,surface)
+        {
+            BackgroundStartup = startupPrepared || automation != null,
+            Automation = automation
+        };
         if (module != null && (!ReferenceEquals(module, SoulLinkRdpModule.Active) ||
             (tab.ModuleConnection = module.RegisterConnection(() => RetireNativeTabAsync(tab))) == null))
             return "SoulLink RDP 原生组件不可用，请重新打开远程控制。";
@@ -346,7 +356,7 @@ public partial class ConsolePage
         if(verified && managed!=null)
         {
             if (!startupPrepared && (!automatic || AutoAllowed()))
-                LogRdpIntent(account, commandLogin != null ? "command" : scheduledLogin != null ? "schedule" :
+                LogRdpIntent(account, automation != null ? "automation" : commandLogin != null ? "command" : scheduledLogin != null ? "schedule" :
                     automatic ? "startup" : "manual", "submitted");
             bool RasterCurrent()=>StillOwns() && ConfiguredRaster(account)==size &&
                 (!scopedLogin || AutoAllowed());
@@ -374,7 +384,7 @@ public partial class ConsolePage
                 frontendOnly=>ReadAutomaticMaskStyle(account,frontendOnly),()=>account.RdpInitialRenderMode,
                 ()=>row.Console?.InputMode==SoulLink.Controls.ConsoleInputMode.FreeLook,
                 sessionId=>RelayClient.FindLiveForAccount(account, sessionId, out _),
-                FixtureStartupAuthority == null ? null : static (_, _, _) => new(null, NoLogin: true)),RasterCurrent);
+                FixtureStartupAuthority == null ? null : static (_, _, _) => new(null, NoLogin: true), expectedLogin),RasterCurrent);
             if (tab.Live is {} live)
             {
                 live.IsSelectedPicture = () => IsVisible && ViewPage.IsVisible && !_changingFullScreenLayout &&

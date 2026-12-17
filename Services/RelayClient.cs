@@ -68,6 +68,15 @@ namespace SoulLink.Services
         public string AgentInfo { get; private set; } = "";
         public int AgentPid { get; private set; }
         public bool BrokerBacked { get; private set; }
+        private bool _guarded;
+        private long _guardLogin;
+        private string _guardSid = "";
+
+        private Task<BrokerProtocol.Response> RetireGuardAsync() => BrokerProtocol.SendAsync(new()
+        {
+            Command = "unguard", SessionId = SessionId, LogonTime = _guardLogin,
+            OwnerSid = _guardSid, Nonce = DeploymentNonce
+        }, 4000);
         internal AgentDeliveryMode? DeliveryMode { get; private set; }
         internal string? DeliveryOwnerSid { get; private set; }
         internal long DeliverySessionLogon => DeliveryMode == AgentDeliveryMode.Manual ? _manualDeliveryLogon : _agentSessionLogon;
@@ -239,6 +248,18 @@ namespace SoulLink.Services
             catch { return false; }
         }
 
+        internal static RelayClient? ReadyFor(Account account, int sessionId)
+        {
+            var relay = FindLiveForAccount(account, sessionId, out _);
+            if (relay == null || relay.RetiringForEngineUpdate || !relay.IsDeliveryCommandAvailable()) return null;
+            var login = RdpSessionOperation.Inspect(sessionId, requireActualDisconnectedState: true);
+            var binding = new AgentReadiness.Binding(relay.DeliveryMode, relay.AccountId, relay.SessionId,
+                relay.DeliveryOwnerSid, relay.DeliverySessionLogon);
+            return login is { State: "Active" or "Disc" } &&
+                binding.Matches(new(App.Config.Settings.DeliveryMode, account.Id, login.Id, login.OwnerSid, login.LogonTime)) &&
+                ReferenceEquals(relay, FindLiveBySession(sessionId)) ? relay : null;
+        }
+
         internal bool IsDeliveryCommandAvailable()
         {
             int pid = DeliveryMode == AgentDeliveryMode.Manual ? _manualDeliveryPeer : AgentPid;
@@ -356,6 +377,14 @@ namespace SoulLink.Services
                 if (process.StartTime.ToUniversalTime() != _agentStartedUtc) return false;
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(6));
                 RetiringForEngineUpdate = true;
+                if (_guarded)
+                {
+                    var retired = await RetireGuardAsync().ConfigureAwait(false);
+                    if (!retired.Ok) return false;
+                    _pipe?.Dispose();
+                    await process.WaitForExitAsync(timeout.Token).ConfigureAwait(false);
+                    return true;
+                }
                 var exit = await SendAsync(new { Cmd = "exit" }, 3000, timeout.Token, StillOwned).ConfigureAwait(false);
                 if (exit?.Ok != true && !process.HasExited) return false;
                 // Older agents acknowledge exit and only leave the loop when this authenticated pipe closes.
@@ -459,6 +488,9 @@ namespace SoulLink.Services
             }
             var originalBrokerLogin = useBroker
                 ? RdpSessionOperation.Inspect(SessionId, requireActualDisconnectedState: true) : null;
+            if (useBroker && (originalBrokerLogin == null ||
+                originalBrokerLogin.OwnerSid != RdpSessionOperation.ResolveOwner(account.UserName)))
+                return (false, "无法核对本次 Windows 登录，已暂缓代理投送。");
             var originalLogin = originalBrokerLogin?.LogonTime ?? WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime;
             System.Security.Principal.SecurityIdentifier? expectedOwner = null;
             if (!useBroker)
@@ -472,7 +504,8 @@ namespace SoulLink.Services
                             .Translate(typeof(System.Security.Principal.SecurityIdentifier));
                 }
                 catch (System.Security.Principal.IdentityNotMappedException) { }
-                if (expectedOwner == null || originalLogin == null)
+                if (expectedOwner == null || originalLogin == null ||
+                    expectedOwner.Value != RdpSessionOperation.ResolveOwner(account.UserName))
                     return (false, "无法核对目标 Windows 账号与本次登录，已暂缓投送。");
             }
 
@@ -500,6 +533,7 @@ namespace SoulLink.Services
                 {
                     Command = "ensure", SessionId = SessionId, UserName = account.UserName,
                     PipeName = PipeName, Nonce = deploymentNonce,
+                    Guard = true, LogonTime = originalBrokerLogin!.LogonTime, OwnerSid = originalBrokerLogin.OwnerSid,
                     Env = CaptureEnv(account.Id)   // ★ 3.2.8 录制目录；3.3.5 网页直连端口/口令
                 }).ConfigureAwait(false);
                 launch = new SystemLauncher.Result
@@ -507,6 +541,9 @@ namespace SoulLink.Services
                     Ok = broker.Ok, Pid = broker.Pid, Message = broker.Message
                 };
                 BrokerBacked = broker.Ok;
+                _guarded = broker.Ok && broker.Guarded;
+                _guardLogin = originalBrokerLogin!.LogonTime;
+                _guardSid = originalBrokerLogin.OwnerSid;
                 brokerProgramRegistered = broker.ProgramLaunch;
                 if (!broker.Ok)
                     LogBus.Warn("Broker 拒绝了投送", "会话 " + SessionId + " · " + broker.Code + "：" + broker.Message);
@@ -541,6 +578,9 @@ namespace SoulLink.Services
                 return (false, "注入代理已启动（PID " + launch.Pid + "）但没有连回宿主管道。"
                     + "可能是目标会话不接受后台进程，或杀软拦截了命名管道。");
             string? verifiedBrokerPeerSid = null;
+            if (_guarded && (!eventConnected || _eventPipe == null ||
+                !BgiQueuePipe.GetNamedPipeClientProcessId(_eventPipe.SafePipeHandle, out uint eventPeer) ||
+                eventPeer != launch.Pid)) return (false, "守护代理事件通道身份校验失败。");
             if (BrokerBacked)
             {
                 string? rejected = VerifyAgentPipe(launch.Pid, out verifiedBrokerPeerSid);
@@ -567,7 +607,7 @@ namespace SoulLink.Services
                     var current = RdpSessionOperation.Inspect(SessionId, requireActualDisconnectedState: true);
                     bool? matches = MatchesBrokerDeliveryIdentity(SessionId, originalBrokerLogin, current,
                         RdpSessionOperation.ResolveOwner(account.UserName), verifiedBrokerPeerSid);
-                    if (matches == false)
+                    if (matches != true)
                         return (false, "管理员代理的 Windows 账号、会话或登录身份已变更。");
                     DeliveryOwnerSid = matches == true ? verifiedBrokerPeerSid : null;
                 }
@@ -833,6 +873,11 @@ namespace SoulLink.Services
                             LogBus.Warn("目标热键事件读取结束", ex.Message);
                             SoulLink.Controls.RdpConsole.Debug("事件管道读取异常 · 会话 " + SessionId + " · " + ex.Message);
                         }
+                    }
+                    finally
+                    {
+                        if (!_disposed && _commandHandshakeComplete && DeliveryMode != AgentDeliveryMode.Manual &&
+                            !IsDeliveryCommandAvailable()) MarkDisconnected();
                     }
                 });
                 return true;
@@ -1656,7 +1701,13 @@ namespace SoulLink.Services
                 });
             }
             _requests.Writer.TryComplete();
-            if (BrokerBacked && AgentPid > 0 && !RetiringForEngineUpdate)
+            // Disposing the UI connection must not kill a guard that a newer desktop has taken over.
+            if (_guarded && !RetiringForEngineUpdate && !RdpSessionOperation.IsDesktopExiting &&
+                (!App.Config.Settings.UseBrokerChannel || App.Config.Settings.ManualAgentMode ||
+                 !App.Config.Accounts.Exists(a => a.Id == AccountId && AccountScope.UsesLocalDelivery(a) &&
+                    AccountScope.IsAllowed(a, App.Config) && a.UserName == UserName)))
+                _ = RetireGuardAsync();
+            if (!_guarded && BrokerBacked && AgentPid > 0 && !RetiringForEngineUpdate)
             {
                 int pid = AgentPid, session = SessionId;
                 _ = System.Threading.Tasks.Task.Run(() =>

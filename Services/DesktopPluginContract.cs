@@ -31,6 +31,25 @@ public interface IDesktopDataSource : ISoulLinkDesktopPlugin
     byte[] Snapshot(string operation, string accountId);
 }
 
+/// <summary>受信任的桌面模块可按本机绑定启动已配置的子用户会话，不接触凭据。</summary>
+public interface IDesktopLocalSessionModule : ISoulLinkDesktopPlugin
+{
+    void BindLocalSessions(IDesktopLocalSessions host);
+}
+
+public interface IDesktopLocalSessions
+{
+    string ModuleDataDirectory { get; }
+    Task<DesktopLocalSessionTarget[]> GetTargetsAsync(CancellationToken ct);
+    /// <summary>仅连接本机子账号。授权回调在连接期间反复检查，须同步返回且不可阻塞 UI。</summary>
+    Task<DesktopLocalSessionResult> ConnectAsync(string accountId, string revision, Func<bool> authorized, CancellationToken ct);
+}
+
+public sealed record DesktopLocalSessionTarget(string Id, string Label, string Revision);
+/// <summary>Unknown 表示已交给桌面处理但未能确认，调用方必须保留防重记录。</summary>
+public enum DesktopLocalSessionOutcome { NotStarted, Connected, Unknown }
+public sealed record DesktopLocalSessionResult(DesktopLocalSessionOutcome Outcome, string Message);
+
 /// <summary>签名模块仅能启动自己发布包内的工作进程。管道与登录身份由宿主核验。</summary>
 public interface IDesktopWorkerModule : ISoulLinkDesktopPlugin
 {
@@ -94,6 +113,8 @@ public readonly record struct RdpGraphicsOption(string Key, string Label, string
 /// <summary>模块决定渲染顺序。宿主限制为当前操作内未尝试过的模式，并独立核验登录。</summary>
 public interface ISoulLinkRdpGraphicsPolicy
 {
+    /// <summary>首帧后仍允许同一次操作切换渲染器的时长。仅限已核实的图形故障，零沿用原行为。</summary>
+    TimeSpan StartupRecoveryWindow => TimeSpan.Zero;
     string CpuOptionName { get; }
     string CpuOptionDescription { get; }
     RdpRenderer NextRenderer(RdpRenderer current, RdpRenderer tried);

@@ -35,6 +35,13 @@ internal static class CoopGuestBgiPreparation
             (account.SessionId <= 0 || account.SessionId == id);
         if (FlowRunner.BindLocalSession(accountId, id, cfg, Allowed, out var owner) is not { } owns || !owns())
             return Block("无法核实小号会话归属或发车授权");
+        async Task<bool> ReadyAsync()
+        {
+            if (!await CoopAgentPreflight.ReadyAsync(accountId, id, owns, ct).ConfigureAwait(false) || !owns())
+                return Block("本地会话代理或发车授权未就绪，未执行占位");
+            return true;
+        }
+        if (!await ReadyAsync().ConfigureAwait(false)) return false;
         // The lightweight executor also works on machines without a BetterGI installation.
         if (!BgiTaskPreparer.HasRunningProcess(id)) return owns();
 
@@ -81,7 +88,7 @@ internal static class CoopGuestBgiPreparation
             if (BgiTaskPreparer.HasRunningProcess(id) || !BgiProcessProbe.Exited(process))
                 return Block("未确认本会话的 BetterGI 已退出，未接管游戏");
             Log("已确认本会话的 BetterGI 退出", stopped.Ok && stopped.StopMethod == "kill" ? "直接结束进程" : null);
-            return true;
+            return await ReadyAsync().ConfigureAwait(false);
         }
         finally { gate.Release(); }
     }

@@ -657,7 +657,10 @@ internal sealed partial class CoopWaitRoomControl
             try
             {
                 if (active.StoppedUntilNextStart(current) is { } start)
-                    _planHint.Text = $"本轮自动上线已暂停。下次 {start:HH:mm:ss} 恢复排程，期间可手动上线。";
+                    _planHint.Text = $"本轮自动上线已暂停。下次 {start:HH:mm:ss} 恢复排程，手动占位也需先完成单人狗粮。";
+                else if (active.RoleWindow(current) is { } window && window.RoleAt(DateTime.Now) == LocalRole.Alternate &&
+                    account != null && CoopSoloPrerequisite.WaitingReason(account.Id, DateTime.Now) is { } reason)
+                    _planHint.Text = reason;
             }
             catch (Exception ex) when (ex is System.IO.IOException or UnauthorizedAccessException or System.Text.Json.JsonException or System.IO.InvalidDataException)
             {

@@ -67,13 +67,35 @@ internal sealed class GameScreens : IDisposable
         ReviveButton = null;
         bool? hud = knownHud;
         bool World() => hud ??= _hud.Visible(frame);
-        return ScreenRules.Detect(
+        var screen = ScreenRules.Detect(
             (name, area, threshold) => name == "MainUI" ? World() : Has(frame, name, Convert(area), threshold),
             () => _map.Slider(frame) != null, () => door?.Observe(game, frame) is not null,
             area => string.Concat(game.ReadText(frame, Convert(area)).Select(word => word.Text)).Replace(" ", ""),
             () => !World() && (ReviveButton = Revival.Find(game, frame)) != null);
 
+        // F2 replaces the enterUID placeholder with the player's digits. Keep dialog,
+        // login and loading classifications ahead of this fallback.
+        if (screen == GameScreen.Unknown && IsSearchPanel(game, frame)) return GameScreen.Coop;
+        return screen;
+
         static Rect Convert(ScreenRules.Area area) => new(area.X, area.Y, area.Width, area.Height);
+    }
+
+    private static readonly Rect SearchField = new(90, 70, 1320, 102);
+    private static readonly Rect SearchButton = new(1450, 75, 350, 114);
+
+    internal bool MatchesQuery(IGameFrame game, Mat frame, string expected) =>
+        Has(frame, "search", SearchButton) && Detect(game, frame) == GameScreen.Coop &&
+        CompactText(game.ReadText(frame, SearchField)) == expected;
+
+    internal bool IsSearchPanel(IGameFrame game, Mat frame)
+    {
+        if (!Has(frame, "search", SearchButton)) return false;
+        var permission = new Rect(130, 989, 520, 60);
+        if (Has(frame, "enterUID", SearchField) || Has(frame, "确认后可加入", permission) ||
+            Has(frame, "直接加入", permission) || Has(frame, "不允许加入", permission)) return true;
+        var text = CompactText(game.ReadText(frame, SearchField));
+        return text.Length is 9 or 10 && text.All(char.IsAsciiDigit);
     }
 
     // Called only at a transition, never inside the movement loop.

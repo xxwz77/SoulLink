@@ -27,6 +27,9 @@ namespace SoulLink.Services
             public string Command { get; set; } = "health";
             public int SessionId { get; set; }
             public string UserName { get; set; } = "";
+            public bool Guard { get; set; }
+            public long LogonTime { get; set; }
+            public string OwnerSid { get; set; } = "";
             public string PipeName { get; set; } = "";
             public string Nonce { get; set; } = "";
             public int Pid { get; set; }
@@ -49,6 +52,7 @@ namespace SoulLink.Services
             public int SessionId { get; set; }
             public int Version { get; set; } = BrokerProtocol.Version;
             public bool ProgramLaunch { get; set; }
+            public bool Guarded { get; set; }
 
             /// <summary>
             /// 服务端**程序**版本（如 "2.11.0.0"）。
@@ -224,6 +228,8 @@ namespace SoulLink.Services
                 using var pipe = new NamedPipeClientStream(".", PipeName, PipeDirection.InOut,
                     PipeOptions.Asynchronous, TokenImpersonationLevel.Identification);
                 await pipe.ConnectAsync(timeoutMs, timeout.Token).ConfigureAwait(false);
+                if ((request.Guard || request.Command == "unguard") && !EngineComponentVersions.IsRunningBrokerPeer(pipe))
+                    return Fail("BROKER_IDENTITY", "守护服务身份核验失败。");
                 using var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true);
                 using var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
                 await writer.WriteLineAsync(JsonSerializer.Serialize(request).AsMemory(), timeout.Token).ConfigureAwait(false);

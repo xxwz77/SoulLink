@@ -719,9 +719,9 @@ namespace SoulLink.Views
             ManualPanel.Visibility = mode == AgentDeliveryMode.Manual ? Visibility.Visible : Visibility.Collapsed;
             DeliveryModeHint.Text = mode switch
             {
-                AgentDeliveryMode.WindowsService => "本机账号通过 Windows 服务投送，需要时按 Windows 提示授权。局域网账号在远端启动已配对的代理。",
+                AgentDeliveryMode.WindowsService => "更新服务和代理后，Windows 服务会在本次登录期间守护本机代理，异常退出时自动恢复。主程序关闭期间暂停远控，重新连接时核验身份。局域网账号仍使用远端配对代理。",
                 AgentDeliveryMode.Manual => "请在目标本机 Windows 会话运行 SoulLink.Agent.exe。局域网账号在远端启动已配对的代理。",
-                _ => "SoulLink 以管理员身份运行时，通过 SYSTEM 计划任务投送本机账号。局域网账号在远端启动已配对的代理。",
+                _ => "请保持 SoulLink 以管理员身份运行。主程序会通过 SYSTEM 计划任务投送本机代理，掉线后自动重试。退出主程序后停止守护。局域网账号仍使用远端配对代理。",
             };
             return mode;
         }

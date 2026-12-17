@@ -407,7 +407,7 @@ internal sealed partial class CoopPresenceAccess
              access.ReadSlot(selection)?.Online?.CommandId == release.EventId);
         private bool WindowAllowsGuestRequeue => access.RoleWindow(profile) is { } window &&
             LocalNow is var now && window.RoleAt(now) == LocalRole.Alternate &&
-            !access.RoleWindowManuallyStopped(profile, window, now);
+            !access.RoleWindowManuallyStopped(profile, window, now) && access.GuestWindowBlock(profile, now) == null;
         public bool IsMain => profile.Main && !WindowAllowsGuestRequeue;
         public CoopAlternateScheduleSettings Settings
         {

@@ -99,7 +99,8 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         Func<int>? bgiIdleSeconds=null,Func<bool,Models.RdpPauseMaskOptions?>? autoMaskStyle=null,
         Func<Models.RdpRenderMode>? initialPictureSetting=null, Func<bool>? freeLook=null,
         Func<int, RelayClient?>? findCaptureRelay=null,
-        Func<SoulLinkNativeTarget, RdpSessionOperation.Session?, RdpReconnectSession.Stage, RdpReconnectSession.Review>? inspectWindowsReconnect=null)
+        Func<SoulLinkNativeTarget, RdpSessionOperation.Session?, RdpReconnectSession.Stage, RdpReconnectSession.Review>? inspectWindowsReconnect=null,
+        RdpSessionOperation.Session? expectedLogin=null)
     {
         _current = current;
         _localDelivery = exact.LocalDelivery;
@@ -181,7 +182,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             if (_connectionBar.IsVisible)
                 _connectionBar.AlignToPicture(bounds, ActualWidth);
         };
-        _lifecycle.TryStart(intent);
+        _lifecycle.TryStart(intent, expectedLogin: expectedLogin);
         UpdateStatus();
         // A collapsed ContentControl can stay unmounted for the entire connection.
         // The session owns idle checks and capture leases, not the visual tree.

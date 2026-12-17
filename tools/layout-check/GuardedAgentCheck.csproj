@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="GuardedAgentCheck.cs" />
+    <Compile Include="../../Services/AgentReadiness.cs" />
+    <Compile Include="../../Services/BrokerGuard.cs" />
+    <Compile Include="../../Services/BgiQueuePipe.cs" />
+    <Compile Include="../../Relay/RelayAgent.Guard.cs" />
+  </ItemGroup>
+</Project>

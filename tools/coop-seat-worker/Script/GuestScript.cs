@@ -60,6 +60,45 @@ internal sealed class GuestScript : IDisposable
             fixture.Verify();
         }
         var rejectionSettings = BuildSettings("""{"p1UID":"100000001","p1Name":"TestHost"}""", 2);
+        // Advance just the test VM's clock on sleep, keeping the reviewed retry loop intact.
+        string simulated = """
+            const NativeDate = Date, originalSleep = sleep;
+            let simTime = 0;
+            globalThis.Date = class extends NativeDate {
+                constructor(...args) { super(...(args.length ? args : [simTime])); }
+                static now() { return simTime; }
+            };
+            globalThis.sleep = async ms => { simTime += ms; await originalSleep(ms); };
+            """ + "\n" + script;
+        using (var limit = new CancellationTokenSource(TimeSpan.FromSeconds(15)))
+        {
+            var retry = new GuestScriptVerification(assets, 2, admitAfter: 3);
+            await ExecuteAsync(simulated, rejectionSettings, retry.Sync, retry.Async, limit.Token).ConfigureAwait(false);
+            retry.Verify();
+            var expired = new GuestScriptVerification(assets, 2, admitAfter: int.MaxValue);
+            try
+            {
+                await ExecuteAsync(simulated, rejectionSettings, expired.Sync, expired.Async, limit.Token).ConfigureAwait(false);
+                throw new InvalidDataException("超时后未结束小号申请。");
+            }
+            catch (ScriptEngineException error) when (error.Message.Contains("未能加入指定世界") &&
+                expired.Attempts > 1 && !expired.HasRunRoute && expired.ElapsedMs is >= 600_000 and < 650_000) { }
+            using var canceled = CancellationTokenSource.CreateLinkedTokenSource(limit.Token);
+            var stopped = new GuestScriptVerification(assets, 2, admitAfter: 2);
+            async Task<string> CancelAfterFirst(string command, string json)
+            {
+                if (stopped.Attempts == 1) canceled.Cancel();
+                canceled.Token.ThrowIfCancellationRequested();
+                return await stopped.Async(command, json).ConfigureAwait(false);
+            }
+            try
+            {
+                await ExecuteAsync(simulated, rejectionSettings, stopped.Sync, CancelAfterFirst, canceled.Token).ConfigureAwait(false);
+                throw new InvalidDataException("取消后仍在申请。");
+            }
+            catch (OperationCanceledException) when (!limit.IsCancellationRequested && stopped.Attempts == 1 && !stopped.HasRunRoute) { }
+            Console.WriteLine($"Guest join retries: admitted on third; {expired.Attempts} attempts in {expired.ElapsedMs} simulated ms, no route; cancellation stopped after one.");
+        }
         var wrongHost = new GuestScriptVerification(assets, 2, wrongHost: true);
         var hostSign = new GuestScriptVerification(assets, 1);
         await VerifyRejectionAsync(wrongHost, () => wrongHost.HasReadHostCard,
@@ -172,6 +211,18 @@ internal sealed class GuestScript : IDisposable
         source = ReplaceOne(source, "            const enterSuccess = await autoEnter(autoEnterSettings);",
             "            const enterSuccess = await autoEnter(autoEnterSettings);\n" +
             "            if (!enterSuccess) throw new Error('未能加入指定世界');");
+        // Some F2 panels keep the previous query instead of restoring the empty-field template.
+        source = ReplaceOne(source,
+            "            if (!await findAndClick(enterUIDRo)) { await genshin.returnMainUi(); continue; }\n" +
+            "            await sleep(1000); inputText(enteringUID);",
+            "            if (await findAndClick(enterUIDRo)) { await sleep(1000); inputText(enteringUID); }\n" +
+            "            else if (!__seat.hasQuery(enteringUID)) { await genshin.returnMainUi(); continue; }");
+        // Keep the original F2 loop and its single deadline, including the time spent searching.
+        source = ReplaceOne(source, "    postClickDelay = 50) {", "    postClickDelay = 50, canClick = () => true) {");
+        source = ReplaceOne(source, "                            res.click();",
+            "                            if (!canClick()) return false;\n                            res.click();");
+        source = ReplaceOne(source, "findAndClick(requestEnterRo)",
+            "findAndClick(requestEnterRo, true, 3000, 50, 0, 50, 50, () => new Date() - start < totalTime)");
         source = ReplaceOne(source, "    if (groupNumBer === 1) {\n        log.info",
             "    await __seat.requireGuest(groupNumBer);\n    if (groupNumBer === 1) {\n        log.info");
         source = ReplaceOne(source, "            if (playerSign > 1) {\n                log.info",

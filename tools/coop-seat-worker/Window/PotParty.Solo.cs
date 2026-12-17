@@ -107,6 +107,8 @@ internal sealed partial class PotParty
     internal async Task LeaveAssignedHostAsync(string expectedHost, CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
+        using var screens = new GameScreens();
+        var recovery = new ScreenRecovery();
         (int? Player, Point? Leave, Point? Kick)? previous = null;
         bool opened = false;
         while (watch.Elapsed < CoopExitWait)
@@ -118,6 +120,17 @@ internal sealed partial class PotParty
                 ? (FindPlayerIndex(frame), null, null)
                 : (null, GameVision.Match(frame, _templates["leaveTeam"], CoopExitArea, UiThreshold),
                     GameVision.Match(frame, _templates["kickAll"], CoopExitArea, UiThreshold));
+            // A canceled join may still show UID results, without a leave button.
+            // Dismiss only a stable search screen. Still require two solo frames below.
+            if (frame != null && observed is (null, null, null) &&
+                screens.IsSearchPanel(_game, frame) && screens.Detect(_game, frame) == GameScreen.Coop)
+            {
+                recovery.ReturnIfStable(_game, GameScreen.Coop, ct);
+                previous = null;
+                await Task.Delay(320, ct);
+                continue;
+            }
+            recovery.InterruptObservation();
             if (observed is { } current && observed == previous)
             {
                 if (current.Player == 0) return;

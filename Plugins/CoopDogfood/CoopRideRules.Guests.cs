@@ -209,7 +209,7 @@ internal sealed partial class CoopRideRules
             ledger.ReadDueGuestRelease(selection, seat.RideId)?.EventId == receipt.EventId;
         try
         {
-            using var activity = CoopExecutorActivity.Observe(engine, ride.LocalAccountId, seat.SeatId, CoopExecutorActivity.Guest);
+            using var activity = CoopExecutorActivity.Observe(engine, ride.LocalAccountId, seat.SeatId, CoopExecutorActivity.Guest, releasing: true);
             await engine.ExecuteAsync(ride.LocalAccountId, PotRoutes.LeaveHost, ride.HostUid,
                 _ => { }, Current, ct).ConfigureAwait(false);
             LogRelease(seat, "已确认离开原车，准备复排");

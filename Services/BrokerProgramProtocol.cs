@@ -114,6 +114,19 @@ internal static class BrokerProgramProtocol
     [DllImport("advapi32.dll", SetLastError = true)]
     private static extern bool GetTokenInformation(SafeAccessTokenHandle token, int type, IntPtr data, int size, out int required);
 
+    internal sealed record GuardMessage(string Pipe, string Nonce, int HostPid, long HostStarted,
+        long LogonTime, System.Collections.Generic.Dictionary<string, string>? Settings);
+
+    internal static bool TrustedBroker(NamedPipeClientStream pipe)
+    {
+        if (!BgiQueuePipe.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint pid) || pid == 0) return false;
+        using var process = OpenProcess(0x1000, false, pid);
+        string installed = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles),
+            EngineDirectoryName, "SoulLink.exe");
+        return !process.IsInvalid && ProcessIdToSessionId(pid, out uint session) && session == 0 &&
+            IsLocalSystem(process) && MatchesProtectedImage(process, installed);
+    }
+
     private static bool IsLocalSystem(SafeProcessHandle process)
     {
         if (!OpenProcessToken(process, 0x0008, out var token)) return false; // TOKEN_QUERY

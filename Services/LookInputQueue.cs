@@ -22,7 +22,8 @@ namespace SoulLink.Services
         private long _buttonsSent, _movesSent;
 
         private const int MaxQueuedButtons = 64;
-        private readonly record struct Command(long Dx, long Dy, string? Button = null, bool Down = false, int Wheel = 0);
+        private readonly record struct Command(long Dx, long Dy, string? Button = null, bool Down = false, int Wheel = 0,
+            Relay.LookPointerTarget? LookTarget = null);
 
         public LookInputQueue(Func<SessionInput> input, Func<double> sensitivity, Action<string>? diagnostic = null,
             Task? previousCapture = null)
@@ -46,7 +47,9 @@ namespace SoulLink.Services
             }
         }
 
-        public void EnqueueButton(string button, bool down) => Enqueue(new Command(0, 0, button, down));
+        public void EnqueueButton(string button, bool down) => EnqueueButton(button, down, null);
+        internal void EnqueueButton(string button, bool down, Relay.LookPointerTarget? target) =>
+            Enqueue(new Command(0, 0, button, down, LookTarget: target));
         public void EnqueueWheel(int delta)
         {
             if (delta != 0) Enqueue(new Command(0, 0, Wheel: delta));
@@ -121,7 +124,7 @@ namespace SoulLink.Services
                             // 即使取消碰上正在写入的 down，最终也会补发释放。
                             if (command.Down) heldButtons.Add(button);
                             bool sent = await input.Relay.SendAsyncNoReply(
-                                new { Cmd = command.Down ? "down" : "up", Button = button },
+                                new { Cmd = command.Down ? "down" : "up", Button = button, command.LookTarget },
                                 cancellationToken: token).ConfigureAwait(false);
                             if (!command.Down && !sent && !token.IsCancellationRequested)
                                 sent = (await input.Relay.UpAsync(button).ConfigureAwait(false))?.Ok == true;

@@ -33,6 +33,8 @@ internal static class DesktopModuleEntries
         [DesktopPlugins.BgiJsRepositoryId] = new(DesktopModuleDestination.BgiJsRepository,
             "按会话订阅 BetterGI 脚本、自动更新和回退版本。获得上传权限后可发布 ZIP 或文件夹。",
             ["左侧栏 → 更新 → BGI JS 仓库"]),
+        [DesktopLocalSessions.HolderModuleId] = new(DesktopModuleDestination.Repository, null,
+            ["左侧栏 → 茶包小号启动器 → 配对房间、选择本机账号并保存动作"], OpensSettingsDirectly: true),
         [DesktopPlugins.BgiTaskEditId] = new(DesktopModuleDestination.Repository, null,
             ["左侧栏 → BGI 任务编辑 → 选择账号 → 一条龙、配置组或拾取名单", "网页 → BGI 任务编辑"],
             OpensSettingsDirectly: true),

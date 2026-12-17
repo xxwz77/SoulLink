@@ -139,6 +139,10 @@ namespace SoulLink.Services
             return null;
         }
 
+        internal static bool IsRunningBrokerPeer(NamedPipeClientStream pipe) =>
+            GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint peer) && peer > 0 &&
+            RunningBrokerProcessId() == peer;
+
         private static int RunningBrokerProcessId()
         {
             IntPtr manager = OpenSCManager(null, null, 1);

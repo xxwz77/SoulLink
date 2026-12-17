@@ -36,9 +36,28 @@ public partial class ConsolePage
         }
     }
 
-    internal Task<(bool ok, string msg)> RunRdpCommandAsync(Account account, RdpCommandOperation operation, Func<bool> authorize)
+    internal Task<(bool ok, string msg)> RunAutomationSessionOpAsync(Account account, FlowRunner.SessionOpKind kind,
+        int waitSeconds, Func<bool> authorize) =>
+        Dispatcher.InvokeAsync(() =>
+        {
+            if (!RdpSessionOperation.IsAuthorized(authorize) || !App.Config.Accounts.Contains(account))
+                return Task.FromResult((false, "自动化或目标账号已更改。"));
+            if (account.RdpBackend != RdpClientBackend.SoulLink ||
+                kind is not (FlowRunner.SessionOpKind.Login or FlowRunner.SessionOpKind.Reconnect))
+                return RunSessionOpAsync(account.UserName, kind, waitSeconds, authorize: authorize);
+
+            var request = new NativeAutomationLogin(kind == FlowRunner.SessionOpKind.Reconnect, waitSeconds, authorize);
+            return request.RunAsync(() => RunLocalRdpOperationAsync(account, RdpCommandOperation.Connect, request.Current, request),
+                ok => LogRdpIntent(account, "automation", ok ? "connected" : "unconfirmed"));
+        }).Task.Unwrap();
+
+    internal Task<(bool ok, string msg)> RunRdpCommandAsync(Account account, RdpCommandOperation operation, Func<bool> authorize) =>
+        RunLocalRdpOperationAsync(account, operation, authorize, null);
+
+    private Task<(bool ok, string msg)> RunLocalRdpOperationAsync(Account account, RdpCommandOperation operation,
+        Func<bool> authorize, NativeAutomationLogin? automation)
     {
-        RebuildUserList();
+        if (automation == null || !_rows.Exists(item => ReferenceEquals(item.Account, account))) RebuildUserList();
         var row = _rows.Find(item => ReferenceEquals(item.Account, account));
         if (row == null) return Task.FromResult((false, "找不到目标 RDP 账号。"));
 
@@ -62,6 +81,16 @@ public partial class ConsolePage
             if (!Allowed()) return (false, "会话授权或目标配置已变更。");
             var (session, error) = Find();
             if (error != null) return (false, error);
+
+            if (automation != null)
+            {
+                // A login node never takes over a live desktop or changes command/startup preferences.
+                bool matching = session != null && _nativeTabs.TryGetValue(target.Id, out var existing) &&
+                    OwnsNativeTab(existing) && existing.Live?.ReadNativeLogoffOwner() is { } owner &&
+                    RdpReconnectSession.SameLogin(owner.Windows, session);
+                if (automation.CheckExisting(session, matching) is { } done) return done;
+                return await ConnectCommandViewAsync(row, Allowed, session, () => Find(), automation);
+            }
 
             bool alreadyBlocked = !_rdpCommandAutoBlocks.TryAdd(target.Id, 0);
             bool keepBlocked = alreadyBlocked;
@@ -148,13 +177,15 @@ public partial class ConsolePage
     }
 
     private async Task<(bool ok, string msg)> ConnectCommandViewAsync(UserRow row, Func<bool> allowed,
-        RdpSessionOperation.Session? session, Func<(RdpSessionOperation.Session? session, string? error)> find)
+        RdpSessionOperation.Session? session, Func<(RdpSessionOperation.Session? session, string? error)> find,
+        NativeAutomationLogin? automation = null)
     {
-        bool ConfirmConnectedLogin()
+        bool ConfirmConnectedLogin(NativeTabLiveView? picture = null)
         {
             var result = find();
             return result.error == null && result.session is { State: "Active" } active && allowed() &&
-                (session == null || (active.Id, active.OwnerSid, active.LogonTime) == (session.Id, session.OwnerSid, session.LogonTime));
+                (session == null || RdpReconnectSession.SameLogin(active, session)) &&
+                (automation == null || picture?.ReadNativeLogoffOwner() is { } owner && RdpReconnectSession.SameLogin(owner.Windows, active));
         }
 
         if (await CheckCommandBackendAsync(row, allowed) is { } problem) return (false, problem);
@@ -169,18 +200,24 @@ public partial class ConsolePage
         var previous = _nativeTabs.GetValueOrDefault(row.Account.Id);
         bool committed = false;
         long deadline = Environment.TickCount64 + 35000;
-        bool Current() => allowed() && (committed || Environment.TickCount64 < deadline);
-        await OpenNativeTabAsync(row, automatic: true, commandLogin: Current);
+        bool Current() => allowed() && (automation != null || committed || Environment.TickCount64 < deadline);
+        automation?.BeginOpening();
+        var problemOpening = await OpenNativeTabAsync(row, automatic: true, commandLogin: Current,
+            automation: automation, expectedLogin: automation == null ? null : session);
         var tab = _nativeTabs.GetValueOrDefault(row.Account.Id);
+        bool CreatedHere() => tab != null && !ReferenceEquals(tab, previous) &&
+            (automation == null ? OwnsNativeTab(tab) : ReferenceEquals(tab.Automation, automation) &&
+                ReferenceEquals(_nativeTabs.GetValueOrDefault(tab.Key), tab));
         if (tab?.Live is not { } view)
         {
-            if (tab != null && !ReferenceEquals(tab, previous)) await CloseCommandViewAsync(row);
-            return (false, "SoulLink RDP 无法使用此账号的已保存连接配置。请检查模块、凭据、监听器和画面尺寸。");
+            if (CreatedHere()) await CloseCommandViewAsync(row);
+            return (false, problemOpening ?? "SoulLink RDP 无法使用此账号的已保存连接配置。请检查模块、凭据、监听器和画面尺寸。");
         }
 
+        if (automation != null && OwnsNativeTab(tab) && view.IsOpeningOrConnected) automation.Submitted();
         while (Current() && OwnsNativeTab(tab))
         {
-            if (view.ReadPictureStatus().Ready && ConfirmConnectedLogin())
+            if (view.ReadPictureStatus().Ready && ConfirmConnectedLogin(view))
             {
                 committed = true;
                 return (true, "SoulLink RDP 已连接。");
@@ -191,6 +228,7 @@ public partial class ConsolePage
         var status = view.ReadStatus();
         string message = status.State switch
         {
+            NativeTabState.ReconnectBlocked when status.ReconnectRefusal != null => status.ReconnectRefusal,
             NativeTabState.PeerRejected => "无法核验 RDP 对端。",
             _ when NativeRdpInitialNegotiation.ReadMessage(status.State) is { } negotiation => negotiation,
             NativeTabState.AuthenticationRejected => "保存的凭据未通过。",
@@ -198,7 +236,7 @@ public partial class ConsolePage
             NativeTabState.GraphicsCandidateUnavailable => "当前图形模式不可用。",
             _ => "未确认画面和对应的 Windows 登录。"
         };
-        if (!ReferenceEquals(tab, previous) && OwnsNativeTab(tab)) await CloseCommandViewAsync(row);
+        if (CreatedHere()) await CloseCommandViewAsync(row);
         return (false, "SoulLink RDP 连接未确认。" + message);
     }
 

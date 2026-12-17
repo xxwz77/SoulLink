@@ -21,10 +21,17 @@ public sealed partial class GameAutomation
     private sealed class TestWorker : IDesktopSessionWorker
     {
         public bool ExperimentalEnabled => false;
+        public Action? BeforeRecheck { get; set; }
         public TaskCompletionSource Busy { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public async Task RunAsync(string id, Func<bool> authorized, Func<Stream, CancellationToken, Task> communicate, CancellationToken ct)
         {
             Check(authorized());
+            if (BeforeRecheck is { } revoke)
+            {
+                revoke();
+                Check(!authorized());
+                throw new OperationCanceledException();
+            }
             Busy.TrySetResult();
             await Task.Delay(Timeout.Infinite, ct);
         }
@@ -59,6 +66,15 @@ public sealed partial class GameAutomation
             catch (UnauthorizedAccessException) { }
         }
         var job = new Job("", 0, "", "", "", [], "万叶", ["07"], null);
+        var guest = job with { Seat = 2 };
+        Check(GuestDispatch.Accepts(GuestDispatch.V2, guest) &&
+            plugin.GetService(typeof(Func<string, bool>)) is Func<string, bool> offers && offers(GuestDispatch.V2));
+        bool current = true;
+        binding.BeforeRecheck = () => current = false;
+        var revoked = plugin.RunAsync("one", guest, null, _ => throw new InvalidDataException(), () => current, default);
+        Check(!current && revoked.IsCanceled);
+        binding.BeforeRecheck = null;
+        Console.WriteLine("Guest V2 authorization revocation canceled the job without a guest event.");
         using var stop = new CancellationTokenSource();
         Task StartTask() => plugin.RunAsync("one", job, null, _ => { }, () => true, stop.Token);
         var work = plugin.ExecuteAsync("one", Job.EnsureWorld, "", _ => { }, () => true, stop.Token);

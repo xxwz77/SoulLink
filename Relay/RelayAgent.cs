@@ -22,7 +22,7 @@ namespace SoulLink.Relay
     /// 宿主通过 SYSTEM 计划任务把它投进目标会话（免安装），它连回宿主的命名管道收指令。
     /// 本程序就是 SoulLink.exe 自己，用 --relay 进入此模式，不需要额外打包。
     /// </summary>
-    internal static class RelayAgent
+    internal static partial class RelayAgent
     {
         private static string? _deploymentNonce;
 
@@ -563,7 +563,7 @@ namespace SoulLink.Relay
         private static RelayHotkeyReceiver? _hotkeys;
         private static NamedPipeClientStream? _eventPipe;
         private static StreamWriter? _eventWriter;
-        private static readonly System.Collections.Concurrent.BlockingCollection<RelayEvent> AgentEvents
+        private static System.Collections.Concurrent.BlockingCollection<RelayEvent> AgentEvents
             = new(128);
         private static Task? _eventSender;
         private static int _pendingWindowObservations;
@@ -750,6 +750,7 @@ namespace SoulLink.Relay
             ///   拆成 move + click 要等两个 RTT（实测每次 45~64ms，双击就 200ms+）。
             /// </summary>
             public int Move { get; set; }
+            public LookPointerTarget? LookTarget { get; set; }
 
             /// <summary>
             /// true = 单向指令：代理执行后**不回写一行回复**，宿主也不等待。
@@ -835,7 +836,6 @@ namespace SoulLink.Relay
         {
             string pipeName = args.Length > 1 ? args[1] : "SoulLink.Relay";
             _deploymentNonce = Services.BrokerArguments.NonceFromArgs(args);
-            _deploymentNonce = Services.BrokerArguments.NonceFromArgs(args);
 
             try { SetProcessDPIAware(); } catch { }
             if (args.Any(a => a == "--require-elevated"))
@@ -843,6 +843,12 @@ namespace SoulLink.Relay
                 string? failure = AgentSecurity.Validate(Process.GetCurrentProcess().SessionId,
                     Services.BrokerArguments.NonceFromArgs(args));
                 if (failure != null) { Log("拒绝启动：" + failure); return 5; }
+            }
+
+            if (args.Contains("--guard-v1"))
+            {
+                if (!args.Contains("--require-elevated")) return 5;
+                return RunGuardAsync(pipeName, _deploymentNonce!).GetAwaiter().GetResult();
             }
 
             Log("relay 启动 pid=" + Process.GetCurrentProcess().Id + " pipe=" + pipeName
@@ -1151,7 +1157,7 @@ namespace SoulLink.Relay
             relayLifetime.Cancel();
             ReleaseAllMouseButtons();
             ReleaseAllKeys();
-            Log("宿主断开，释放鼠标/键盘并退出");
+            Log("宿主断开，已释放鼠标和键盘");
         }
 
         private static Response Fail(string message) => new Response { Ok = false, Message = message };
@@ -1220,6 +1226,15 @@ namespace SoulLink.Relay
         private static readonly object _shotGate = new();
 
         // ── 指令实现 ─────────────────────────────────────────────────────────
+
+        private static bool AlignLookPointer(Request req)
+        {
+            if (req.WebInput || req.LookTarget is not { } target) return true;
+            var cursor = new BitBltCapture.CURSORINFO { cbSize = Marshal.SizeOf<BitBltCapture.CURSORINFO>() };
+            if (!BitBltCapture.GetCursorInfo(ref cursor)) return true;
+            return target.Align((cursor.flags & BitBltCapture.CURSOR_SHOWING) != 0,
+                GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN), SetCursorPos);
+        }
 
         internal static Response Execute(Request req)
         {
@@ -1356,11 +1371,13 @@ namespace SoulLink.Relay
                 //   让 up 的最终落点与松手位置一致（Move 由 AgentWebServer 对带坐标的 down/up 置 1）。
                 case "down":
                     if (req.Move != 0) SetCursorPos(req.X, req.Y);
+                    else if (!AlignLookPointer(req)) return Fail("自由视角点击位置已失效");
                     MouseButton(req.Button, true);
                     return new Response { Ok = true, Message = (req.Button ?? "left") + " 按下" };
 
                 case "up":
                     if (req.Move != 0) SetCursorPos(req.X, req.Y);
+                    else AlignLookPointer(req); // Always release, even across a resolution change.
                     MouseButton(req.Button, false);
                     return new Response { Ok = true, Message = (req.Button ?? "left") + " 抬起" };
 

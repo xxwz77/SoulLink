@@ -46,8 +46,10 @@ namespace SoulLink.Services
             private readonly SemaphoreSlim _gate = new(1, 1);
             private readonly System.Collections.Concurrent.ConcurrentDictionary<int, int> _agents = new();
             private readonly BrokerProgramServer _programs = new();
+            private readonly BrokerGuard _guard;
+            public Worker() => _guard = new BrokerGuard(_programs);
             protected override Task ExecuteAsync(CancellationToken ct)
-                => Task.WhenAll(ListenLegacyAsync(ct), _programs.ListenAsync(ct));
+                => Task.WhenAll(ListenLegacyAsync(ct), _programs.ListenAsync(ct), _guard.RunAsync(ct));
 
             private async Task ListenLegacyAsync(CancellationToken ct)
             {
@@ -99,7 +101,9 @@ namespace SoulLink.Services
                         var reader = new StreamReader(pipe, new UTF8Encoding(false), false, 4096, true);
                         var writer = new StreamWriter(pipe, new UTF8Encoding(false), 4096, true) { AutoFlush = true };
                         Trace("READ_BEGIN", "waiting request line");
-                        string? line = await Task.Run(() => reader.ReadLine(), ct).ConfigureAwait(false);
+                        using var readLimit = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        readLimit.CancelAfter(5000);
+                        string? line = await reader.ReadLineAsync(readLimit.Token).ConfigureAwait(false);
                         Trace("READ_DONE", "request bytes=" + (line?.Length ?? 0));
                         var request = JsonSerializer.Deserialize<BrokerProtocol.Request>(line ?? "");
                         int clientPid = 0;
@@ -140,6 +144,13 @@ namespace SoulLink.Services
                                 Trace("OUTDATED", "service " + selfVersion
                                     + " < min " + BrokerProtocol.MinimumServiceVersion);
                         }
+                        else if (request.Command == "unguard" || request.Command == "ensure" && request.Guard &&
+                            (EngineComponentVersions.Read(BrokerInstall.AgentExe, EngineComponentVersions.AgentFile) >= new Version(1, 0, 45)))
+                        {
+                            response = await _guard.HandleAsync(request, clientPid, ct).ConfigureAwait(false);
+                        }
+                        else if (request.Command == "ensure" && _guard.Owns(request.SessionId))
+                            response = BrokerProtocol.Fail("GUARD_BUSY", "该登录已有守护代理，不能重复投送。");
                         else if (request.Command == "stop")
                         {
                             InputTrace.Write("BROKER_STOP_RECV", "收到 stop 请求 会话=" + request.SessionId

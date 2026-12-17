@@ -22,7 +22,7 @@
     <NoWarn>$(NoWarn);CA1416;CS8618;CS1591;CS0649;CS8632</NoWarn>
     <DefineConstants>$(DefineConstants);SOULLINK_BROKER</DefineConstants>
     <!-- Windows Broker 有独立版本，仅在该组件变更时递增。 -->
-    <Version>3.3.45</Version>
+    <Version>3.3.46</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink Broker 服务</AssemblyTitle>
@@ -38,6 +38,7 @@
     <Compile Include="../Services/ApplicationLog.cs" Link="Services/ApplicationLog.cs" />
     <Compile Include="../Services/InputTrace.cs" Link="Services/InputTrace.cs" />
     <Compile Include="../Services/SystemLauncher.cs" Link="Services/SystemLauncher.cs" />
+    <Compile Include="../Services/BrokerGuard.cs" Link="Services/BrokerGuard.cs" />
     <Compile Include="../Services/BrokerService.cs" Link="Services/BrokerService.cs" />
     <Compile Include="../Services/BrokerProtocol.cs" Link="Services/BrokerProtocol.cs" />
     <Compile Include="../Services/BrokerProgramProtocol.cs" Link="Services/BrokerProgramProtocol.cs" />

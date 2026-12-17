@@ -10,6 +10,7 @@ internal static class CoopExecutorActivity
     internal const string Guest = ExecutionDiagnostics.Guest;
     internal const string Solo = ExecutionDiagnostics.Solo;
     internal const string Pots = ExecutionDiagnostics.Pots;
+    internal const string ReleaseAction = "轻量执行器 · 退队核验";
     internal const string GuestAction = "轻量执行器 · 正式占位";
     internal const string LegacySoloAction = "轻量执行器 · 单人调试";
     internal const string SeatDebugAction = "轻量执行器 · 占位调试";
@@ -32,7 +33,7 @@ internal static class CoopExecutorActivity
         return filter switch
         {
             1 => action.StartsWith("发车", StringComparison.Ordinal),
-            2 => action is SeatDebugAction or GuestAction,
+            2 => action is SeatDebugAction or GuestAction or ReleaseAction,
             3 => false,
             _ => true
         };
@@ -46,9 +47,9 @@ internal static class CoopExecutorActivity
     }
 
     internal static Observation Observe(IDesktopTaskModule? engine, string accountId, Guid? role, string task,
-        bool testGuest = false)
+        bool testGuest = false, bool releasing = false)
     {
-        string action = ActionFor(task, testGuest);
+        string action = releasing ? ReleaseAction : ActionFor(task, testGuest);
         long started = System.Diagnostics.Stopwatch.GetTimestamp();
         if ((engine as IServiceProvider)?.GetService(typeof(ObserveExecutionV1)) is ObserveExecutionV1 register)
             return new(register(accountId, task, (result, reason) =>

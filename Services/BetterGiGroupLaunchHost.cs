@@ -91,6 +91,18 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                 var owns = FlowRunner.BindLocalSession(accountId, session.Id, cfg, Current, out string sid);
                 if (owns == null || !owns()) return Fail("无法核实目标会话的 Windows 用户或当前控制权。");
 
+#if !COOP_STANDALONE_CLIENT
+                Task<bool> CheckAgentAsync() =>
+#if COOP_DOGFOOD_MODULE
+                    SoulLink.Plugins.CoopDogfood.CoopAgentPreflight.ReadyAsync(accountId, session.Id, owns, ct);
+#else
+                    ModuleMessaging.EnsureSessionAgentAsync(accountId, session.Id, owns, ct);
+#endif
+                phase = "agent_preflight";
+                onProgress("agent_preflight", session.Id);
+                if (!await CheckAgentAsync().ConfigureAwait(false) || !owns())
+                    return Fail("未能确认本地会话代理或发车授权，未启动 BetterGI。");
+#endif
                 phase = "configuration_group";
                 string root = Path.GetDirectoryName(fullExe)!;
                 if (CoopRideLaunch.GroupFile(root, groupName) is not { } file)
@@ -185,6 +197,12 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                         return Fail("关闭原神期间，配置组或会话已变化。");
                 }
 
+#if !COOP_STANDALONE_CLIENT
+                phase = "agent_recheck";
+                if (!await CheckAgentAsync().ConfigureAwait(false) || !CanWrite() ||
+                    !File.ReadAllBytes(file).AsSpan().SequenceEqual(updated))
+                    return Fail("发车前会话代理、授权或配置组复核未通过，未启动 BetterGI。");
+#endif
                 phase = "launch_receipt";
                 began = elapsed.ElapsedMilliseconds;
 #if COOP_DOGFOOD_MODULE

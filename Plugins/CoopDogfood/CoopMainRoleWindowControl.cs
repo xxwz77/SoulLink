@@ -17,7 +17,7 @@ internal sealed class CoopMainRoleWindowControl : StackPanel
     private readonly CoopLaunchSettings _settings;
     private readonly ComboBox _mode = new()
     {
-        MinWidth = 180, ItemsSource = new[] { "按单机结果上线", "先占位，定时转房主" }, SelectedIndex = 0
+        MinWidth = 260, ItemsSource = new[] { "按单机结果上线", "单人狗粮完成后占位，定时转房主" }, SelectedIndex = 0
     };
     private readonly TextBox _start = new() { Width = 115, MaxLength = 8 };
     private readonly TextBox _switch = new() { Width = 115, MaxLength = 8 };
@@ -33,11 +33,11 @@ internal sealed class CoopMainRoleWindowControl : StackPanel
         Visibility = Visibility.Collapsed;
         Margin = new(0, 8, 0, 10);
         Children.Add(Field("大号排程模式", _mode));
-        _clockFields.Children.Add(Field("每天作为占位号上线时间", _start));
+        _clockFields.Children.Add(Field("每日最早占位时间", _start));
         _clockFields.Children.Add(Field("切换为房主时间", _switch));
         var hint = new TextBlock
         {
-            Text = "按本机时间先占位，再转房主。在车上时等席位释放后再切换。错过占位时段或手动下线后，等下一轮再自动上线。",
+            Text = "到达最早占位时间后，须等本账号完成当日单人狗粮才会以小号上线。完成记录每天 04:00 刷新，收尾 A、B 均有效。到切换时间仍未占位，本轮跳过。已在车上时，等席位释放后再转房主。手动下线后，下一轮恢复自动上线。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new(0, 2, 0, 6)
         };
@@ -89,12 +89,12 @@ internal sealed class CoopMainRoleWindowControl : StackPanel
             }
             if (!PlcSchedule.TryReadClock(_start.Text, out var start) || !PlcSchedule.TryReadClock(_switch.Text, out var change))
             {
-                _status.Text = "上线时间和切换时间请填写 HH:mm 或 HH:mm:ss。";
+                _status.Text = "最早占位时间和切换时间请填写 HH:mm 或 HH:mm:ss。";
                 return;
             }
             if (start == change)
             {
-                _status.Text = "上线时间和切换时间必须不同。";
+                _status.Text = "最早占位时间和切换时间必须不同。";
                 return;
             }
             window = new(TimeOnly.FromTimeSpan(start), TimeOnly.FromTimeSpan(change));
@@ -107,7 +107,7 @@ internal sealed class CoopMainRoleWindowControl : StackPanel
                 _status.Text = "原自动化正在执行，请稍后再保存。";
                 return;
             }
-            _status.Text = window == null ? "已恢复按单机结果上线。" : "已保存先占位、定时转房主。";
+            _status.Text = window == null ? "已恢复按单机结果上线。" : "已保存。到点且单人狗粮完成后才会占位。";
             Saved?.Invoke();
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)

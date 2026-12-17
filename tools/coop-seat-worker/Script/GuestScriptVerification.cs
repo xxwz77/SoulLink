@@ -2,7 +2,7 @@ using System.Text.Json;
 
 namespace SoulLink.CoopSeat;
 
-internal sealed class GuestScriptVerification(GuestScriptAssets assets, int actual, bool wrongHost = false)
+internal sealed class GuestScriptVerification(GuestScriptAssets assets, int actual, bool wrongHost = false, int admitAfter = 1)
 {
     private readonly HashSet<string> _checkedImages = new(StringComparer.Ordinal);
     private readonly Dictionary<int, View> _frames = [];
@@ -10,6 +10,9 @@ internal sealed class GuestScriptVerification(GuestScriptAssets assets, int actu
     private int _nextFrame;
     private int _routes;
     private int _statues;
+    private int _searches;
+    internal int Attempts { get; private set; }
+    internal int ElapsedMs { get; private set; }
     private bool _hostConfirmed;
     private bool _verifiedRoute;
     private bool _holding;
@@ -53,7 +56,8 @@ internal sealed class GuestScriptVerification(GuestScriptAssets assets, int actu
                     "0P" => scene == View.Solo,
                     "1P" or "2P" or "3P" or "4P" => scene == View.Guest && name == $"{actual}P",
                     "leaveTeam" => scene == View.Coop,
-                    "enterUID" or "search" => scene == View.Search,
+                    "enterUID" => scene == View.Search && Attempts != 1,
+                    "search" => scene == View.Search,
                     "requestEnter" => scene == View.Search && args[2].ValueKind == JsonValueKind.Null,
                     _ => false
                 };
@@ -65,10 +69,19 @@ internal sealed class GuestScriptVerification(GuestScriptAssets assets, int actu
                 _foundHostByUid = true;
                 return Encode(wrongHost ? new[] { "TestHost", "UID:100000009" } : new[] { "UID:100000001" });
             case "hit":
-                if (args[1].GetInt32() == 1) _view = View.Guest;
+                if (args[1].GetInt32() == 1)
+                {
+                    if (_view != View.Search || _searches != Attempts + 1) throw Unhandled(command);
+                    if (++Attempts == admitAfter) _view = View.Guest;
+                }
                 break;
+            case "hasQuery":
+                if (_view != View.Search || Attempts != 1 || args[0].GetString() != "100000001") throw Unhandled(command);
+                _searches++;
+                return "true";
             case "text":
-                if (args[0].GetString() != "100000001") throw Unhandled(command);
+                if (_view != View.Search || args[0].GetString() != "100000001") throw Unhandled(command);
+                _searches++;
                 break;
             case "move": break;
             default: throw Unhandled(command);
@@ -84,6 +97,7 @@ internal sealed class GuestScriptVerification(GuestScriptAssets assets, int actu
         switch (command)
         {
             case "wait":
+                ElapsedMs += args[0].GetInt32();
                 if (_holding && args[0].GetInt32() == 15_000) throw Unhandled(command);
                 break;
             case "main":
@@ -126,7 +140,7 @@ internal sealed class GuestScriptVerification(GuestScriptAssets assets, int actu
 
     internal void Verify()
     {
-        if (!_left || _checks != 2 || _statues != 2 || _frames.Count != 0)
+        if (Attempts != admitAfter || !_left || _checks != 2 || _statues != 2 || _frames.Count != 0)
             throw new InvalidOperationException("团购脚本离线验证未完成入队、占位、离队及回归神像。");
     }
 

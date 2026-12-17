@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="CoopMainRoleManualStopCheck.cs" />
+    <Compile Include="../../Plugins/CoopDogfood/CoopSoloPrerequisite.cs" />
     <Compile Include="../../Services/CoopMainRoleManualStops.cs" />
     <Compile Include="../../Services/ICoopRideRules.cs" />
     <Compile Include="../../Views/CoopPresenceAccess.Standby.cs" />

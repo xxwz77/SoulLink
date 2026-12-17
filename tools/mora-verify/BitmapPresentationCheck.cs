@@ -7,6 +7,7 @@ using System.Text.Json;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Media.Imaging;
+using SoulLink.Plugins;
 using SoulLink.Rdp.ViewerProof;
 using SoulLink.Services;
 
@@ -68,6 +69,7 @@ internal static class BitmapPresentationCheck
                 TestMotionWithFixedOverlay();
                 TestPartialFirstBand();
                 TestMissingBands();
+                TestRdpModuleRecovery();
                 TestCpuGfx();
                 TestNativeGpuSelection();
                 TestNativeGpuFaultIsolation();
@@ -261,6 +263,40 @@ internal static class BitmapPresentationCheck
             A3TabGraphicsDiagnostic.ResetSavedGpuFault(target.AccountId);
             A3TabGraphicsDiagnostic.ResetSavedGpuFault(other.Target.AccountId);
         }
+    }
+
+    private static void TestRdpModuleRecovery()
+    {
+        var module = new SoulLinkRdpPlugin();
+        ISoulLinkRdpGraphicsPolicy policy = module;
+        Check(policy.StartupRecoveryWindow == TimeSpan.FromSeconds(3), "RDP startup grace");
+        var tried = RdpRenderer.Gpu;
+        foreach (var mode in new[] { RdpRenderer.CpuGfx, RdpRenderer.Bitmap })
+        {
+            Check(policy.NextRenderer(tried == RdpRenderer.Gpu ? RdpRenderer.Gpu : RdpRenderer.CpuGfx, tried) == mode,
+                "RDP renderer order changed");
+            tried |= mode;
+        }
+        Check(policy.NextRenderer(RdpRenderer.Bitmap, tried) == RdpRenderer.None, "RDP fallback loop");
+        // Exercise the managed update guard without opening any desktop or native library.
+        module.BindVerifiedPackage(AppContext.BaseDirectory);
+        module.Start();
+        int retired = 0;
+        Task Retire() { retired++; return Task.CompletedTask; }
+        using var first = module.RegisterConnection(Retire);
+        using var second = module.RegisterConnection(Retire);
+        Check(first != null && second != null && !module.TrySuspendForUpdate(), "busy update guard");
+        first.Dispose();
+        Check(!module.TrySuspendForUpdate(), "another desktop is still connected");
+        second.Dispose();
+        Check(module.TrySuspendForUpdate() && module.RegisterConnection(Retire) == null && retired == 0,
+            "module must quiesce without terminating connections");
+        module.ResumeAfterFailedUpdate();
+        using var restored = module.RegisterConnection(Retire);
+        Check(restored != null && retired == 0, "failed update did not restore the previous module");
+        restored.Dispose();
+        module.StopAsync().GetAwaiter().GetResult();
+        Console.WriteLine("PASS: renderer order, busy module guard and failed update recovery");
     }
 
     private static void TestCpuGfx()

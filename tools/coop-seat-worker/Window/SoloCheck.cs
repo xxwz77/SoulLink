@@ -54,6 +54,13 @@ internal sealed class SoloCheck : IGameWindow
 
         async Task VerifyAssignedExitAsync()
         {
+            game.prompt = "";
+            foreach (var state in new[] { "search-result", "timeout", "search-result", "search-result", "0P", "0P" })
+                game.states.Enqueue(state);
+            game.expectedInput.Enqueue("Escape");
+            await party.LeaveAssignedHostAsync("100000001", default);
+            if (game.expectedInput.Count != 0 || game.states.Count != 0) throw new InvalidDataException();
+            game.prompt = null;
             foreach (var state in new[] { "timeout", "blank", "0P", "0P" }) game.states.Enqueue(state);
             await party.LeaveAssignedHostAsync("100000001", default);
             foreach (bool correct in new[] { false, true })
@@ -162,6 +169,12 @@ internal sealed class SoloCheck : IGameWindow
             throw new InvalidDataException("间断的主界面识别提前结束或触发了返回。");
 
         game.prompt = "";
+        foreach (var state in new[] { "search-result", "search-result", "search-result", "search-result", "search-result", "0P", "0P" })
+            game.states.Enqueue(state);
+        await screens.WaitForWorldAsync(game, null, null, default, TimeSpan.FromSeconds(8));
+        if (game.states.Count != 0 || game.backs != 1) throw new InvalidDataException("F2 搜索结果未正常返回。");
+        game.backs = 0;
+        Console.WriteLine("Filled F2 search returned to two confirmed world frames.");
         foreach (var state in new[] { "blank", "blank", "blank", "inventory", "timeout",
                      "inventory", "inventory-no-back", "0P", "0P" })
             game.states.Enqueue(state);
@@ -384,6 +397,16 @@ internal sealed class SoloCheck : IGameWindow
         Check(GameScreen.Party);
         Paste("kickButton", 1450, 543);
         Check(GameScreen.Coop);
+        Paste("search", 1500, 85);
+        Check(GameScreen.Unknown);
+        Paste("search", 1500, 85);
+        game.prompt = "100000001";
+        if (!screens.MatchesQuery(game, frame, "100000001") || screens.MatchesQuery(game, frame, "100000009"))
+            throw new InvalidDataException("F2 搜索必须匹配本次输入的 UID。");
+        Check(GameScreen.Coop, "100000001");
+        Paste("search", 1500, 85);
+        Paste("确认后可加入", 165, 997);
+        Check(GameScreen.Verification, "请完成安全验证");
         Paste("esc_mail_reward", 30, 710);
         Check(GameScreen.PaimonMenu);
         var path = Path.Combine(AppContext.BaseDirectory, "GameTask/QuickTeleport/Assets/1920x1080/MapScaleButton.png");
@@ -723,6 +746,12 @@ internal sealed class SoloCheck : IGameWindow
             image.CopyTo(target);
         }
         if (state == "blank") return frame;
+        if (state == "search-result")
+        {
+            Paste("search", 1500, 85);
+            Paste("确认后可加入", 165, 997);
+            return frame;
+        }
         if (state.StartsWith("slot-", StringComparison.Ordinal))
         {
             partyFrame = state;

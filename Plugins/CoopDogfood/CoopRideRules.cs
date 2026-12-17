@@ -10,7 +10,7 @@ using SoulLink.Views;
 namespace SoulLink.Plugins.CoopDogfood;
 
 internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings, CoopManualHostTasks manualHostTasks) :
-    ICoopRideRules, ICoopScheduledSessionRules, ICoopMainRoleWindowSource
+    ICoopRideRules, ICoopScheduledSessionRules, ICoopMainRoleWindowSource, IServiceProvider
 {
     private readonly CoopLaunchQueue _launchQueue = launchSettings.Queue;
     private readonly CoopMainRoleCycleStore _roleCycles = new(AppIdentity.DataDir);
@@ -19,6 +19,20 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
     public bool LocalGroupCompleted(CoopSelection selection, CoopPresenceRide ride) =>
         manualHostTasks.LocalGroupCompleted(selection, ride);
     internal bool IsCoolingDown => _launchQueue.IsCoolingDown || GuestsBusy;
+
+    object? IServiceProvider.GetService(Type type) => type == typeof(Func<string, DateTime, string>)
+        ? (Func<string, DateTime, string?>)CoopSoloPrerequisite.WaitingReason : null;
+
+    // Keep the module-side guard for desktops without the optional pre-join hook.
+    private string? StandbyBlock(Guid seat, string accountId, DateTime now, bool assignedGuest = false)
+    {
+        if (Presence is not { } access) return null;
+        var candidate = access.ConfiguredSeats().FirstOrDefault(item => item.Selection.Seat == seat);
+        if (candidate == null || !CoopMainOnlineKey.TryFrom(candidate.Selection, out var key) ||
+            RoleWindow(key, accountId) is not { } window || !assignedGuest && window.RoleAt(now) != LocalRole.Alternate)
+            return null;
+        return CoopSoloPrerequisite.WaitingReason(accountId, now);
+    }
 
     public CoopMainRoleWindow? RoleWindow(CoopMainOnlineKey key, string accountId) => launchSettings.RoleWindow(key, accountId);
     public bool HoldRoleWindowAfterRide(CoopPresenceAccess access, CoopSelection selection, CoopPresenceRide ride) =>
@@ -30,6 +44,7 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
 
     public async Task<int?> PrepareScheduledSessionAsync(string accountId, Guid seat, Func<bool> current, CancellationToken ct)
     {
+        if (StandbyBlock(seat, accountId, DateTime.Now) != null) return null;
         var config = App.Config;
         var account = CoopRideLaunch.LocalAccounts().SingleOrDefault(candidate => candidate.Id == accountId);
         if (account == null) return null;
@@ -93,6 +108,12 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
     public async Task<bool> LaunchAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct)
     {
         CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车执行", "收到发车指令", $"车次标识 {ride.Ride:N}");
+        if (FindOwnMember(ride.Seat, ride.Members) is { Position: > 1 } &&
+            StandbyBlock(ride.Seat, ride.AccountId, DateTime.Now, assignedGuest: true) is { } reason)
+        {
+            CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车执行", "暂缓占位", reason);
+            return false;
+        }
         departures.TryRemove(ride.Seat, out _);
         using var dispatch = await launchSettings.Standby.For(ride.AccountId).DispatchAsync(ct).ConfigureAwait(false);
         if (!current() || ct.IsCancellationRequested) return false;
@@ -125,6 +146,7 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
         {
             switch (stage)
             {
+                case "agent_preflight": Log("正在核验本地会话和命令通道", sessionId); break;
                 case "configuration_ready": Log("已有配置组已就绪", sessionId); break;
                 case "dispatch_wait" when launchSettings.Current.Enabled: Log("等待本机错峰启动", sessionId); break;
                 case "close_game_requested": Log("按当前会话设置关闭原神", sessionId); break;
@@ -244,9 +266,23 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
         }
 
         if (!await LeaveForcedGuestAsync(seat, ct).ConfigureAwait(false)) return;
+        // Older desktops decide IsMain from the clock alone, including across the daily reset.
+        string? RequeueBlock()
+        {
+            if (seat.IsMain || Presence is not { } access) return null;
+            var candidate = access.ConfiguredSeats().FirstOrDefault(s => s.Selection.Seat == seat.SeatId);
+            if (candidate == null || access.ReadRoleSettings(candidate.Selection) is not { Main: true } role) return null;
+            return StandbyBlock(seat.SeatId, role.LocalAccountId, seat.LocalNow, assignedGuest: true);
+        }
         bool MayRequeue() => !seat.IsMain && seat.IsCurrent &&
-            AllowsRequeue(seat.Settings, seat.LocalNow);
+            AllowsRequeue(seat.Settings, seat.LocalNow) && RequeueBlock() == null;
         if (!seat.IsCurrent) return;
+        if (RequeueBlock() is { } reason)
+        {
+            LogRelease(seat, reason);
+            seat.Close();
+            return;
+        }
         if (!MayRequeue())
         {
             LogRelease(seat, seat.IsMain ? "大号结束本车" : seat.Settings.Requeue ? "已到停止候车时间" : "未启用继续上线");

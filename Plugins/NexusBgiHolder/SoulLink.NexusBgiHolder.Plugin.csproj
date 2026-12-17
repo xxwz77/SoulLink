@@ -1,0 +1,26 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <Version>1.0.0</Version>
+  </PropertyGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="$(NexusBgiSourceRoot)/LICENSE" LogicalName="NexusBGI.LICENSE" />
+    <EmbeddedResource Include="README.md" LogicalName="NexusBGI.README.md" />
+    <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
+  </ItemGroup>
+  <Import Project="Receiver.targets" />
+  <Target Name="PackNexusBgiHolderModule" AfterTargets="Build">
+    <PropertyGroup>
+      <NexusBgiHolderModuleStage Condition="'$(NexusBgiHolderModuleStage)' == ''">$(IntermediateOutputPath)module</NexusBgiHolderModuleStage>
+    </PropertyGroup>
+    <ItemGroup>
+      <UnexpectedFile Include="$(NexusBgiHolderModuleStage)/**/*" Exclude="$(NexusBgiHolderModuleStage)/plugin.dll" />
+    </ItemGroup>
+    <Error Condition="'@(UnexpectedFile)' != ''" Text="模块暂存目录含有其他文件，请指定空目录。" />
+    <Copy SourceFiles="$(TargetPath)" DestinationFiles="$(NexusBgiHolderModuleStage)/plugin.dll" />
+    <ZipDirectory SourceDirectory="$(NexusBgiHolderModuleStage)" DestinationFile="$(TargetDir)nexus-bgi-holder-$(Version).unsigned.zip" Overwrite="true" />
+  </Target>
+</Project>

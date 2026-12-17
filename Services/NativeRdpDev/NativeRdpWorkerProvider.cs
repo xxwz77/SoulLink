@@ -23,6 +23,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
     private (string? Device,RdpGraphicsCodecMode Codec) _sequenceGraphics;
     private bool _continuation;
     public bool HasGraphicsPolicy => _policy != null;
+    public TimeSpan StartupRecoveryWindow => _policy?.StartupRecoveryWindow ?? TimeSpan.Zero;
     public void BeginGraphicsSequence()
     {
         _policy = SoulLinkRdpModule.Active is { } module && module.PackageDirectory == enroll.PackageRoot
@@ -84,8 +85,17 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 _sequenceApproval = approval;
                 _sequenceGraphics = graphics;
             }
-            else if (graphics != _sequenceGraphics || _policy != null && !ReferenceEquals(_policy,SoulLinkRdpModule.Active))
+            else if (_policy != null && !ReferenceEquals(_policy,SoulLinkRdpModule.Active))
                 return new(NativePeerOutcome.Rejected);
+            else if (graphics != _sequenceGraphics)
+            {
+                // An adapter preference may have changed while this tab was live. A
+                // downgrade must not silently switch back to GPU or adopt new settings.
+                if (!continuation || _renderer != RdpRenderer.Bitmap || !_sequenceApproval.SameConnectionBinding(approval))
+                    return new(NativePeerOutcome.Rejected);
+                graphics = _sequenceGraphics;
+                ApplicationLog.Write("rdp-native-startup",$"worker attempt={stream.Attempt:N} stage=bitmap-continuation preferences_changed=True");
+            }
             var outcome=await stream.OpenAsync(identity.DisplayName,graphics).ConfigureAwait(false);
             if(outcome!=NativePeerOutcome.Verified || !Current())
                 return new(outcome==NativePeerOutcome.Verified?NativePeerOutcome.Rejected:outcome);
@@ -360,7 +370,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                             ApplicationLog.Write("rdp-native-startup",
                                 $"{cpuMode} 首帧前连接已结束，请按连接编号核对原生停止码。worker attempt={Attempt:N} stage=parent-cpu-first-frame-ended stop=0x{poll.Stop:X} named={(poll.NamedLogin?1:0)}");
                             if (owner.HasGraphicsPolicy && poll.GraphicsFailure)
-                                return new(NativeLoginOutcome.GraphicsDecodeFailure);
+                                return new(NativeLoginOutcome.GraphicsDecodeFailure, VerifiedGraphicsFailure: poll.NamedLogin);
                             return new(NativeLoginOutcome.CpuPicturePresentationFailed);
                         }
                         if(poll.Kind!=EndurancePollKind.NewFrame || !poll.NamedLogin || frame is not {IsBounded:true})continue;

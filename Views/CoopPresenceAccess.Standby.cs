@@ -34,6 +34,12 @@ internal sealed partial class CoopPresenceAccess
         CoopMainOnlineKey.TryFrom(Seat(profile).Selection, out var key) && !string.IsNullOrEmpty(profile.LocalAccountId)
             ? source.RoleWindow(key, profile.LocalAccountId) : null;
 
+    // Optional rule supplied by the active module. Older modules have time-only windows.
+    private string? GuestWindowBlock(Profile profile, DateTime now) =>
+        _rideRules is IServiceProvider services &&
+        services.GetService(typeof(Func<string, DateTime, string>)) is Func<string, DateTime, string?> check
+            ? check(profile.LocalAccountId, now) : null;
+
     private bool RoleWindowGuestConfirmed(Profile profile, CoopMainRoleWindow window, DateTime localTime) =>
         _rideRules is ICoopMainRoleWindowSource source && CoopMainOnlineKey.TryFrom(Seat(profile).Selection, out var key) &&
         source.GuestCycleConfirmed(key, profile.LocalAccountId, window, window.Cycle(localTime));
@@ -123,6 +129,8 @@ internal sealed partial class CoopPresenceAccess
         if (window != null)
         {
             var scheduledRole = window.RoleAt(now);
+            if (scheduledRole == LocalRole.Alternate && GuestWindowBlock(profile, now) != null)
+                return CoopWriteOutcome.Rejected;
             if (!window.AllowsJoin(now, RoleWindowGuestConfirmed(profile, window, now),
                 RoleWindowManuallyStopped(profile, window, now), manual))
                 return CoopWriteOutcome.Rejected;
@@ -130,6 +138,7 @@ internal sealed partial class CoopPresenceAccess
                 () => authorize() && Find(requested) == profile && RoleWindow(profile) == window &&
                     _clock.GetLocalNow().DateTime is var currentTime && window.RoleAt(currentTime) == scheduledRole &&
                     window.Cycle(currentTime) == window.Cycle(now) &&
+                    (scheduledRole != LocalRole.Alternate || GuestWindowBlock(profile, currentTime) == null) &&
                     (manual || !RoleWindowManuallyStopped(profile, window, currentTime)), ct).ConfigureAwait(false);
             if (result == CoopWriteOutcome.Confirmed && scheduledRole == LocalRole.Alternate)
                 RememberRoleWindowGuest(profile, window, now);
@@ -174,6 +183,8 @@ internal sealed partial class CoopPresenceAccess
         if (Find(selection) is not { } profile || !HasUniqueSessionBinding(selection))
             return "上线未提交，请核对角色是否绑定唯一的 Windows 会话。";
         var now = _clock.GetLocalNow().DateTime;
+        if (RoleWindow(profile)?.RoleAt(now) == LocalRole.Alternate && GuestWindowBlock(profile, now) is { } reason)
+            return reason;
         if (RoleWindow(profile) is { } window &&
             !window.AllowsJoin(now, RoleWindowGuestConfirmed(profile, window, now), stopped: false, manual: true))
             return "当前已进入房主时段，本轮还没有确认占位角色上线。";
@@ -195,6 +206,7 @@ internal sealed partial class CoopPresenceAccess
             Find(configured) == profile && HasUniqueSessionBinding(configured) && RoleWindow(profile) == window &&
             _clock.GetLocalNow().DateTime is var currentTime && window.RoleAt(currentTime) == role &&
             window.Cycle(currentTime) == window.Cycle(start) && !RoleWindowManuallyStopped(profile, window, currentTime) &&
+            (role != LocalRole.Alternate || GuestWindowBlock(profile, currentTime) == null) &&
             !AutomaticOnlineStopped(configured, profile);
         var roleGate = RoleGate(configured);
         if (!await roleGate.WaitAsync(0, ct).ConfigureAwait(false)) return;

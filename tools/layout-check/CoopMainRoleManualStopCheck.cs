@@ -1,11 +1,50 @@
 using SoulLink.CoopDogfood.Native;
 using SoulLink.Services;
+using SoulLink.Plugins.CoopDogfood;
 using SoulLink.Views;
 
 string temporary = Directory.CreateTempSubdirectory("SoulLink-CoopManualStop-").FullName;
 try
 {
     DateTime day = new(2026, 12, 12);
+    var timed = new TestClock(day.AddHours(4));
+    var gatedSeat = new CoopSelection(Guid.NewGuid(), CoopPresenceAccess.RoomId, LocalRole.Main);
+    var timedRules = new TestRules { Window = new(new(4, 0), new(12, 0), Guid.NewGuid()), CheckSolo = true };
+    var timedAccess = new CoopPresenceAccess(temporary, timed, gatedSeat, timedRules);
+    await timedAccess.Scan();
+    Check(timedAccess.Writes.Count == 0 && timedAccess.Preparations == 0, "start time alone cannot start standby");
+    Check(await timedAccess.JoinOnlineAsync(gatedSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Rejected &&
+        timedAccess.ExplainRejectedManualJoin(gatedSeat).Contains("单人狗粮"), "manual guest join requires completion");
+    var today = new AccountState("synthetic", true, DogfoodEndingRoute.EndingA, "2026/12/12");
+    foreach (var bad in new[] { today with { DogfoodDate = "2026/12/11" }, today with { AccountId = "other" },
+        today with { DogfoodRoute = DogfoodEndingRoute.Unknown }, today with { DogfoodValid = false } })
+    {
+        AccountStateCenter.Value = bad;
+        await timedAccess.Scan();
+        Check(timedAccess.Preparations == 0, "wrong day, wrong account or incomplete result remains offline");
+    }
+    AccountStateCenter.Value = today;
+    AccountStateCenter.IsSnapshotCurrent = false;
+    Check(await timedAccess.JoinScheduledOnlineAsync(gatedSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Rejected,
+        "stale snapshot cannot requeue");
+    AccountStateCenter.IsSnapshotCurrent = true;
+    timed.Now = day.AddHours(6);
+    await timedAccess.Scan();
+    Check(timedAccess.Writes.SequenceEqual([LocalRole.Alternate]), "later completion triggers standby inside the window");
+    timed.Now = day.AddHours(12);
+    await timedAccess.Scan();
+    Check(timedAccess.Writes.SequenceEqual([LocalRole.Alternate, LocalRole.Main]), "confirmed guest can still switch to host");
+    var missed = new CoopPresenceAccess(temporary, timed, gatedSeat with { Seat = Guid.NewGuid() },
+        new TestRules { Window = timedRules.Window, CheckSolo = true });
+    await missed.Scan();
+    Check(missed.Writes.Count == 0, "missing standby phase never jumps directly to host");
+    timed.Now = day.AddDays(1).AddHours(4);
+    await missed.Scan();
+    Check(missed.Writes.Count == 0, "yesterday cannot unlock a new business day");
+    AccountStateCenter.Value = today with { DogfoodRoute = DogfoodEndingRoute.EndingB, DogfoodDate = "2026/12/13" };
+    await missed.Scan();
+    Check(missed.Writes.SequenceEqual([LocalRole.Alternate]), "route B is also a completed solo run");
+
     var clock = new TestClock(day.AddHours(5).AddMinutes(20));
     var seat = new CoopSelection(Guid.NewGuid(), CoopPresenceAccess.RoomId, LocalRole.Main);
     var rules = new TestRules { Window = new(new(5, 20), new(11, 0), Guid.NewGuid()) };
@@ -91,7 +130,7 @@ try
     canceled.RestoreCanceledLease();
     Check(await canceled.JoinOnlineAsync(otherSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Unknown &&
         canceled.Writes.Count == 0, "a positive readback of a canceled lease does not report a new join or send another write");
-    Console.WriteLine("PASS: main role manual stop, restart, concurrent join, next cycle, manual join and normal lease retry.");
+    Console.WriteLine("PASS main role solo prerequisites, business day rollover, manual stop, restart, concurrent join, next cycle and lease retry.");
 }
 finally { Directory.Delete(temporary, recursive: true); }
 
@@ -107,8 +146,11 @@ internal sealed class TestClock(DateTime now) : TimeProvider
     public override DateTimeOffset GetUtcNow() => new(Now, TimeSpan.Zero);
 }
 
-internal sealed class TestRules : ICoopMainRoleWindowSource
+internal sealed class TestRules : ICoopMainRoleWindowSource, IServiceProvider
 {
+    internal bool CheckSolo;
+    public object? GetService(Type type) => CheckSolo && type == typeof(Func<string, DateTime, string>)
+        ? (Func<string, DateTime, string?>)CoopSoloPrerequisite.WaitingReason : null;
     internal CoopMainRoleWindow? Window { get; init; }
     internal bool HoldAfterRide;
     private DateOnly? _confirmed;
@@ -127,6 +169,18 @@ namespace SoulLink.CoopDogfood.Native
 
 namespace SoulLink.Services
 {
+    internal enum DogfoodEndingRoute { Unknown, EndingA, EndingB }
+    internal sealed record AccountState(string AccountId, bool DogfoodValid, DogfoodEndingRoute DogfoodRoute, string DogfoodDate);
+    internal static class AccountStateCenter
+    {
+        internal static bool IsSnapshotCurrent = true;
+        internal static AccountState? Value;
+        internal static AccountState? Get(string accountId) => Value;
+    }
+    internal static class DogfoodRecordReader
+    {
+        internal static DateTime CurrentBusinessDay(DateTime now) => now.AddHours(-4).Date;
+    }
     internal sealed record CoopMainOnlineKey(string FlowId)
     {
         internal static bool TryFrom(CoopSelection selection, out CoopMainOnlineKey key)
@@ -148,7 +202,12 @@ namespace SoulLink.Services
     }
     internal static class ApplicationLog
     {
-        internal static void Write(string category, string message) => throw new InvalidOperationException(message);
+        internal static void Write(string category, string message)
+        {
+            if (!message.StartsWith("feature=coop_presence phase=manual_join ", StringComparison.Ordinal) &&
+                !message.StartsWith("feature=coop_presence phase=manual_reconcile ", StringComparison.Ordinal))
+                throw new InvalidOperationException(message);
+        }
     }
     internal static class CoopModuleActivity
     {

@@ -1243,7 +1243,14 @@ namespace SoulLink.Views
         {
             try
             {
-                if (AgentSync.InstallingComponents) return;
+                if (AgentSync.InstallingComponents || RdpSessionOperation.IsDesktopExiting || ManualAgentMode.Enabled) return;
+                foreach (var row in _rows)
+                {
+                    if (App.Config.Settings.AutoConnectAccountIds?.Contains(row.Account.Id) == true ||
+                        !RdpConsole.CanDeliverLocalAgent(row.Account) || !AccountScope.IsAllowed(row.Account) ||
+                        CommandBlocksAutoRdp(row.Account.Id) || row.Console?.InjectEnabled == false) continue;
+                    _ = RepairExistingChannelAsync(row.Account, App.Config.Settings.DeliveryMode);
+                }
                 if (_deployHandled.Count == 0) return;
                 var dead = new List<string>();
                 foreach (var handledId in _deployHandled)
@@ -1255,10 +1262,10 @@ namespace SoulLink.Views
                     if (hit == null || !RdpConsole.UsesLocalSession(hit.Account)) continue;
 
                     int sid = hit.Console?.CurrentSessionId ?? 0;
-                    if (sid <= 0) continue;   // 还没建立会话，交给 ScanAndDeployAsync 处理
+                    if (sid <= 0) { dead.Add(handledId); continue; }
 
                     // 该会话没有「真的活着」的通道（IsConnected + AgentPid 存活）→ 判死
-                    if (RelayClient.FindLiveForAccount(hit.Account, sid, out _)?.DeliveryMode != App.Config.Settings.DeliveryMode)
+                    if (RelayClient.ReadyFor(hit.Account, sid) == null)
                         dead.Add(handledId);
                 }
 
@@ -1327,6 +1334,46 @@ namespace SoulLink.Views
                     if (RdpConsole.UsesLocalSession(row.Account)) row.Console?.InvalidateAgentConnection();
                 _ = ScanAndDeployAsync();
             });
+        }
+
+        private readonly HashSet<string> _repairingChannels = new(StringComparer.Ordinal);
+
+        private async Task RepairExistingChannelAsync(Account account, AgentDeliveryMode mode)
+        {
+            if (!_repairingChannels.Add(account.Id)) return;
+            long revision = ManualAgentMode.LocalDeliveryRevision;
+            try
+            {
+                await Task.Run(async () =>
+                {
+                    int id = AgentDeliveryChannels.RepairSession(account, mode);
+                    if (id <= 0 || RelayClient.ReadyFor(account, id) != null) return;
+                    var login = WtsSessionQuery.ReadIdentity(id)?.LogonTime;
+                    bool Current() => !RdpSessionOperation.IsDesktopExiting && !AgentSync.InstallingComponents &&
+                        App.Config.Settings.DeliveryMode == mode && ManualAgentMode.LocalDeliveryRevision == revision &&
+                        App.Config.Accounts.Contains(account) && AccountScope.IsAllowed(account) &&
+                        login > 0 && WtsSessionQuery.ReadIdentity(id)?.LogonTime == login;
+                    if (Current() && await RestoreSessionAgentAsync(account, id, Current).ConfigureAwait(false))
+                        LogBus.Ok("已恢复代理命令通道", $"会话 {id} · {mode}");
+                });
+            }
+            catch (Exception error) { App.AppendErrorLog("RepairExistingChannel", error); }
+            finally { _repairingChannels.Remove(account.Id); }
+        }
+
+        internal async Task<bool> RestoreSessionAgentAsync(Account account, int sessionId, Func<bool> authorized)
+        {
+            if (!authorized() || Dispatcher.HasShutdownStarted) return false;
+            var console = await Dispatcher.InvokeAsync(() =>
+            {
+                var row = _rows.Find(item => ReferenceEquals(item.Account, account));
+                if (row == null || !authorized() || ManualAgentMode.Enabled || CommandBlocksAutoRdp(account.Id)
+                    || !RdpConsole.CanDeliverLocalAgent(account)) return null;
+                if (row.Console == null) InitializeConsole(row);
+                return row.Console;
+            });
+            return console != null && authorized() &&
+                await console.StartInputBySessionAsync(authorized, sessionId).ConfigureAwait(false);
         }
 
         private async Task ScanAndDeployAsync()
@@ -1434,9 +1481,11 @@ namespace SoulLink.Views
 
                     // 任一版本已为该会话投送过，就不重复创建代理。
                     if (cur != null && cur.Id > 0 &&
-                        RelayClient.FindLiveForAccount(hit.Account, cur.Id, out _)?.DeliveryMode == App.Config.Settings.DeliveryMode)
+                        RelayClient.ReadyFor(hit.Account, cur.Id) != null)
                     { _deployHandled.Add(id); continue; }
-                    if (_deployHandled.Contains(id)) continue;
+                    if (_deployHandled.Contains(id) && _sessionSeen.TryGetValue(id, out var seen) &&
+                        seen.sessionId == cur?.Id) continue;
+                    _deployHandled.Remove(id);
                     watching.Add((hit, hit.Account.Caption));
                 }
                 // 清理已从配置移除的账号的计时
@@ -1529,6 +1578,7 @@ namespace SoulLink.Views
                         continue;
                     }
 
+                    if (s == null) continue;
                     // 会话号变化 → 重新计时
                     if (!_sessionSeen.TryGetValue(row.Account.Id, out var rec) || rec.sessionId != s.Id)
                     {
@@ -1571,9 +1621,14 @@ namespace SoulLink.Views
                             var console = await Dispatcher.InvokeAsync(() => row.Console);
                             if (console == null) return;
 
-                            bool ok = await console.StartInputBySessionAsync(() => CanAutoDeliver(row)).ConfigureAwait(false);
+                            bool ok = await console.StartInputBySessionAsync(() => CanAutoDeliver(row), s.Id).ConfigureAwait(false);
+                            if (!ok) await Dispatcher.InvokeAsync(() =>
+                            {
+                                _deployHandled.Remove(row.Account.Id);
+                                _sessionSeen.Remove(row.Account.Id);
+                            });
                             Debug(ok ? "会话监控：通道投送成功 " + caption
-                                     : "会话监控：通道投送跳过 " + caption);
+                                     : "会话监控：通道未确认 " + caption);
 
                             // ★★ 3.2.8：这是**会话监控自动投送**的主路径。
                             //   启动、重连、代理重投全走这里，是录制触发最该挂的位置。

@@ -71,6 +71,11 @@ namespace SoulLink.Services
                 get { lock (_gate) return _owned.HasValue; }
             }
 
+            internal bool Contains(int x, int y)
+            {
+                lock (_gate) return _owned is { } area && area.Contains(x, y);
+            }
+
             internal bool Apply(Rectangle area)
             {
                 if (area.Width <= 0 || area.Height <= 0) return false;

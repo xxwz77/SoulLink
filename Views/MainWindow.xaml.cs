@@ -251,8 +251,8 @@ namespace SoulLink.Views
             // ★ 3.3.49：自动化「会话操作」执行器桥接 —— 由控制台页真正掌握 RDP 控件。
             Services.FlowRunner.SessionOpBridge =
                 (user, kind, wait) => ConsoleView.RunSessionOpAsync(user, kind, wait);
-            Services.FlowRunner.AuthorizedSessionOpBridge =
-                (user, kind, wait, authorize) => ConsoleView.RunSessionOpAsync(user, kind, wait, authorize: authorize);
+            Services.FlowRunner.AuthorizedSessionOpBridge = ConsoleView.RunAutomationSessionOpAsync;
+            ModuleMessaging.RestoreSessionAgent = ConsoleView.RestoreSessionAgentAsync;
             ModuleMessaging.SessionOperation = (id, user, start, authorize, logoffStamp) => ConsoleView.RunSessionOpAsync(user,
                 start ? FlowRunner.SessionOpKind.Login : FlowRunner.SessionOpKind.Logoff, 0, id, authorize, logoffStamp);
             ModuleMessaging.ScheduledSessionLogin = ConsoleView.RequestScheduledSessionLoginAsync;
@@ -464,7 +464,6 @@ namespace SoulLink.Views
         private const int WM_GETMINMAXINFO = 0x0024;
         private const int WM_NCHITTEST = 0x0084;
         private const int WM_SETCURSOR = 0x0020;
-        private const int HTCLIENT = 1;
 
         [System.Runtime.InteropServices.DllImport("user32.dll")]
         private static extern IntPtr LoadCursor(IntPtr instance, IntPtr cursorName);
@@ -474,22 +473,7 @@ namespace SoulLink.Views
         private IntPtr ResizeBorderHook(IntPtr hwnd, int msg, IntPtr wParam, IntPtr lParam, ref bool handled)
         {
             if (msg == WM_NCHITTEST && WindowState == WindowState.Normal && ResizeMode == ResizeMode.CanResize)
-            {
-                int packed = lParam.ToInt32();
-                var screen = new Point((short)(packed & 0xFFFF), (short)((packed >> 16) & 0xFFFF));
-                var point = PointFromScreen(screen);
-                double grip = WindowChrome.GetWindowChrome(this)?.ResizeBorderThickness.Left ?? 6;
-                bool left = point.X <= grip, right = point.X >= ActualWidth - grip;
-                bool top = point.Y <= grip, bottom = point.Y >= ActualHeight - grip;
-                int hit = top && left ? 13 : top && right ? 14
-                    : bottom && left ? 16 : bottom && right ? 17
-                    : left ? 10 : right ? 11 : top ? 12 : bottom ? 15 : HTCLIENT;
-                if (hit != HTCLIENT)
-                {
-                    handled = true;
-                    return new IntPtr(hit);
-                }
-            }
+                return WindowResizeHit.Test(this, lParam, CursorClip.Clip, ref handled);
 
             if (msg == WM_SETCURSOR && WindowState == WindowState.Normal && ResizeMode == ResizeMode.CanResize)
             {

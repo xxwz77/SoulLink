@@ -1,0 +1,294 @@
+--- a/src/gpu_gfx.rs
++++ b/src/gpu_gfx.rs
+@@ -872,16 +872,31 @@
+             return Err(self.fail(Reason::Frame,0));
+         }
+         let data=std::mem::take(&mut self.decoded);
+-        let mut read=ReadCursor::new(&data);
++        let result=self.process_commands(&data);
++        self.decoded=data;
++        result
++    }
++
++    // Windows can combine hundreds of graphics commands into one ZGFX message.
++    // Bound the total work, preserve wire order and only acknowledge real EndFrame.
++    fn process_commands(&mut self,data:&[u8])->PduResult<Vec<DvcMessage>> {
++        const CHUNK:usize=256;
++        const CHUNKS:usize=64;
++        let mut read=ReadCursor::new(data);
+         let mut replies=Vec::new();
+-        for n in 0.. {
++        for batch in 0..CHUNKS {
+             if read.is_empty(){break;}
+-            if n==256{return Err(self.fail(Reason::Frame,0));}
+-            let command_id=if read.len()>=2 {read.peek_u16()} else {0};
+-            let pdu=decode_cursor(&mut read).map_err(|_|self.fail(Reason::Frame,0))?;
+-            self.command(pdu,command_id,&mut replies)?;
+-        }
+-        self.decoded=data;
++            if batch!=0 {std::thread::yield_now();}
++            for _ in 0..CHUNK {
++                if read.is_empty(){break;}
++                let remaining=read.len();
++                let command_id=if remaining>=2 {read.peek_u16()} else {0};
++                let pdu=decode_cursor(&mut read).map_err(|_|self.fail(Reason::Frame,0))?;
++                if read.len()>=remaining {return Err(self.fail(Reason::Frame,0));}
++                self.command(pdu,command_id,&mut replies)?;
++            }
++        }
++        if !read.is_empty() {return Err(self.fail(Reason::Frame,0));}
+         Ok(replies)
+     }
+     pub(crate) fn drain_after_named(&mut self,id:u32)->PduResult<Vec<DvcMessage>> {
+@@ -989,6 +1004,27 @@
+ #[cfg(test)]
+ mod presentation_modes {
+     use super::*;
++
++    #[test]
++    fn large_graphics_batches_preserve_boundaries_and_reject_bad_tails() {
++        use ironrdp_egfx::pdu::EvictCacheEntryPdu;
++        let command=ironrdp_core::encode_vec(&GfxPdu::EvictCacheEntry(EvictCacheEntryPdu{cache_slot:2})).unwrap();
++        let make=||{
++            let target=Target{hwnd:0,low:0,high:0,offer:1,evidence:Arc::default()};
++            let mut p=GpuProbe::new(target,Arc::new(Ticket::default()),Arc::default(),(320,192));
++            p.caps=Some(CapabilitySet::V10_2{flags:CapabilitiesV10Flags::empty()});
++            p
++        };
++        for n in [255,256,257,1024,16384] {
++            let mut p=make();
++            assert!(p.process_commands(&command.repeat(n)).unwrap().is_empty());
++            assert!(!p.failed);
++        }
++        let mut invalid=command.repeat(256);
++        invalid.push(1);
++        assert!(make().process_commands(&invalid).is_err());
++        assert!(make().process_commands(&command.repeat(16385)).is_err());
++    }
+
+     const GRID_WIDTH: i32 = 39;
+     const GRID_HEIGHT: i32 = 33;
+--- a/src/rendered_gfx_probe.rs
++++ b/src/rendered_gfx_probe.rs
+@@ -97,6 +97,8 @@
+ }
+
+ struct FrameEvidence {
++    size: (u16,u16),
++    repairing: bool,
+     diag: Diag,
+     evidence: SharedEvidence,
+     ticket: Arc<Ticket>,
+@@ -149,6 +151,15 @@
+             data.drops.before_named==1
+         };
+         if !first { return; }
++        // Only a single bitmap loss on a previously proven retained desktop can
++        // be repaired. Invalidate presentation and the old input lease immediately.
++        if named && bitmap && data.drops.after_named_bitmap==1 && self.commits.is_some() &&
++            self.pixels_proven_generation==Some(self.output_generation.load(Acquire)) {
++            self.output_generation.fetch_add(1,Release);
++            self.proofs.clear();
++            self.mixed_frame=true;
++            self.repairing=true;
++        }
+         let mf=if named&&!bitmap { self.mf.lock().map(|item|*item).unwrap_or_default() }
+             else { MfDecodeEvidence::default() };
+         data.drops.codec_id=failure.codec_id.into();
+@@ -223,6 +234,23 @@
+
+     fn on_committed_output(&mut self, frame_id: u32, output: &[OutputUpdate]) {
+         let generation = self.output_generation.load(Acquire);
++        if self.repairing {
++            let full=!self.mixed_frame && self.mapped.len()==1 && self.proofs.iter().any(|proof| {
++                let r=&proof.region;
++                r.left==0 && r.top==0 && (r.right,r.bottom)==self.size &&
++                    output.iter().any(|region|proof.matches(region))
++            });
++            if !full {
++                self.proofs.clear();
++                self.frame_codecs=0;
++                self.mixed_frame=false;
++                return;
++            }
++            if let Ok(mut data)=self.evidence.lock() && data.decode_drops==1 {
++                data.decode_drops=0;
++                self.repairing=false;
++            }
++        }
+         let mut count = 0u32;
+         let mut codecs = 0;
+         // Mapping and fill orders can share the first frame with actual pixels.
+@@ -369,6 +397,11 @@
+         if self.ticket.named()
+             && let Ok(data) = self.evidence.lock() {
+             if data.decode_drops > 0 {
++                if data.decode_drops==1 && data.drops.after_named_bitmap==1 &&
++                    let Some(frame)=&mut self.retained && frame.sequence!=0 && reset.is_none() {
++                    frame.sequence_generation=None;
++                    return Ok(replies);
++                }
+                 return Err(ironrdp_pdu::pdu_other_err!("A3 rendered diagnostic lost a decoded update"));
+             }
+             if let Some(frame) = &mut self.retained {
+@@ -407,6 +440,24 @@
+         .channel_processor_downcast_ref::<DrdynvcClient>()?.get_dvc::<RenderedProbe>().map(|c| c.processor())
+ }
+
++// Numeric metadata only. A channel error and a dropped codec update are distinct.
++#[cfg(feature="a3-gpu-tab")]
++pub(crate) fn failure_diagnostic(result:&ConnectionResult)->crate::active_first_frame::Diagnostic {
++    use crate::active_first_frame::Diagnostic;
++    if let Some(probe)=retained_channel(result)
++        && let Ok(data)=probe.evidence.lock() && data.decode_drops!=0 {
++        return Diagnostic{path:5,class:2,protocol_kind:data.drops.codec_id,
++            header_flags:data.drops.stage,profile_mode:data.drops.mf_stage,reserved:0};
++    }
++    Diagnostic{path:5,class:1,..Default::default()}
++}
++
++#[cfg(feature="a3-gpu-tab")]
++pub(crate) fn needs_repaint(result:&ConnectionResult)->bool {
++    retained_channel(result).is_some_and(|probe|probe.evidence.lock()
++        .is_ok_and(|e|e.decode_drops==1 && e.drops.after_named_bitmap==1))
++}
++
+ /// A native frame proven for the current channel generation, independent of WPF paint.
+ pub(crate) fn presentation(result:&ConnectionResult)->Option<(u64,u64)> {
+     retained_channel(result)?.retained_presentation()
+@@ -495,7 +546,7 @@
+     let ticket = Arc::new(ticket);
+     let output_generation=Arc::new(AtomicU64::new(0));
+     let commits=retain_desktop.then(|| Arc::new(Mutex::new(CommitEvidence::default())));
+-    let handler = FrameEvidence { diag, evidence: evidence.clone(), ticket: ticket.clone(), mf,
++    let handler = FrameEvidence { size, repairing:false, diag, evidence: evidence.clone(), ticket: ticket.clone(), mf,
+         proofs: Vec::new(), mixed_frame: false, frame_codecs: 0, mapped: BTreeMap::new(), output_generation:output_generation.clone(),
+         commits:commits.clone(), pixels_proven_generation:None };
+     // Missing Media Foundation removes AVC from the offer before any login.
+--- a/src/cpu_auto_tests.rs
++++ b/src/cpu_auto_tests.rs
+@@ -250,3 +250,54 @@
+         Err(LoginStop::ProfileNotAllowed)
+     ));
+ }
++
++#[test]
++fn bitmap_drop_hides_the_previous_generation_until_a_clean_full_repaint() {
++    let (mut probe,ticket)=cpu_without_decoder();
++    ticket.attest_fixture();
++    probe.start(CHANNEL).unwrap();
++    confirm(&mut probe,&bitmap_capabilities());
++    send(&mut probe,reset()).unwrap();
++    map_desktop(&mut probe);
++    start_frame(&mut probe,1);
++    send(&mut probe,clearcodec(SIDE)).unwrap();
++    end_frame(&mut probe,1);
++    let before=probe.retained_presentation().unwrap();
++    let damaged=||{
++        let GfxPdu::WireToSurface1(mut update)=clearcodec(SIDE) else {unreachable!()};
++        update.bitmap_data=vec![0xff];
++        GfxPdu::WireToSurface1(update)
++    };
++    start_frame(&mut probe,2);
++    send(&mut probe,damaged()).unwrap();
++    assert!(probe.retained_presentation().is_none());
++    end_frame(&mut probe,2);
++    start_frame(&mut probe,3);
++    send(&mut probe,clearcodec(16)).unwrap();
++    end_frame(&mut probe,3);
++    assert!(probe.retained_desktop().is_none());
++    start_frame(&mut probe,4);
++    send(&mut probe,progressive(1)).unwrap();
++    assert!(probe.retained_desktop().is_none());
++    end_frame(&mut probe,4);
++    let after=probe.retained_presentation().unwrap();
++    assert!(after.0>before.0 && after.1==before.1+1);
++    assert!(probe.retained_desktop().unwrap().1.chunks_exact(4).all(|p|p==PROGRESSIVE_GRAY));
++    start_frame(&mut probe,5);
++    assert!(send(&mut probe,damaged()).is_err());
++}
++
++#[test]
++fn first_picture_loss_cannot_start_a_repair() {
++    let (mut probe,ticket)=cpu_without_decoder();
++    ticket.attest_fixture();
++    probe.start(CHANNEL).unwrap();
++    confirm(&mut probe,&bitmap_capabilities());
++    send(&mut probe,reset()).unwrap();
++    map_desktop(&mut probe);
++    start_frame(&mut probe,1);
++    let GfxPdu::WireToSurface1(mut update)=clearcodec(SIDE) else {unreachable!()};
++    update.bitmap_data=vec![0xff];
++    assert!(send(&mut probe,GfxPdu::WireToSurface1(update)).is_err());
++    assert!(probe.retained_presentation().is_none());
++}
+--- a/src/retained_gfx.rs
++++ b/src/retained_gfx.rs
+@@ -106,6 +106,8 @@
+     packets: u64,
+     packet_ms: u64,
+     complete_ms: u64,
++    #[cfg(feature="a3-gpu-tab")]
++    repaint_deadline: Option<Instant>,
+     terminal: Option<Stop>,
+     manual: RetainedManual,
+     #[cfg(feature="a3-gpu-tab")]
+@@ -116,6 +118,8 @@
+     pub(crate) fn new(diag: Diag, named_id: u32) -> Self {
+         Self { input_wake: None, diag, named_id, started: Instant::now(), surface_sequence: 0, published: 0,
+             packets: 0, packet_ms: 0, complete_ms: 0, terminal: None, manual: RetainedManual::new(),
++            #[cfg(feature="a3-gpu-tab")]
++            repaint_deadline:None,
+             #[cfg(feature="a3-gpu-tab")]
+             remote_output:None }
+     }
+@@ -227,15 +231,35 @@
+             let gpu_presentation=if gpu {crate::gpu_gfx::presentation(result)}else{None};
+             #[cfg(not(feature="a3-gpu-tab"))]
+             let gpu_presentation:Option<(u64,u64)>=None;
++            let presentation=if gpu {gpu_presentation}else{crate::rendered_gfx_probe::presentation(result)};
+             if self.manual.enabled() {
+                 let (relock,refresh)=self.manual.observe(if gpu {gpu_visible}else{out.is_some()},
+-                    if gpu {gpu_presentation}else{crate::rendered_gfx_probe::presentation(result)},self.published);
++                    presentation,self.published);
+                 if relock && self.release_manual_input(framed,key,
+                     deadline.saturating_duration_since(Instant::now())).await==MANUAL_WRITE_FAILED {
+                     return self.report(Stop::TransportEnded,0);
+                 }
+                 if refresh && !self.manual.refresh(framed,key,INPUT_RELEASE_LIMIT).await {
+                     return self.stop(Stop::TransportEnded);
++                }
++            }
++            #[cfg(feature="a3-gpu-tab")]
++            if !gpu {
++                if presentation.is_some() {
++                    self.repaint_deadline=None;
++                } else if self.repaint_deadline.is_some() || crate::rendered_gfx_probe::needs_repaint(result) {
++                    let failed=if let Some(until)=self.repaint_deadline {
++                        Instant::now()>=until
++                    } else {
++                        self.repaint_deadline=Some(Instant::now()+Duration::from_millis(1500));
++                        !result.refresh_rect_support || !self.manual.enabled() ||
++                            !self.manual.refresh(framed,key,INPUT_RELEASE_LIMIT).await
++                    };
++                    if failed {
++                        let mut report=self.stop(Stop::GpuFallback);
++                        report.graphics.diagnostic=crate::rendered_gfx_probe::failure_diagnostic(result);
++                        return report;
++                    }
+                 }
+             }
+             if let Some((_,sequence))=gpu_presentation {
+@@ -330,7 +354,11 @@
+                             if (gpu && crate::gpu_gfx::failed(result)) ||
+                                 (!gpu && self.diag[1].load(std::sync::atomic::Ordering::Acquire)==20) {
+                                 let _=self.release_manual_input(framed,key,INPUT_RELEASE_LIMIT).await;
+-                                return self.stop(Stop::GpuFallback);
++                                let mut report=self.stop(Stop::GpuFallback);
++                                if !gpu {
++                                    report.graphics.diagnostic=crate::rendered_gfx_probe::failure_diagnostic(result);
++                                }
++                                return report;
+                             }
+                             return self.stop(Stop::UnexpectedStaticChannel);
+                         },

@@ -42,6 +42,9 @@ internal static partial class Program
                 case ["pack-coop-dogfood", var directory, var package, var authorKey]:
                     Pack(directory, package, authorKey, officialId: "coop-dogfood");
                     break;
+                case ["pack-nexus-bgi-holder", var directory, var package, var authorKey]:
+                    Pack(directory, package, authorKey, officialId: "nexus-bgi-holder");
+                    break;
                 case ["inspect", var package]:
                     Inspect(package);
                     break;
@@ -55,6 +58,7 @@ internal static partial class Program
                         pack-game-automation <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-executor <module-id> <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-coop-dogfood <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-nexus-bgi-holder <module-output-directory> <package.zip> <author-private-key.pem>
                         inspect <package.zip>
                         """);
                     return 2;
@@ -120,7 +124,7 @@ internal static partial class Program
                 throw new InvalidDataException($"The {officialId} staging directory contains unexpected files.");
             var proof = module.GetEntry(CommunityModulePackage.AuthorProofEntry)!;
             var identity = CommunityModulePackage.VerifyAuthor(module, proof, "SoulLink");
-            if (executor || officialId is "bgi-task-edit" or "bgi-anomaly" or "game-automation" or "coop-dogfood")
+            if (executor || officialId is "bgi-task-edit" or "bgi-anomaly" or "game-automation" or "coop-dogfood" or "nexus-bgi-holder")
             {
                 // Emit review input only. Repository signing and author binding are separate from author packaging.
                 using var stream = module.GetEntry("plugin.dll")!.Open();
@@ -140,6 +144,7 @@ internal static partial class Program
                     "coop-dogfood" when executor => ("CoopDogfood", "联机狗粮", "7.6.0", "在联机大厅的「SoulLink-联机狗粮」配置占位，并在「占位调试」按原文件验证。轻量任务需要执行器和地图资源，盗罐匹配另需联机罐子。"),
                     "game-automation" => ("GameAutomation", "轻量化BGI执行器", "7.2.3", "提供原神窗口采集、内置脚本、路线和识图资源。安装并启用后，在「联机大厅 → SoulLink-联机狗粮 → 角色与配置组」选择小号占位方式，可在「占位调试」验证路线，或在「联机盗罐」上线匹配。"),
                     "coop-dogfood" => ("CoopDogfood", "SoulLink-联机狗粮", "7.2.4", "在「联机大厅 → SoulLink-联机狗粮 → 角色与配置组」选择小号占位方式。在「占位调试」试跑，在「日志」筛选轻量执行器。无 BGI 配置组的独立小号需要主程序 7.2.8 及执行器 1.0.17。在「联机盗罐 → 角色配置」按会话设置原神位置、队伍、角色和路线，返回首页手动上线。支持公共厅、私人房和固定车队。保存后可在自动化中添加「联机罐子上线」。"),
+                    "nexus-bgi-holder" => ("NexusBgiHolder", "茶包小号启动器", "7.7.0", "启用后，从左侧栏「茶包小号启动器」配对房间并绑定本机子账号。仅按已确认的连接配置启动，无需同时运行独立启动器。"),
                     _ => ("BgiTaskEdit", "BGI 任务编辑", "6.16.20", "按账号编辑 BetterGI 一条龙、配置组和拾取名单。启用后可从左侧栏和网页打开任务编辑器。")
                 };
                 if (metadata.GetString(assembly.Name) != $"SoulLink.{expected}.Plugin")

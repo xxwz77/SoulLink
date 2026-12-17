@@ -21,6 +21,8 @@
     <Compile Include="..\..\Services\NativeRdpDev\NativeRdpPictureGeometry.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeLookPointer.cs" />
     <Compile Include="..\..\Services\CursorClip.cs" />
+    <Compile Include="..\..\Services\WindowResizeHit.cs" />
+    <Compile Include="..\..\Relay\LookPointerTarget.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeRdpFrameViewport.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeGpuTabViewport.cs" />
     <Compile Include="..\..\Services\NativeRdpDev\NativeGpuPictureHealth.cs" />

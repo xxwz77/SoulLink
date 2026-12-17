@@ -39,6 +39,20 @@ internal static class AgentDeliveryChannels
     private static readonly ConcurrentDictionary<RelayClient, AgentDeliveryMode> Pending = new();
     private static readonly ConcurrentDictionary<(AgentDeliveryMode Mode, string Account), Binding> ConnectedHistory = new();
 
+    // An existing command channel can require repair even when the user never requested
+    // automatic RDP login. Never open a desktop or follow history into a different login.
+    internal static int RepairSession(Account account, AgentDeliveryMode mode)
+    {
+        if (mode == AgentDeliveryMode.Manual ||
+            !ConnectedHistory.TryGetValue((mode, account.Id), out var previous) ||
+            (account.SessionId > 0 && previous.SessionId != account.SessionId) ||
+            Pending.Keys.Any(relay => relay.AccountId == account.Id) ||
+            RdpSessionOperation.Inspect(previous.SessionId, requireActualDisconnectedState: true) is not { State: "Active" } login ||
+            !previous.Matches(login) || login.OwnerSid != RdpSessionOperation.ResolveOwner(account.UserName))
+            return 0;
+        return previous.SessionId;
+    }
+
     internal static IDisposable StartWaiting(RelayClient relay, AgentDeliveryMode mode)
     {
         Pending[relay] = mode;

@@ -944,7 +944,10 @@ namespace SoulLink.Services
         }
 
         public static Result LaunchAdminAgentFromBroker(int sessionId, string pipeName, string nonce,
-            Dictionary<string, string>? env = null)
+            Dictionary<string, string>? env = null) => LaunchAdminAgentFromBroker(sessionId, pipeName, nonce, env, null);
+
+        internal static Result LaunchAdminAgentFromBroker(int sessionId, string pipeName, string nonce,
+            Dictionary<string, string>? env, string? guardOwner)
         {
             string exe = BrokerInstall.ServiceExe, agent = BrokerInstall.AgentExe;
             if (!IsElevated || !BrokerInstall.IsFixedTestPath(ResolveSelfExe()) || !BrokerInstall.ValidAgent(exe, agent)) return Result.Fail("Broker 身份或固定代理路径无效");
@@ -959,7 +962,7 @@ namespace SoulLink.Services
             //   以前这里没有带参数，代理就以宿主模式启动、根本不连管道，
             //   即使认证通过也只会"启动了但没连回来"。
             if (!BrokerProtocol.ValidPipeName(pipeName)) return Result.Fail("代理管道名不合法：" + pipeName);
-            string arguments = "--relay " + pipeName;
+            string arguments = "--relay " + pipeName + (guardOwner == null ? "" : " --guard-v1");
             if (!string.IsNullOrWhiteSpace(nonce)) arguments = BrokerArguments.AddElevated(arguments, nonce);
 
             var job = new Job
@@ -967,6 +970,7 @@ namespace SoulLink.Services
                 SessionId = sessionId,
                 ExePath = agent,
                 Arguments = arguments,
+                ExpectedOwnerSid = guardOwner ?? "",
                 RequireElevated = true,
                 Nonce = nonce,
                 WorkingDir = BrokerInstall.Root,

@@ -123,6 +123,7 @@ internal interface INativeRdpConnection : IAsyncDisposable
 internal interface IVerifiedNativeTabProvider
 {
     bool HasGraphicsPolicy => false;
+    TimeSpan StartupRecoveryWindow => TimeSpan.Zero;
     void BeginGraphicsSequence() { }
     bool TryNextGraphics() => false;
     bool TryContinueGraphics(NativeTabApproval approval) => false;
@@ -251,19 +252,22 @@ internal sealed class NativeTabLifecycle
 
     private bool ExitRequested(long generation) { lock(_lock)return _suppressRetryAtGeneration==generation; }
 
-    internal bool TryStart(NativeTabIntent intent, RdpSessionOperation.Session? passwordLogin = null)
+    internal bool TryStart(NativeTabIntent intent, RdpSessionOperation.Session? passwordLogin = null,
+        RdpSessionOperation.Session? expectedLogin = null)
     {
         if (intent is not (NativeTabIntent.Manual or NativeTabIntent.Auto or NativeTabIntent.Reconnect or NativeTabIntent.PasswordLogin or NativeTabIntent.ScopedLogin))
             return false;
         if (intent == NativeTabIntent.PasswordLogin && (!_target.LocalDelivery || passwordLogin == null)) return false;
         if (intent != NativeTabIntent.PasswordLogin && passwordLogin != null) return false;
+        if (expectedLogin != null && (intent != NativeTabIntent.Auto || !_target.LocalDelivery || expectedLogin.State != "Disc"))
+            return false;
         lock (_lock)
         {
             if (_run is { IsCompleted: false }) return false;
             long generation = ++_generation;
             var cts = new CancellationTokenSource();
             _cts = cts;
-            var login = _target.LocalDelivery && intent == NativeTabIntent.Reconnect ? _status.ExistingLogin : passwordLogin;
+            var login = _target.LocalDelivery && intent == NativeTabIntent.Reconnect ? _status.ExistingLogin : passwordLogin ?? expectedLogin;
             _status = new(generation, NativeTabState.Offline);
             _run = Task.Run(() => Run(generation, intent, login, cts));
             return true;
@@ -412,8 +416,8 @@ internal sealed class NativeTabLifecycle
                     final.WindowsLogin is { } original && await _checkCurrentAsync(Current, ct).ConfigureAwait(false))
                     _graphicsContinuation = (approval, original);
                 // Windows may still report Active while the failed graphics worker exits.
-                // Only a verified failure before the first picture can use the provider's
-                // bounded renderer continuation. Losing a live picture needs a saved grant.
+                // A verified startup failure may continue the same renderer sequence.
+                // Losing an established picture still needs a saved grant.
                 bool resumeGraphics = false;
                 NativeTabApproval? saved = null;
                 bool manualRenderer = manual && final.GraphicsFailure && !approval.PermitUnattended;
@@ -456,7 +460,7 @@ internal sealed class NativeTabLifecycle
                     };
                 if (final.ReconnectRefusal is { } refusal)
                     ApplicationLog.Write("RDP", $"画面重连保护 · {refusal} reason={final.Recovery} generation={generation} attempt={number}", _target.Profile);
-                // A renderer change before the first picture belongs to this one open
+                // A renderer change during startup belongs to this one open
                 // operation. A dropped live connection still needs background consent.
                 bool continuation = final.GraphicsFailure && (final.BeforeCredential || final.WindowsLogin != null) && !background;
                 if (!final.Retry || retry == Backoff.Length || (!continuation && !await _checkCurrentAsync(BackgroundAllowed, ct).ConfigureAwait(false)))
@@ -687,6 +691,7 @@ internal sealed class NativeTabLifecycle
         // The production provider returns only after the exact named login and
         // independently bounded first bitmap were verified; observe this same owner.
         var disconnected = connected.Disconnected;
+        long firstPicture = TimeProvider.System.GetTimestamp();
         var wakeRequest = new TaskCompletionSource<Func<bool>?>(TaskCreationOptions.RunContinuationsAsynchronously);
         Task<Func<bool>?>? pendingWake = wakeRequest.Task;
         var previousRecovery = ReadStatus().PictureRecovery;
@@ -757,8 +762,15 @@ internal sealed class NativeTabLifecycle
             bool verifiedFailure = checkReconnect && ended == NativeTabDisconnect.GraphicsUnavailable &&
                 connected.WindowsReconnectLogin is { LogonTime: > 0 } verified &&
                 (reconnectLogin == null || RdpReconnectSession.SameLogin(verified, reconnectLogin));
+            // Never extend a permit or turn a manual gesture into unattended access.
+            // The provider independently limits transitions and rechecks the original binding.
+            var window = _provider.StartupRecoveryWindow;
+            bool startup = verifiedFailure && intent is (NativeTabIntent.Manual or NativeTabIntent.Reconnect) &&
+                !approval.PermitUnattended &&
+                window > TimeSpan.Zero && window <= TimeSpan.FromSeconds(5) &&
+                TimeProvider.System.GetElapsedTime(firstPicture) <= window;
             return PictureIssue(NativePictureRecoveryReason.PresentationFailed, graphicsLogin) with
-                { LiveGraphicsFailure = true, VerifiedGraphicsFailure = verifiedFailure };
+                { GraphicsFailure = startup, LiveGraphicsFailure = !startup, VerifiedGraphicsFailure = verifiedFailure };
         }
         if (ended == NativeTabDisconnect.GraphicsUnavailable) return new(NativeTabState.GraphicsCandidateUnavailable, false);
         if (ended == NativeTabDisconnect.PicturePresentationFailed)

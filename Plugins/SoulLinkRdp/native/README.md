@@ -1,5 +1,22 @@
 # SoulLink RDP 软件 GFX 原生补丁
 
+## 1.0.14 图形指令与兼容回退
+
+在下节的 1.0.13 源码基础上，将补丁和涉及的 Rust 文件统一为 LF，依次运行 `git -c core.autocrlf=false apply --check gfx-command-batches.patch` 与 `git -c core.autocrlf=false apply gfx-command-batches.patch`。构建命令沿用 1.0.13，仅重建 GFX 动态库。补丁也包含 CPU 位图丢帧测试，保留原来的 `cpu_auto_tests.rs` 作为应用补丁的基线。
+
+- GPU 每组处理 256 条指令，组间让出执行时间。同一条消息最多 64 组，压缩和解压后均保留 4 MiB 限额。跨组延续缓存和帧状态，只在收到真实的 EndFrame 时确认帧。超限、损坏或不支持的消息仍触发失败。
+- 持续显示的 CPU 图形通道首次丢失位图更新时，撤销原画面和输入授权，向支持刷新请求的对端申请完整重绘。只允许在 1500 毫秒内以新的像素校验和完整提交恢复。局部更新不能恢复输入。首帧丢失、重复丢失和无法重绘时保留图形失败信号。原生终止码 0x14 的诊断路径 5 区分通道处理失败（class=1）和解码丢帧（class=2），后者通过 kind、flags 和 profile 记录编码、解码阶段及媒体框架阶段。
+- 模块通过 `ISoulLinkRdpGraphicsPolicy.StartupRecoveryWindow` 提供 3 秒观察期。宿主只接受不超过 5 秒的值。旧模块默认零，旧宿主继续按原策略处理。手动操作仍受原有时限、最多两次切换、会话身份及连接授权限制。长期运行后的自动恢复仍须有后台授权。
+- 通过 `RdpSessionOperationCheck` 检查原桌面身份、回退范围和退出流程。用 `SoulLink.MoraVerify --bitmap-present` 检查新旧签名测试载荷、工作进程原生组件和篡改拒绝。测试载荷不能直接安装或发布。
+
+## 1.0.13 GPU 画面还原
+
+在已应用 1.0.12 输入唤醒补丁的 GFX 源码根目录应用 `gpu-reveal-repaint.patch`。先将 `cpp/packed_present.hpp`、`cpp/gpu_tab_session.inc`、`src/gpu_gfx.rs`、`src/retained_gfx.rs` 和补丁统一为 LF，用 `git -c core.autocrlf=false apply --check` 核验。沿用下节的离线工具链和 `a3-gpu-tab` 构建参数。只重建 `soullink_official_login_a3_gpu.dll`，与同版插件一起按模块流程审核签名。
+
+每次重新可见时，先尝试显示已完整提交的画面。交换链尚未就绪时，原生轮询每隔 100 毫秒可补绘本代次的保留画面，最多等待 1.5 秒。还原重试由模块负责，现有宿主不会重复请求同一次补绘。隐藏、图形重置或成功呈现会结束这轮重绘。补绘沿用既有 ABI，提交序号和输入授权由原有图形提交路径更新。原生状态 `mf_stage=52` 表示本轮补绘等待结束，`mf_stage=53` 表示补绘发生已确认的设备或呈现错误，日志同时保留原 HRESULT。
+
+运行优化档 `cargo test --lib --tests --locked --offline --release --target x86_64-pc-windows-gnullvm --features a3-gpu-tab -- --test-threads=1`。回归覆盖暂态失败后补绘、超过预算、再次显示、图形重置、设备丢失及绘制序号。硬件验收在真实客户端窗口最小化和还原时核对静止桌面与 AVC444 或 AVC444v2 帧，分别覆盖协商支持远端停图与持续传输的场景。
+
 ## 1.0.12 按连接唤醒键鼠输入
 
 桌面工作进程分别在位图和 GFX 组件中协商 `sl_native_input_wake_bind_v1` 与 `sl_native_input_wake_signal_v1`。前者只允许拥有会话的线程在首次轮询前调用，后者只接收一次绑定的通知编号。连接释放时销毁注册。通知不携带输入，也不改变登录、屏幕可见性、绘制序号、授权或凭据。读到部分网络数据时保留原 Framed 缓冲区。正在进行的解码、绘制和写操作仍按原顺序执行。

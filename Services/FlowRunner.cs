@@ -127,11 +127,11 @@ namespace SoulLink.Services
         /// 会话操作执行桥（3.3.49）。
         /// ★ 由 UI 层（MainWindow/ConsolePage）在启动时注册，把「登录/注销/重连」
         ///   的动作转发给真正掌握 RDP 控件与画面页的 ConsolePage 执行。
-        ///   流程执行器只负责按目标账号解析用户名，不直接碰 ActiveX。
+        ///   授权桥传递原账号对象，避免异步切到 UI 后按用户名误选另一条配置。
         ///   未注册时（例如纯测试环境）返回「当前环境不支持会话操作」。
         /// </summary>
         public static Func<string, SessionOpKind, int, Task<(bool ok, string msg)>>? SessionOpBridge;
-        internal static Func<string, SessionOpKind, int, Func<bool>, Task<(bool ok, string msg)>>? AuthorizedSessionOpBridge;
+        internal static Func<Account, SessionOpKind, int, Func<bool>, Task<(bool ok, string msg)>>? AuthorizedSessionOpBridge;
 
         public enum SessionOpKind { Login = 0, Logoff = 1, Reconnect = 2 }
 
@@ -928,8 +928,14 @@ namespace SoulLink.Services
                         // ★ 3.3.49：会话操作。目标账号取「节点 user 优先，否则流程账号」。
                         var bridge = AuthorizedSessionOpBridge;
                         if (bridge == null) return (false, "会话操作未就绪（控制台未注册）");
-                        string user = UserOf(accountId, cfg);
-                        var kind = a.Type switch
+                        var target = cfg.Accounts.SingleOrDefault(account => account?.Id == accountId);
+                        if (target == null) return (false, "找不到目标会话账号。");
+                        string user = target.UserName;
+                        var backend = target.RdpBackend;
+                        var address = ModuleMessaging.RdpTarget.From(target);
+                        var credential = target.PasswordCipher;
+                        var actionType = a.Type;
+                        var kind = actionType switch
                         {
                             FlowNodeType.ActSessionLogin => SessionOpKind.Login,
                             FlowNodeType.ActSessionLogoff => SessionOpKind.Logoff,
@@ -937,10 +943,12 @@ namespace SoulLink.Services
                         };
                         int wait = a.Type == FlowNodeType.ActSessionLogin ? a.GetInt("waitSeconds", 0) : 0;
                         string bareUser = SessionService.BareName(user);
-                        bool SelectedSession() => allowed() && UserOf(accountId, cfg) == user && bareUser.Length > 0 &&
+                        bool SelectedSession() => allowed() && ReferenceEquals(App.Config, cfg) && a.Type == actionType &&
+                            target.RdpBackend == backend && ModuleMessaging.RdpTarget.From(target) == address &&
+                            target.PasswordCipher == credential && bareUser.Length > 0 &&
                             cfg.Accounts.Count(account => account != null && string.Equals(SessionService.BareName(account.UserName),
                                 bareUser, StringComparison.OrdinalIgnoreCase)) == 1;
-                        var res = await bridge(user, kind, wait, SelectedSession)
+                        var res = await bridge(target, kind, wait, SelectedSession)
                             .ConfigureAwait(false);
                         return (res.ok, res.msg);
                     }

@@ -1,0 +1,15 @@
+<Project>
+  <ItemGroup>
+    <!-- The independent launcher still compiles these same files. Do not vendor a second copy. -->
+    <Compile Include="$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.cs" Link="Receiver/HostLaunchAgent.cs" />
+    <Compile Include="$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.Actions.cs" Link="Receiver/HostLaunchAgent.Actions.cs" />
+    <Compile Include="$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.Hosted.cs" Link="Receiver/HostLaunchAgent.Hosted.cs" />
+    <!-- Device DTOs only. The desktop supplies the log hooks in DesktopReceiver.cs. -->
+    <Compile Include="$(NexusBgiDeviceContracts)" Link="Receiver/HostLaunchContracts.cs" />
+  </ItemGroup>
+  <Target Name="ValidateInputs" BeforeTargets="ResolveAssemblyReferences">
+    <Error Condition="'$(NexusBgiDeviceContracts)' == '' Or !Exists('$(NexusBgiDeviceContracts)')" Text="请用 NexusBgiDeviceContracts 指定共享设备契约 HostLaunchContracts.cs。" />
+    <Error Condition="'$(SoulLinkHostAssembly)' == '' Or !Exists('$(SoulLinkHostAssembly)')" Text="请用 SoulLinkHostAssembly 指定已构建的 SoulLink.dll。" />
+    <Error Condition="'$(NexusBgiSourceRoot)' == '' Or !Exists('$(NexusBgiSourceRoot)/MultiplayerHoeingAssistant/Services/HostLaunchAgent.Hosted.cs')" Text="请用 NexusBgiSourceRoot 指定提供内置接令接口的茶包助手源码。" />
+  </Target>
+</Project>

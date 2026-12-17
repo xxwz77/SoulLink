@@ -14,6 +14,7 @@ public sealed class SoulLinkRdpPlugin : ISoulLinkRdpModule, IDesktopModuleUpdate
 
     public string Id => "soullink-rdp";
     public bool SupportsCpuGfx => true;
+    public TimeSpan StartupRecoveryWindow => TimeSpan.FromSeconds(3);
     public bool SupportsConfiguredLocalGfx => true;
     public TimeSpan PollStallTimeout => TimeSpan.FromSeconds(15);
     public TimeSpan PresentationWarningDelay => TimeSpan.FromSeconds(5);

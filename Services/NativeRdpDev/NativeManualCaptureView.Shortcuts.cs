@@ -119,7 +119,14 @@ internal sealed partial class NativeManualCaptureView
         }
         if (!Looking) return false;
         if (LookValid() && b is MouseButton.Left or MouseButton.Middle or MouseButton.Right)
-            _lookQueue?.EnqueueButton(b.ToString().ToLowerInvariant(),down);
+        {
+            // Use the same picture transform as desktop clicks, not accumulated
+            // raw deltas. An out-of-picture release still has to reach the peer.
+            bool mapped = MapMouse(e, _lookScope, out var pixel);
+            if (mapped || !down)
+                _lookQueue?.EnqueueButton(b.ToString().ToLowerInvariant(), down,
+                    mapped ? new Relay.LookPointerTarget(pixel.X, pixel.Y, _lookScope.Width, _lookScope.Height) : null);
+        }
         return e.Handled=true;
     }
 

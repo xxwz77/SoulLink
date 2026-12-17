@@ -10,6 +10,7 @@ using System.Windows.Media;
 using System.Windows.Media.Imaging;
 using System.Windows.Threading;
 using SoulLink.Services;
+using SoulLink.Relay;
 using Rectangle = System.Drawing.Rectangle;
 
 internal static class NativeRdpPointerCheck
@@ -40,6 +41,8 @@ internal static class NativeRdpPointerCheck
         {
             window.Show();
             window.UpdateLayout();
+            CheckResizeBorder(window);
+            CheckLookTargets();
             cpu.Poll();
             gpu.Poll();
             Require(cpu.State == NativeManualCondition.Locked && gpu.State == NativeManualCondition.Locked, "both pictures start protected");
@@ -75,6 +78,55 @@ internal static class NativeRdpPointerCheck
             Console.WriteLine("PASS: WPF CPU/GPU capture routing, 350ms hold across status polling, local release, pointer-leave relock, and tile switching");
         }
         finally { window.Close(); }
+    }
+
+    private static void CheckResizeBorder(Window window)
+    {
+        var desktop = new Rectangle(-12000, -8000, 24000, 16000);
+        var current = desktop;
+        var clip = new CursorClip.Ownership(() => current, area => { current = area ?? desktop; return true; }, () => desktop);
+        var rect = NativeRdpPictureGeometry.ScreenPixels(window, new Rect(window.RenderSize));
+        int l = rect.X, t = rect.Y, r = l + rect.Width - 1, b = t + rect.Height - 1;
+        int mx = (l+r)/2, my = (t+b)/2;
+        var edges = new[] { (l,my,10), (r,my,11), (mx,t,12), (mx,b,15),
+            (l,t,13), (r,t,14), (l,b,16), (r,b,17) };
+        nint Hit(int x, int y)
+        {
+            bool handled = false;
+            nint packed = (nint)(uint)((y << 16) | (x & 0xffff));
+            var hit = WindowResizeHit.Test(window, packed, clip, ref handled);
+            Require(handled == (hit != 0), "only a border hit consumes the message");
+            return hit;
+        }
+        foreach (var (x,y,hit) in edges) Require(Hit(x,y) == hit, "ordinary resize");
+        Require(clip.Apply(new(l,t,rect.Width,rect.Height)), "capture full picture");
+        foreach (var (x,y,_) in edges) Require(Hit(x,y) == 1, "captured edge remains client area");
+        Require(Hit(mx,my) == 0, "interior is left to WPF");
+        Require(clip.Apply(new(l,t,mx-l,rect.Height)), "capture left tile");
+        Require(Hit(l,my) == 1 && Hit(r,my) == 11 && Hit(mx,t) == 12, "only captured pixels override resizing");
+        clip.Release();
+        foreach (var (x,y,hit) in edges) Require(Hit(x,y) == hit, "resize restored after exit");
+        Console.WriteLine("PASS: all eight resize hits, signed screen positions, tile bounds and release");
+    }
+
+    private static void CheckLookTargets()
+    {
+        foreach (double scale in new[] { .5, .75, 1, 1.25, 1.5 })
+        foreach (var (x,y) in new[] { (0,0), (1919,0), (0,1079), (1919,1079), (960,540) })
+        {
+            Require(NativeInputPixelMap.TryMap((x+.5)*scale, (y+.5)*scale, 1920*scale, 1080*scale,
+                1920, 1080, false, out var pixel), "picture click maps to desktop");
+            var target = new LookPointerTarget(pixel.X, pixel.Y, 1920, 1080);
+            int calls = 0;
+            bool Move(int px,int py) { calls++; return px == x && py == y; }
+            Require(target.Align(true,1920,1080,Move) && calls == 1, "correct visible cursor drift");
+            Require(target.Align(false,1920,1080,Move) && calls == 1, "hidden game cursor keeps relative movement");
+            Require(!target.Align(true,1280,720,Move) && calls == 1, "reject stale desktop dimensions");
+        }
+        Require(!new LookPointerTarget(-1,0,1920,1080).Align(true,1920,1080,(_,_) => true) &&
+            !new LookPointerTarget(1920,0,1920,1080).Align(true,1920,1080,(_,_) => true),
+            "invalid edge positions do not move the remote cursor");
+        Console.WriteLine("PASS: visible cursor correction, hidden cursor, scale, invalid coordinates and resolution change");
     }
 
     private static void CheckFreeLookPointer(FrameworkElement surface)

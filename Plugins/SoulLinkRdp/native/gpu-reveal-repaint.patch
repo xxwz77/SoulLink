@@ -1,0 +1,354 @@
+--- a/cpp/packed_present.hpp
++++ b/cpp/packed_present.hpp
+@@ -88,7 +88,8 @@
+         context->OMSetRenderTargets(0,nullptr,nullptr);
+         target.Reset();
+         HRESULT hr=swap->ResizeBuffers(0,width,height,DXGI_FORMAT_UNKNOWN,swapFlags);
+-        if (FAILED(hr)) return hr;
++        // A positive DXGI transition status does not resize the buffers.
++        if (hr!=S_OK) return hr;
+         w=width; h=height; return BindTarget();
+     }
+     HRESULT ResizeToClient(HWND window) {
+--- a/cpp/gpu_tab_session.inc
++++ b/cpp/gpu_tab_session.inc
+@@ -208,7 +208,8 @@
+     // Match the full client area, not the clipped region. The raster stays
+     // on the same GPU while the shader maps it into the newly sized buffer.
+     hr=tab->presenter.ResizeToClient(tab->window);
+-    if(hr==DXGI_ERROR_WAS_STILL_DRAWING || hr==DXGI_STATUS_MODE_CHANGE_IN_PROGRESS)return S_FALSE;
++    if(hr==DXGI_ERROR_WAS_STILL_DRAWING || hr==DXGI_STATUS_OCCLUDED ||
++       hr==DXGI_STATUS_MODE_CHANGE_IN_PROGRESS || hr==DXGI_STATUS_MODE_CHANGED)return S_FALSE;
+     if(hr!=S_OK)return hr;
+     if(FAILED(hr=tab->presenter.Draw(source)))return hr;
+     o->stage=47;
+@@ -221,7 +222,7 @@
+         o->stage=48;
+         return S_FALSE;
+     }
+-    if(hr==DXGI_STATUS_OCCLUDED || hr==DXGI_STATUS_MODE_CHANGE_IN_PROGRESS){
++    if(hr==DXGI_STATUS_OCCLUDED || hr==DXGI_STATUS_MODE_CHANGE_IN_PROGRESS || hr==DXGI_STATUS_MODE_CHANGED){
+         o->stage=49;
+         return S_FALSE;
+     }
+--- a/src/gpu_gfx.rs
++++ b/src/gpu_gfx.rs
+@@ -223,6 +223,24 @@
+     }
+ }
+
++enum RevealRepaint {
++    Idle,
++    Pending { next: Instant, until: Instant },
++    Expired,
++}
++
++impl RevealRepaint {
++    const INTERVAL: Duration = Duration::from_millis(100);
++    const BUDGET: Duration = Duration::from_millis(1500);
++
++    fn pending(&self)->Option<(Instant,Instant)> {
++        match *self {
++            Self::Pending{next,until}=>Some((next,until)),
++            _=>None,
++        }
++    }
++}
++
+ pub(crate) struct GpuProbe{
+     target:Target,ticket:Arc<Ticket>,diag:Diag,size:(u16,u16),
+     offer:Vec<CapabilitySet>,caps:Option<CapabilitySet>,
+@@ -236,6 +254,7 @@
+     pending:PendingGraphics,z:Decompressor,decoded:Vec<u8>,ack_count:u32,
+     codec_frames:u64,presented_codec_frame:u64,
+     cadence:PresentCadence, present_pending:bool,visible:bool, committed:Option<(u32,u32)>, sequence:u64,generation:u64,verified:bool,base:bool,pending_mixed:bool,failed:bool,channel:Option<u32>,
++    reveal_repaint: RevealRepaint,
+ }
+ fn graphics_offer(automatic:bool,avc_available:bool)->Vec<CapabilitySet> {
+     if automatic && avc_available {return gpu_avc_offer(true);}
+@@ -257,7 +276,7 @@
+             fixture_pixels:None,
+             pending:PendingGraphics::default(),z:Decompressor::new(),
+             decoded:Vec::new(),ack_count:0,codec_frames:0,presented_codec_frame:0,cadence:PresentCadence::default(),present_pending:false,visible:true,committed:None,sequence:0,generation:1,verified:false,base:false,
+-            pending_mixed:false,failed:false,channel:None}
++            pending_mixed:false,failed:false,channel:None,reveal_repaint:RevealRepaint::Idle}
+     }
+     fn update_status(&self, change:impl FnOnce(&mut Status)) {
+         if let Ok(mut status)=self.target.evidence.lock(){change(&mut status);}
+@@ -270,6 +289,7 @@
+             let dropped=self.active.take().is_some();
+             self.failed=true;
+             self.verified=false;
++            self.reveal_repaint=RevealRepaint::Idle;
+             self.clear_cache();
+             self.native.take();
+             self.update_status(|status|{
+@@ -316,6 +336,7 @@
+         self.verified=false;
+         self.committed=None;
+         self.present_pending=false;
++        self.reveal_repaint=RevealRepaint::Idle;
+         self.base=false;
+         self.pending_mixed=false;
+         // ResetGraphics revokes the output proof, while ClearCodec and the
+@@ -649,6 +670,7 @@
+             self.update_status(|s|s.dropped=s.dropped.saturating_add(1));
+             return Ok(());
+         }
++        self.reveal_repaint=RevealRepaint::Idle;
+         self.update_status(|s|s.presented=s.presented.saturating_add(1));
+         if mask!=0 {
+             self.presented_codec_frame=self.codec_frames;
+@@ -700,11 +722,70 @@
+
+     fn set_visible(&mut self,visible:bool)->PduResult<()> {
+         let revealed=visible && !self.visible;
++        let now=Instant::now();
+         self.visible=visible;
+         // Repaint the committed frame immediately on reveal, even if the peer
+         // is idle. Normal polling also flushes the latest coalesced complete frame.
+-        if revealed && self.committed.is_some() {self.present_pending=true;}
+-        self.present_if_ready(revealed)
++        if !visible {
++            self.reveal_repaint=RevealRepaint::Idle;
++        } else if revealed {
++            self.present_pending |= self.committed.is_some();
++            if self.verified {
++                self.reveal_repaint=RevealRepaint::Pending {
++                    next:now+RevealRepaint::INTERVAL,
++                    until:now+RevealRepaint::BUDGET,
++                };
++            }
++        }
++        self.present_if_ready(revealed)?;
++        self.retry_reveal_repaint(now, Self::repaint_retained)
++    }
++
++    fn repaint_retained(&self)->i32 {
++        if self.failed || !self.verified {return 2;}
++        self.native.as_ref().map_or(2,|native|unsafe{sl_gpu_tab_repaint_frozen(native.handle)})
++    }
++
++    fn observe_reveal_repaint(&mut self, hr:i32)->PduResult<()> {
++        // Cached pixels may repair the local window. Only a committed live
++        // presentation may advance the sequence or restore input permission.
++        if hr==0 {
++            self.reveal_repaint=RevealRepaint::Idle;
++        }
++        if hr<0 {
++            self.update_status(|status|status.stage=53);
++            return Err(self.fail(Reason::DecodeOrCompose,hr));
++        }
++        Ok(())
++    }
++
++    fn retry_reveal_repaint(&mut self, now:Instant, repaint:impl FnOnce(&Self)->i32)->PduResult<()> {
++        let Some((next,until))=self.reveal_repaint.pending() else{return Ok(());};
++        if now>=until {
++            self.reveal_repaint=RevealRepaint::Expired;
++            // A covered window may stay occluded. Ordinary updates may still
++            // present later without turning display occlusion into a disconnect.
++            self.update_status(|status|status.stage=52);
++            return Ok(());
++        }
++        if now<next {return Ok(());}
++        self.reveal_repaint=RevealRepaint::Pending{next:now+RevealRepaint::INTERVAL,until};
++        self.observe_reveal_repaint(repaint(self))
++    }
++
++    fn repaint_from_host(&mut self, repaint:impl FnOnce(&Self)->i32)->u32 {
++        match self.reveal_repaint {
++            RevealRepaint::Idle=>repaint(self) as u32,
++            // The present loop owns this repaint. The host will not retry
++            // status 2 and cannot consume the bounded retry budget.
++            RevealRepaint::Pending{..}=>2,
++            RevealRepaint::Expired=>{
++                let hr=repaint(self);
++                let _=self.observe_reveal_repaint(hr);
++                // A later paint event may try again once after the budget.
++                if hr==1 {2} else {hr as u32}
++            }
++        }
+     }
+
+     fn command(&mut self,pdu:GfxPdu,command_id:u16,replies:&mut Vec<DvcMessage>)->PduResult<()> {
+@@ -857,8 +938,11 @@
+     Some(change(channel.processor_mut()))
+ }
+
+-pub(crate) fn live_retry_deadline(result:&ConnectionResult)->Option<Instant> {
+-    probe(result)?.live_retry_deadline()
++pub(crate) fn retry_deadline(result:&ConnectionResult, allow_live_retry:bool)->Option<Instant> {
++    let probe=probe(result)?;
++    let reveal=probe.reveal_repaint.pending().map(|(next,until)|next.min(until));
++    let live=if allow_live_retry {probe.live_retry_deadline()} else {None};
++    reveal.into_iter().chain(live).min()
+ }
+
+ pub(crate) fn first_present_retry_deadline(result:&ConnectionResult)->Option<Instant> {
+@@ -874,11 +958,7 @@
+ }
+
+ pub(crate) fn repaint_frozen(result:&mut ConnectionResult)->u32 {
+-    change_probe(result,|probe|{
+-        if probe.failed || !probe.verified {return 2;}
+-        // A host-side redraw cannot establish a new codec frame or input proof.
+-        probe.native.as_ref().map_or(2,|native|unsafe{sl_gpu_tab_repaint_frozen(native.handle)} as u32)
+-    }).unwrap_or(2)
++    change_probe(result,|probe|probe.repaint_from_host(GpuProbe::repaint_retained)).unwrap_or(2)
+ }
+
+ pub(crate) fn set_reduced(result:&mut ConnectionResult,reduced:bool)->bool {
+@@ -1073,6 +1153,97 @@
+         assert_eq!(probe.live_retry_deadline(),None);
+     }
+
++    fn revealed_verified_probe()->GpuProbe {
++        let target=Target{hwnd:0,low:0,high:0,offer:1,evidence:Arc::default()};
++        let mut probe=GpuProbe::new(target,Arc::new(Ticket::default()),Arc::default(),(320,192));
++        probe.mapped=Some(1);
++        probe.sequence=11;
++        probe.verified=true;
++        probe.set_visible(false).unwrap();
++        // A partially decoded frame must not be presented as the current picture.
++        probe.active=Some(Frame{wire:12,changed:true,codec_mask:1});
++        probe.committed=Some((11,1));
++        probe.set_visible(true).unwrap();
++        probe
++    }
++
++    #[test]
++    fn reveal_retries_a_retained_picture_without_publishing_another_frame() {
++        let mut probe=revealed_verified_probe();
++        let due=probe.reveal_repaint.pending().unwrap().0;
++        probe.retry_reveal_repaint(due-Duration::from_millis(1), |_| panic!("wait until due")).unwrap();
++        probe.retry_reveal_repaint(due, |_| 1).unwrap(); // resize, busy, or occluded
++        probe.retry_reveal_repaint(due, |_| panic!("one attempt per interval")).unwrap();
++        probe.retry_reveal_repaint(due+RevealRepaint::INTERVAL, |_| 2).unwrap(); // no cached pixels yet
++        probe.retry_reveal_repaint(due+2*RevealRepaint::INTERVAL, |_| 0).unwrap();
++        assert!(probe.reveal_repaint.pending().is_none());
++        assert_eq!(probe.sequence,11);
++        assert_eq!(probe.target.evidence.lock().unwrap().presented,0);
++        assert!(probe.present_pending); // a complete live update still has to present
++    }
++
++    #[test]
++    fn reveal_repaint_is_bounded_and_a_new_visibility_interval_rearms_it() {
++        let mut probe=revealed_verified_probe();
++        let deadline=probe.reveal_repaint.pending().unwrap().1;
++        let other=revealed_verified_probe();
++        let mut attempts=0;
++        while let Some((next,until))=probe.reveal_repaint.pending() {
++            let due=next.min(until);
++            probe.retry_reveal_repaint(due, |_| {attempts+=1;1}).unwrap();
++        }
++        assert_eq!(attempts,14);
++        assert_eq!(probe.target.evidence.lock().unwrap().stage,52);
++        assert!(!probe.failed);
++        probe.retry_reveal_repaint(deadline, |_| panic!("expired")).unwrap();
++        probe.set_visible(true).unwrap();
++        assert!(probe.reveal_repaint.pending().is_none());
++        assert!(other.reveal_repaint.pending().is_some() && !other.failed);
++        probe.set_visible(false).unwrap();
++        probe.set_visible(true).unwrap();
++        assert!(probe.reveal_repaint.pending().is_some());
++        probe.set_visible(false).unwrap();
++        assert!(probe.reveal_repaint.pending().is_none());
++    }
++
++    #[test]
++    fn reveal_repaint_retires_on_live_present_or_graphics_reset() {
++        let mut probe=revealed_verified_probe();
++        probe.observe_present(12,1,0,Instant::now()).unwrap();
++        assert!(probe.reveal_repaint.pending().is_none());
++        assert_eq!(probe.sequence,12);
++
++        let mut probe=revealed_verified_probe();
++        probe.reset_generation();
++        assert!(probe.reveal_repaint.pending().is_none());
++        assert_eq!(probe.repaint_retained(),2); // retired device pixels are gone
++    }
++
++    #[test]
++    fn reveal_repaint_owns_transient_retries_requested_by_older_hosts() {
++        let mut probe=revealed_verified_probe();
++        assert_eq!(probe.repaint_from_host(|_| panic!("native pump owns retry")),2);
++        let deadline=probe.reveal_repaint.pending().unwrap().1;
++        probe.retry_reveal_repaint(deadline, |_| panic!("expired")).unwrap();
++        assert_eq!(probe.repaint_from_host(|_| 1),2);
++        assert!(probe.reveal_repaint.pending().is_none() && !probe.failed);
++
++        assert_eq!(probe.repaint_from_host(|_| 0),0); // a later explicit repaint succeeds
++        assert_eq!(probe.repaint_from_host(|_| 1),1); // ordinary repaint contract restored
++    }
++
++    #[test]
++    fn reveal_repaint_reported_device_loss_uses_the_existing_failure_channel() {
++        let mut probe=revealed_verified_probe();
++        let due=probe.reveal_repaint.pending().unwrap().0;
++        let device_removed=0x887a0005_u32 as i32;
++        assert!(probe.retry_reveal_repaint(due, |_| device_removed).is_err());
++        assert!(probe.failed && !probe.verified && probe.reveal_repaint.pending().is_none());
++        let status=probe.target.evidence.lock().unwrap();
++        assert_eq!((status.reason,status.hresult,status.stage),(Reason::DeviceRemoved as u32,device_removed as u32,53));
++        assert_eq!(probe.sequence,11);
++    }
++
+     #[test]
+     fn reduced_presentation_is_bounded_and_reveal_or_normal_can_present_immediately() {
+         let start=Instant::now();
+--- a/src/retained_gfx.rs
++++ b/src/retained_gfx.rs
+@@ -190,8 +190,6 @@
+         let gpu=crate::gpu_gfx::is_attached(result);
+         #[cfg(not(feature="a3-gpu-tab"))]
+         let gpu=false;
+-        #[cfg(feature="a3-gpu-tab")]
+-        if gpu && _gpu_idle.is_none() && crate::gpu_gfx::set_visible(result,_gpu_visible).is_err() {return self.stop(Stop::GpuFallback);}
+         if gpu && out.is_some(){return self.stop(Stop::SurfaceDimensionsRejected);}
+         #[cfg(feature="a3-gpu-tab")]
+         if let Some(idle)=_gpu_idle {
+@@ -213,16 +211,17 @@
+                 output.record(frames,now);
+                 let may_present=output.may_present(frames,between,framed.peek().is_empty());
+                 gpu_visible &= may_present;
+-                if crate::gpu_gfx::set_visible(result,gpu_visible).is_err() {return self.stop(Stop::GpuFallback);}
+-                if gpu_visible {
++            }
++            #[cfg(feature="a3-gpu-tab")]
++            if gpu {
++                if crate::gpu_gfx::failed(result) || crate::gpu_gfx::set_visible(result,gpu_visible).is_err() {
++                    let _=self.release_manual_input(framed,key,INPUT_RELEASE_LIMIT).await;
++                    return self.stop(Stop::GpuFallback);
++                }
++                if gpu_visible && let Some(output)=self.remote_output.as_mut() {
+                     let (_,presented,_,_)=crate::gpu_gfx::output_progress(result);
+-                    self.remote_output.as_mut().expect("existing GPU output").observe_present(presented);
+-                }
+-            }
+-            #[cfg(feature="a3-gpu-tab")]
+-            if gpu && crate::gpu_gfx::failed(result) {
+-                let _=self.release_manual_input(framed,key,INPUT_RELEASE_LIMIT).await;
+-                return self.stop(Stop::GpuFallback);
++                    output.observe_present(presented);
++                }
+             }
+             #[cfg(feature="a3-gpu-tab")]
+             let gpu_presentation=if gpu {crate::gpu_gfx::presentation(result)}else{None};
+@@ -273,11 +272,11 @@
+             }
+             let remaining = deadline.saturating_duration_since(Instant::now());
+             if remaining.is_zero() { return self.report(Stop::Budget, 0); }
+-            // Wake once at the DXGI retry deadline rather than waiting up to
+-            // a whole transport poll for another packet on a static desktop.
+-            #[cfg(feature="a3-gpu-tab")]
+-            let retry=if gpu && gpu_visible && !retried && self.remote_output.is_some() {
+-                crate::gpu_gfx::live_retry_deadline(result).filter(|at|*at<deadline)
++            // A static desktop may send no packets after the window is
++            // shown. Wake once within this poll to retry the local swap chain.
++            #[cfg(feature="a3-gpu-tab")]
++            let retry=if gpu && gpu_visible && !retried {
++                crate::gpu_gfx::retry_deadline(result,self.remote_output.is_some()).filter(|at|*at<deadline)
+             }else{None};
+             #[cfg(feature="a3-gpu-tab")]
+             let remaining=retry.map_or(remaining,|at|at.saturating_duration_since(Instant::now()));

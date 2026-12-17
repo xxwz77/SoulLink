@@ -984,6 +984,13 @@ internal sealed partial class CoopWaitRoomControl : UserControl
             {
                 if (online.Value)
                 {
+                    if (access.RoleWindow(s)?.RoleAt(DateTime.Now) == LocalRole.Alternate &&
+                        access.ReadRoleSettings(s) is { LocalAccountId: { Length: > 0 } id } &&
+                        CoopSoloPrerequisite.WaitingReason(id, DateTime.Now) is { } wait)
+                    {
+                        _status.Text = wait;
+                        return;
+                    }
                     var result = await access.JoinOnlineAsync(s, Guid.NewGuid(), () => access.IsAuthorized(s), ct);
                     if (result == CoopWriteOutcome.Rejected) _roomSettings.Refresh(force: true);
                     bool standby = access.ReadRoleSettings(s)?.Main == true && access.CurrentLeaseRole(s).Role == LocalRole.Alternate;
