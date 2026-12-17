@@ -506,6 +506,7 @@ namespace SoulLink.Services
         internal static event Action<RunClose>? LiveRunClosed;
         // Wakes readers after persistence. Match the candidate to a current dispatch before acting on it.
         internal static event Action<string>? LiveCoopProhibitionRecorded;
+        internal static event Action<string, long>? LiveCoopHostSeatChanged;
         internal sealed record FeedbackLogMatch(string Account, string File, long TsMs, string Message, string Kind);
         internal static event Action<FeedbackLogMatch>? LiveFeedbackLogMatched;
 
@@ -637,13 +638,13 @@ namespace SoulLink.Services
         /// <summary>原始行入队。只追加/幂等，不做“有效性”筛选；IO 仅后台线程执行。</summary>
         public static void AddRawEvents(IReadOnlyList<RawEvent> rows) => AddCollectedRawEvents(rows, false);
 
-        internal static void AddCollectedRawEvents(IReadOnlyList<RawEvent> rows, bool notifyCoopProhibition)
+        internal static void AddCollectedRawEvents(IReadOnlyList<RawEvent> rows, bool notifyLiveCoop)
         {
             if (rows == null || rows.Count == 0) return;
             var copy = rows.Where(r => r != null && !string.IsNullOrWhiteSpace(r.RawId)
                 && !string.IsNullOrWhiteSpace(r.Account)).Select(r => r with { }).ToArray();
             if (copy.Length == 0) return;
-            Core.Value.EnqueueWrite(db => WriteRawEvents(db, copy, notifyCoopProhibition));
+            Core.Value.EnqueueWrite(db => WriteRawEvents(db, copy, notifyLiveCoop));
         }
 
         /// <summary>事实查询：按账号、文件、时间范围取原始行；不做业务筛选。</summary>
@@ -688,7 +689,7 @@ namespace SoulLink.Services
         {
             using var command = db.CreateCommand();
             command.CommandText = """
-                SELECT ts_ms, src_file, raw_text, raw_id, anchor FROM raw_event
+                SELECT ts_ms, src_file, raw_text, raw_id, anchor, logger FROM raw_event
                 WHERE account=$account AND ts_ms BETWEEN $from AND $until AND raw_truncated=0
                   AND (anchor IN ($anchor,$prohibition,'route_coop_context','run_start','run_finish','run_fail','run_cancel','run_interrupt',
                                   'run_interrupt_request','script_start','script_end')
@@ -709,7 +710,11 @@ namespace SoulLink.Services
                 string? physicalSource = ReadPhysicalLogSource(account, file, rawId);
                 long sequence = physicalSource != null && reader.GetString(4) == BgiLogParser.CoopProhibitionAnchor
                     ? CoopProhibitionSequence(rawId) : 0;
-                lines.Add(new(reader.GetInt64(0), physicalSource ?? file, reader.GetString(2), sequence));
+                lines.Add(new(reader.GetInt64(0), physicalSource ?? file, reader.GetString(2), sequence)
+                {
+                    DailyFile = physicalSource == null ? null : file,
+                    ProcessScope = reader.GetString(5)
+                });
             }
             return lines.Count <= 20000 ? lines : [];
         }
@@ -1015,7 +1020,7 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                 return new RunLogPage(rows, null);
             }, null, default);
 
-        private static void WriteRawEvents(SqliteConnection db, IReadOnlyList<RawEvent> rows, bool notifyCoopProhibition)
+        private static void WriteRawEvents(SqliteConnection db, IReadOnlyList<RawEvent> rows, bool notifyLiveCoop)
         {
             using var cmd = db.CreateCommand();
             using var tx = cmd.Transaction == null ? db.BeginTransaction() : null;
@@ -1028,6 +1033,7 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
             foreach (string name in names) cmd.Parameters.Add(name, SqliteType.Text);
             HashSet<string>? changed = null;
             HashSet<string>? prohibitions = null;
+            Dictionary<string, long>? hostUpdates = null;
             foreach (var row in rows)
             {
                 object?[] values = { row.RawId,row.Account,row.SrcFile,row.ChunkOffset,row.LineOffset,row.LineNo,
@@ -1037,11 +1043,23 @@ WHERE e.account=$account AND e.src_file=$file AND e.source_day=$day AND e.ts_ms 
                 if (cmd.ExecuteNonQuery() == 0 || !row.TsMs.HasValue) continue;
                 if (!string.Equals(row.Account, _moraIngestAccount, StringComparison.Ordinal))
                     (changed ??= new(StringComparer.Ordinal)).Add(row.Account);
-                if (notifyCoopProhibition && row.Anchor == BgiLogParser.CoopProhibitionAnchor)
+                if (!notifyLiveCoop) continue;
+                if (row.Anchor == BgiLogParser.CoopProhibitionAnchor)
                     (prohibitions ??= new(StringComparer.Ordinal)).Add(row.Account);
+                if (LiveCoopHostSeatChanged != null && !row.RawTruncated &&
+                    BgiLogParser.MayConfirmHostSeatChange(row.Anchor, row.RawText))
+                {
+                    hostUpdates ??= new(StringComparer.Ordinal);
+                    hostUpdates[row.Account] = Math.Max(hostUpdates.GetValueOrDefault(row.Account), row.TsMs.Value);
+                }
             }
             if (changed != null) ReviseMoraAccounts(db, cmd.Transaction, changed);
             tx?.Commit();
+            if (hostUpdates != null)
+                AfterIngestCommit(() =>
+                {
+                    foreach (var (account, time) in hostUpdates) LiveCoopHostSeatChanged?.Invoke(account, time);
+                });
             if (prohibitions != null)
                 AfterIngestCommit(() =>
                 {

@@ -18,7 +18,15 @@ namespace SoulLink.Views;
 
 internal sealed partial class CoopPresenceAccess
 {
-    private readonly ConcurrentDictionary<string, CoopPresenceRide> _localHosts = new(StringComparer.Ordinal);
+    private sealed class HostWatch(CoopSelection selection, CoopPresenceRide ride, string recordAccount)
+    {
+        internal CoopSelection Selection { get; } = selection;
+        internal CoopPresenceRide Ride { get; } = ride;
+        internal string RecordAccount { get; } = recordAccount;
+        internal CoopHostSeatReports Reports { get; } = new();
+    }
+
+    private readonly ConcurrentDictionary<string, HostWatch> _localHosts = new(StringComparer.Ordinal);
     private readonly ConcurrentDictionary<Guid, HostRuntimeObservation> _hostRuntime = new();
     private readonly Dictionary<Guid, Task> _prohibitionWork = [];
 
@@ -76,9 +84,25 @@ internal sealed partial class CoopPresenceAccess
         }
     }
 
+    private void OnLiveCoopHostSeatChanged(string account, long atMs)
+    {
+        // Called after commit on the log writer. Only enqueue a read; never wait for network I/O here.
+        foreach (var (id, watch) in _localHosts)
+        {
+            if (!string.Equals(account, watch.RecordAccount, StringComparison.OrdinalIgnoreCase) ||
+                watch.Ride.DispatchedAt is not { } dispatched || atMs < dispatched.ToUnixTimeMilliseconds()) continue;
+            lock (_gate)
+            {
+                if (_localHosts.TryGetValue(id, out var current) && current == watch)
+                    QueueAssignmentWork(watch.Selection);
+            }
+        }
+    }
+
     private void OnHostRuntimeChanged(LocalAccountState state)
     {
-        if (!_localHosts.TryGetValue(state.AccountId, out var ride) || ride.DispatchedAt is not { } dispatched) return;
+        if (!_localHosts.TryGetValue(state.AccountId, out var watch) || watch.Ride.DispatchedAt is not { } dispatched) return;
+        var ride = watch.Ride;
         if (!state.BgiRunning || state.StoppedAt.ToUniversalTime() >= dispatched.UtcDateTime &&
             string.Equals(state.LastGroup, ride.GroupName, StringComparison.OrdinalIgnoreCase) ||
             state.GroupRunning && state.CurrentGroupAt.ToUniversalTime() >= dispatched.UtcDateTime &&
@@ -155,7 +179,9 @@ internal sealed partial class CoopPresenceAccess
 
     private void ForgetHostRuntime(CoopSelection selection, CoopPresenceRide ride)
     {
-        _localHosts.TryRemove(new KeyValuePair<string, CoopPresenceRide>(ride.LocalAccountId, ride));
+        if (_localHosts.TryGetValue(ride.LocalAccountId, out var watch) && watch.Selection == selection &&
+            watch.Ride.Execution == ride.Execution && watch.Ride.Lease == ride.Lease)
+            _localHosts.TryRemove(new KeyValuePair<string, HostWatch>(ride.LocalAccountId, watch));
         if (_hostRuntime.TryGetValue(selection.Seat, out var observation) && observation.Execution == ride.Execution)
             _hostRuntime.TryRemove(new KeyValuePair<Guid, HostRuntimeObservation>(selection.Seat, observation));
     }
@@ -163,12 +189,13 @@ internal sealed partial class CoopPresenceAccess
     private sealed record NativeSeatReceipt(Guid RideId, Guid Seat, string Observation, bool MayClose, bool TimeoutDue);
 
     private sealed class NativeSeatObservation(CoopPresenceAccess access, CoopSelection selection, Profile profile,
-        CoopPresenceRide ride, Func<bool> current) : ICoopSeatObservation
+        CoopPresenceRide ride, Func<bool> current, bool reconcile = false) : ICoopSeatObservation
     {
         private bool _mayClose, _rosterCanceled;
         private BgiCoopHostFailure _hostFailure;
         private BgiCoopSeatEvidence? _evidence;
         private string? _runtimeEnded;
+        private HostWatch? _watch;
         public bool IsHost => selection.Role == LocalRole.Main;
         public Guid RideId => ride.Ride;
         public Guid SeatId => selection.Seat;
@@ -179,7 +206,7 @@ internal sealed partial class CoopPresenceAccess
         private bool IsCurrent() => current() && access.Host.GameSeats.ReadPresenceRide(selection)?.Execution == ride.Execution &&
             access.ReadSlot(selection)?.GuestRelease?.AttemptId != ride.Ride;
 
-        internal async Task<BgiCoopSeatEvidence> ReadEvidenceAsync(CancellationToken ct)
+        internal async Task<BgiCoopSeatEvidence> ReadEvidenceAsync(CancellationToken ct, bool trackHost = false)
         {
             if (!IsCurrent() || ride.DispatchedAt is not { } dispatched || ride.HostUid is not { } hostUid ||
                 access._clock.GetUtcNow() - dispatched >= TimeSpan.FromHours(3)) return default;
@@ -187,6 +214,17 @@ internal sealed partial class CoopPresenceAccess
             var account = accounts.SingleOrDefault(a => a.Id == ride.LocalAccountId);
             if (account == null) return default;
             string recordAccount = LanAgentLogs.RecordAccountFor(account);
+            if (trackHost && IsHost)
+            {
+                if (accounts.Count(a => string.Equals(LanAgentLogs.RecordAccountFor(a), recordAccount,
+                    StringComparison.OrdinalIgnoreCase)) != 1) return default;
+                // Register before the query so a commit during the read schedules another pass.
+                _watch = access._localHosts.AddOrUpdate(ride.LocalAccountId,
+                    _ => new(selection, ride, recordAccount),
+                    (_, old) => old.Selection == selection && old.Ride.Execution == ride.Execution &&
+                        old.Ride.Lease == ride.Lease && old.Ride.Ride == ride.Ride && old.RecordAccount == recordAccount
+                        ? old : new(selection, ride, recordAccount));
+            }
             var until = access._clock.GetUtcNow().AddSeconds(2);
             if (until > dispatched.AddHours(3)) until = dispatched.AddHours(3);
             return await RunRecordStore.ReadNativeCoopSeatAsync(recordAccount,
@@ -198,7 +236,7 @@ internal sealed partial class CoopPresenceAccess
             if (!IsCurrent() || ride.DispatchedAt is not { } dispatched || ride.HostUid is not { } hostUid ||
                 access._clock.GetUtcNow() - dispatched >= TimeSpan.FromHours(3)) return default;
             if (_evidence is { } cached) return cached;
-            var evidence = await ReadEvidenceAsync(ct).ConfigureAwait(false);
+            var evidence = await ReadEvidenceAsync(ct, trackHost: IsHost).ConfigureAwait(false);
             if (evidence.Prohibition != null)
             {
                 _evidence = evidence;
@@ -222,13 +260,9 @@ internal sealed partial class CoopPresenceAccess
                         evidence = evidence with { HostReturned = true };
                 }
             }
-            if (IsHost && evidence.ConfirmedHostKicks != 0 && (evidence.HostReturned || !evidence.GroupEnded && _runtimeEnded == null) &&
-                await SendObservationAsync("host-positioned", null, ct).ConfigureAwait(false) != null)
-            {
-                for (int position = 2; position <= 4; position++)
-                    if ((evidence.ConfirmedHostKicks & (1 << position)) != 0)
-                        await SendObservationAsync($"host-kicked-{position}", null, ct).ConfigureAwait(false);
-            }
+            if (_watch != null && evidence.ConfirmedHostKicks != 0 &&
+                (evidence.HostReturned || !evidence.GroupEnded && _runtimeEnded == null))
+                await _watch.Reports.FlushAsync(evidence.ConfirmedHostKicks, SendHostStageAsync, ct, reconcile).ConfigureAwait(false);
             _evidence = evidence;
             return evidence;
         }
@@ -248,6 +282,10 @@ internal sealed partial class CoopPresenceAccess
                 structuredOutcome: null, ct).ConfigureAwait(false);
         }
 
+        private async Task<bool> SendHostStageAsync(string stage, CancellationToken ct) =>
+            !HostInterrupted && IsCurrent() && access.ReadVerifiedRideFailure(selection, ride) == null &&
+            await SendObservationAsync(stage, null, ct).ConfigureAwait(false) != null;
+
         public async Task<bool> ReportAsync(string observation, int? position, CancellationToken ct)
         {
             if (access.ReadVerifiedRideFailure(selection, ride) != null) return false;
@@ -263,6 +301,11 @@ internal sealed partial class CoopPresenceAccess
             {
                 await CancelRosterAsync(ct).ConfigureAwait(false);
                 return false;
+            }
+            if (observation == "host-positioned" && _watch != null)
+            {
+                await _watch.Reports.FlushAsync(0, SendHostStageAsync, ct).ConfigureAwait(false);
+                return false; // Only guests may close BetterGI on admission.
             }
             bool stopped = observation == "host-stopped";
             bool explicitFailure = stopped && _hostFailure != BgiCoopHostFailure.None && IsCurrent() && !HostInterrupted &&

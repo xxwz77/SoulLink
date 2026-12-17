@@ -33,6 +33,7 @@
     <Compile Include="..\..\Services\BgiLogParser.cs" />
     <Compile Include="..\..\Services\BgiLogParser.CoopSeat.cs" />
     <Compile Include="..\..\Services\CoopHostIdleWindow.cs" />
+    <Compile Include="..\..\Services\CoopHostSeatReports.cs" />
     <Compile Include="..\..\Services\BgiLogReadCursor.cs" />
     <Compile Include="..\..\Services\BgiPublicTaskLog.cs" />
     <Compile Include="..\coop-dogfood-native\*.cs" />

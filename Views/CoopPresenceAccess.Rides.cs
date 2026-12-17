@@ -85,14 +85,14 @@ internal sealed partial class CoopPresenceAccess
         if (pushed) await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            bool waiting = await MaintainVerifiedAssignmentAsync(selection, ct).ConfigureAwait(false);
+            bool waiting = await MaintainVerifiedAssignmentAsync(selection, ct, reconcile: !pushed).ConfigureAwait(false);
             if (!pushed) await MaintainRideOutcomesAsync(selection, ct).ConfigureAwait(false);
             return waiting;
         }
         finally { gate.Release(); }
     }
 
-    private async Task<bool> MaintainVerifiedAssignmentAsync(CoopSelection selection, CancellationToken ct)
+    private async Task<bool> MaintainVerifiedAssignmentAsync(CoopSelection selection, CancellationToken ct, bool reconcile)
     {
         if (!ClientAccessAllowed || _rideRules is not { } rules || Find(selection) is not { } profile ||
             !HasLaunchProfile(profile, selection.Role)) return false;
@@ -111,9 +111,8 @@ internal sealed partial class CoopPresenceAccess
                 currentRide.GroupName == LaunchGroup(profile, selection.Role) && ReadLease(selection)?.LeaseId == currentRide.Lease &&
                 !IsHostInterrupted(selection, currentRide.Ride))
             {
-                if (selection.Role == LocalRole.Main) _localHosts[currentRide.LocalAccountId] = currentRide;
                 observation = new(this, selection, profile, currentRide,
-                    () => SameProfile() && ReadLease(selection)?.LeaseId == currentRide.Lease);
+                    () => SameProfile() && ReadLease(selection)?.LeaseId == currentRide.Lease, reconcile);
                 if ((await observation.ReadAsync(ct).ConfigureAwait(false)).Prohibition is { } prohibition)
                 {
                     await observation.ReportProhibitionAsync(prohibition.Sequence, ct).ConfigureAwait(false);
@@ -229,7 +228,7 @@ internal sealed partial class CoopPresenceAccess
                 ride.LocalAccountId != profile.LocalAccountId || ride.GroupName != LaunchGroup(profile, selection.Role)) return false;
             if (ride.DispatchedAt.HasValue || IsHostInterrupted(selection, ride.Ride))
             {
-                observation ??= new(this, selection, profile, ride, SameLease);
+                observation ??= new(this, selection, profile, ride, SameLease, reconcile);
                 var evidence = await observation.ReadAsync(ct).ConfigureAwait(false);
                 if (evidence.Prohibition is { } prohibition)
                 {
@@ -239,7 +238,6 @@ internal sealed partial class CoopPresenceAccess
                 }
                 if (selection.Role == LocalRole.Main)
                 {
-                    _localHosts[ride.LocalAccountId] = ride;
                     if (evidence.HostReturned || !evidence.GroupEnded && !observation.HostRuntimeEnded)
                         await MaintainHostReleaseAsync(selection, profile, ride, members, SameLease, ct).ConfigureAwait(false);
                 }

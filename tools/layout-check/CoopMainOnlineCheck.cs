@@ -114,6 +114,43 @@ hostStop[^1] = (1005, "test", "执行脚本时发生异常：Error: The operatio
 Require(BgiLogParser.ReadNativeCoopSeat(hostStop, 1000, "入场", "123456789") is
     { GroupEnded: true, HostReturned: false, HostFailure: BgiCoopHostFailure.None },
     "cancellation error does not count as a script failure");
+{
+    var reports = new CoopHostSeatReports();
+    var sent = new List<string>();
+    Task<bool> Send(string stage, CancellationToken token)
+    {
+        sent.Add(stage);
+        return Task.FromResult(true);
+    }
+    await reports.FlushAsync(0, Send, default);
+    await reports.FlushAsync(4, Send, default);
+    await reports.FlushAsync(4, Send, default);
+    Require(sent.SequenceEqual(["host-positioned", "host-kicked-2"]), "2P is sent once without waiting for 3P");
+    await reports.FlushAsync(28, (stage, _) => { sent.Add(stage); return Task.FromResult(false); }, default);
+    Require(sent.Count == 3 && sent.Last() == "host-kicked-3", "a missing 3P receipt blocks 4P");
+    try
+    {
+        await reports.FlushAsync(28, (stage, _) => { sent.Add(stage); throw new HttpRequestException(); }, default);
+        throw new InvalidOperationException("network failure not propagated");
+    }
+    catch (HttpRequestException) { }
+    await reports.FlushAsync(28, Send, default);
+    await reports.FlushAsync(28, Send, default);
+    Require(sent.Skip(2).SequenceEqual(["host-kicked-3", "host-kicked-3", "host-kicked-3", "host-kicked-4"]),
+        "next pass retries unconfirmed stages in order without repeating confirmed releases");
+    sent.Clear();
+    await new CoopHostSeatReports().FlushAsync(28, Send, default);
+    Require(sent.SequenceEqual(["host-positioned", "host-kicked-2", "host-kicked-3", "host-kicked-4"]),
+        "new ride has independent receipts and can catch up all positions in one pass");
+    var late = new CoopHostSeatReports();
+    sent.Clear();
+    await late.FlushAsync(4, Send, default);
+    await late.FlushAsync(4, Send, default);
+    await late.FlushAsync(12, Send, default, reconcile: true);
+    Require(sent.SequenceEqual(["host-positioned", "host-kicked-2", "host-kicked-3", "host-kicked-2"]),
+        "a new 3P report takes priority over rechecking the late 2P binding");
+    Console.WriteLine("PASS immediate host seat reports, coalescing, late positions, lost receipt and network retry");
+}
 var idleClock = new GuestClock(DateTimeOffset.UtcNow);
 var idle = new CoopHostIdleWindow();
 for (int seconds = 0; seconds <= 300; seconds += 15)

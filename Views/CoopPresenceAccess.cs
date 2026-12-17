@@ -103,6 +103,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         {
             AccountStateCenter.AccountChanged += OnHostRuntimeChanged;
             RunRecordStore.LiveCoopProhibitionRecorded += OnLiveCoopProhibitionRecorded;
+            RunRecordStore.LiveCoopHostSeatChanged += OnLiveCoopHostSeatChanged;
             _heartbeat = TickHub.RegisterBackground("CoopPresence.Heartbeat", 15, QueueHeartbeat);
         }
     }
@@ -1001,6 +1002,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         _heartbeat?.Dispose();
         AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;
         RunRecordStore.LiveCoopProhibitionRecorded -= OnLiveCoopProhibitionRecorded;
+        RunRecordStore.LiveCoopHostSeatChanged -= OnLiveCoopHostSeatChanged;
         await _heartbeatLife.CancelAsync().ConfigureAwait(false);
         try { await pending.ConfigureAwait(false); }
         catch (OperationCanceledException) when (_heartbeatLife.IsCancellationRequested) { }
@@ -1013,6 +1015,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         _heartbeat?.Dispose();
         AccountStateCenter.AccountChanged -= OnHostRuntimeChanged;
         RunRecordStore.LiveCoopProhibitionRecorded -= OnLiveCoopProhibitionRecorded;
+        RunRecordStore.LiveCoopHostSeatChanged -= OnLiveCoopHostSeatChanged;
         _heartbeatLife.Cancel();
         _http.Dispose();
         _heartbeatLife.Dispose();

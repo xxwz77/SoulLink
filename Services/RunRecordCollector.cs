@@ -313,6 +313,9 @@ namespace SoulLink.Services
             public long LastMs;          // 最近一个解析出的绝对时刻（单调基线）
             public long LastRawMs;       // 最近一行的“当日时刻”用于跨日判定
             public string VersionSourceFile = "";
+            public string? HeaderSource;
+            public long HeaderNextOffset;
+            public string ProcessScope = "";
             public bool? TeaBagVersion;
             public TimeSpan? SourceUtcOffset;
         }
@@ -487,7 +490,7 @@ namespace SoulLink.Services
         }
 
         private static void ArchiveRawLine(string user, string raw, string line, int lineStart, long lineMs,
-            string level, string srcFile, List<RawEvent> output, long chunkOffset, string anchor, Match stamp,
+            string level, string srcFile, List<RawEvent> output, long chunkOffset, string anchor, string processScope,
             string rawFileKey, string sourceDay, long fileSize, long fileWriteTicks,
             IngestSource? source, long sourceOffset, int sourceLength)
         {
@@ -510,19 +513,12 @@ namespace SoulLink.Services
             string rawId = source == null
                 ? string.Join('\u001f', user, BaseName(srcFile), "chunk", chunkOffset, lineStart)
                 : string.Join('\u001f', user, BaseName(srcFile), source.Key, byteOffset, hash);
-            string logger = "";
-            if (stamp.Success)
-            {
-                int close = line.IndexOf(']', stamp.Index + stamp.Length);
-                if (close > stamp.Index + stamp.Length)
-                    logger = line[(stamp.Index + stamp.Length)..close].Trim();
-            }
             output.Add(new RawEvent
             {
                 RawId = rawId, Account = user, SrcFile = BaseName(srcFile),
                 ChunkOffset = source == null ? chunkOffset : byteOffset, LineOffset = lineStart,
                 LineNo = source == null ? lineStart : byteOffset,
-                TsMs = lineMs > 0 ? lineMs : null, Level = level, Logger = logger,
+                TsMs = lineMs > 0 ? lineMs : null, Level = level, Logger = processScope,
                 // ★ t44 修复：原硬编码 RawText="" 导致 raw_text 全空（raw_chars 却有值，
                 //   11.7 万条 A1 事件全不可诊断）。存原文并按 RawLineCharLimit 截断。
                 RawText = line.Length > RawLineCharLimit ? line[..RawLineCharLimit] : line,
@@ -870,6 +866,11 @@ namespace SoulLink.Services
             ReadOnlySpan<int> lineEnds = source == null ? default : source.LineEnds.Span;
             string sourceDay = batch.FileDay?.ToString("yyyy-MM-dd", CultureInfo.InvariantCulture) ?? "";
             long? firstLineMs = null;
+            // A message may follow its BGI header in the next chunk of the same physical file.
+            if (source == null || clock.HeaderSource != source.Key || clock.HeaderNextOffset != source.FirstByte)
+                clock.ProcessScope = "";
+            clock.HeaderSource = source?.Key;
+            clock.HeaderNextOffset = source != null && !lineEnds.IsEmpty ? source.FirstByte + lineEnds[^1] : 0;
 
             // Only LF-terminated lines are considered in the collector. Other consumers can use the last partial line.
             for (int i = 0; i < lines.Length - 1; i++)
@@ -882,6 +883,14 @@ namespace SoulLink.Services
                 int sourceLength = source == null ? 0 : lineEnds[i] - relativeByte;
                 long lineMs = lastMs;
                 var stamp = logLine.Timestamp;
+                if (stamp.Success)
+                {
+                    var header = line.AsSpan(stamp.Index + stamp.Length).TrimStart();
+                    int close = header.StartsWith("[Primary:S", StringComparison.Ordinal) ||
+                        header.StartsWith("[ChildSession:S", StringComparison.Ordinal) ? header.IndexOf(']') : -1;
+                    var scope = close is > 0 and < 96 ? header[..(close + 1)] : default;
+                    if (!scope.SequenceEqual(clock.ProcessScope)) clock.ProcessScope = scope.ToString();
+                }
                 string level = stamp.Success ? stamp.Groups["level"].Value : "";
 
                 long ms = 0;
@@ -943,7 +952,7 @@ namespace SoulLink.Services
                 else if (lineMs > 0 && anchor.Length == 0 && (resolved || !stamp.Success) &&
                     BgiLogParser.IsNativeCoopEvent(line)) anchor = BgiLogParser.NativeCoopAnchor;
                 ArchiveRawLine(user, logLine.Raw, line, lineStart, lineMs, level, srcFile, rawEvents,
-                    rawChunkOffset, anchor, stamp, rawFileKey, sourceDay, fileSize, fileWriteTicks,
+                    rawChunkOffset, anchor, clock.ProcessScope, rawFileKey, sourceDay, fileSize, fileWriteTicks,
                     source, sourceOffset, sourceLength);
             }
 
@@ -954,7 +963,7 @@ namespace SoulLink.Services
                 if (firstLineMs.HasValue) FirstLineTs[user] = firstLineMs.Value;
             }
             // 单 chunk 批量入队：后台线程单事务写入；原始事实不经过状态机筛选。
-            RunRecordStore.AddCollectedRawEvents(rawEvents, notifyCoopProhibition: source != null && !BackfillMode.Value);
+            RunRecordStore.AddCollectedRawEvents(rawEvents, notifyLiveCoop: source != null && !BackfillMode.Value);
             return events;
         }
 

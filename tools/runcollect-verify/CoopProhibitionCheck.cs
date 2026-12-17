@@ -46,6 +46,9 @@ internal static class CoopProhibitionCheck
         }
         await RunRecordStore.UseIsolatedForTest(database, Diagnose);
         RunRecordCollector.ResetForTest();
+        var updates = new ConcurrentQueue<(string Account, long Time)>();
+        void OnHostUpdate(string account, long time) => updates.Enqueue((account, time));
+        RunRecordStore.LiveCoopHostSeatChanged += OnHostUpdate;
         RunRecordStore.LiveCoopProhibitionRecorded += OnProhibition;
         try
         {
@@ -121,14 +124,101 @@ internal static class CoopProhibitionCheck
                 "backfill preserves evidence for history without waking live observers");
             await RunRecordStore.UseIsolatedForTest(database, Diagnose);
             Require((await Read("host")).Prohibition == first.Prohibition, "evidence survives reopening the database");
+            await CheckMidnightAsync(folder.FullName, updates);
             Require(diagnosticErrors.IsEmpty, "the isolated database reported no errors");
         }
         finally
         {
+            RunRecordStore.LiveCoopHostSeatChanged -= OnHostUpdate;
             RunRecordStore.LiveCoopProhibitionRecorded -= OnProhibition;
             await RunRecordStore.ShutdownAsync();
             folder.Delete(recursive: true);
         }
+    }
+
+    private static async Task CheckMidnightAsync(string folder, ConcurrentQueue<(string Account, long Time)> updates)
+    {
+        updates.Clear();
+        var midnight = new DateTimeOffset(DateTime.Today);
+        var dispatch = midnight.AddMinutes(-4);
+        string FileAt(int day) => Path.Combine(folder, $"better-genshin-impact{midnight.AddDays(day):yyyyMMdd}.log");
+        const string scope = "[Primary:S5:P42:T10001]";
+        static string Entry(string time, string message, string stamp = scope) =>
+            $"[{time}.000] [INF] {stamp} BetterGenshinImpact.Core.Script.Dependence.Log\n{message}\n";
+        string start = Entry("23:57:00", "配置组 \"联机狗粮\" 加载完成，共1个脚本，开始执行") +
+            Entry("23:57:01", "→ 开始执行JS脚本: \"AAA狗粮联机团购\"");
+        string host = start + Entry("23:57:02", "是1p，检测当前总人数") +
+            Entry("23:57:03", "当前联机世界玩家总数（含自己）：4") +
+            Entry("23:57:04", "玩家 4P 已就绪") + Entry("23:57:05", "玩家 2P 已就绪") +
+            Entry("23:57:06", "玩家 3P 已就绪") + Entry("23:57:07", "所有队友已就绪");
+        string kick = Entry("00:01:33", "执行2P路线后，踢出对应占位号");
+        string proof = Entry("00:01:45", "当前处于联机状态，且当前账号是房主，联机人数3人");
+        Task<BgiCoopSeatEvidence> Read(string user) => RunRecordStore.ReadNativeCoopSeatAsync(
+            user, Group, HostUid, dispatch, midnight.AddMinutes(10), default);
+        async Task<Source> Roll(string user, string before)
+        {
+            await new Source(user, FileAt(-1), "first").FeedAsync(before);
+            RunRecordCollector.OnFileChanged(user, FileAt(0));
+            return new Source(user, FileAt(0), "second");
+        }
+
+        var next = await Roll("midnight", host);
+        await next.FeedAsync(Entry("00:01:19", "→ 脚本执行结束: \"assets\\route.json\", 耗时: 0分0秒", "") + kick);
+        Require(await Read("midnight") is { HostAllPositioned: true, ConfirmedHostKicks: 0 },
+            "daily rotation preserves readiness but the kick request alone releases nobody");
+        int headerEnd = proof.IndexOf('\n') + 1;
+        await next.FeedAsync(proof[..headerEnd]);
+        var (batch, checkpoint) = next.Capture(proof[headerEnd..]);
+        Require(updates.IsEmpty, "no wake on request, partial header or uncommitted evidence");
+        Require(await next.CommitAsync(batch, checkpoint) && updates.TryDequeue(out var wake) &&
+            wake == ("midnight", midnight.AddSeconds(105).ToUnixTimeMilliseconds()), "2P wakes on commit");
+        await next.CommitAsync(batch, checkpoint);
+        Require(updates.IsEmpty, "duplicate insert does not wake the host twice");
+        Require((await Read("midnight")).ConfirmedHostKicks == 4, "2P confirmed by the next player count");
+        await next.FeedAsync(Entry("00:01:48", "当前联机世界玩家总数（含自己）：3") +
+            Entry("00:01:49", "执行3P路线后，踢出对应占位号") +
+            Entry("00:01:57", "当前处于联机状态，且当前账号是房主，联机人数2人"));
+        Require(updates.TryDequeue(out var third) && third == ("midnight", midnight.AddSeconds(117).ToUnixTimeMilliseconds()) &&
+            updates.IsEmpty, "only one wake per committed batch for 3P");
+        Require((await Read("midnight")).ConfirmedHostKicks == 12, "3P confirmed without waiting for 4P");
+        await next.FeedAsync(Entry("00:03:45", "当前联机世界玩家总数（含自己）：2") +
+            Entry("00:03:46", "执行4P路线后，踢出对应占位号") + Entry("00:03:53", "识别结果为0P"));
+        Require(updates.TryDequeue(out var last) && last == ("midnight", midnight.AddSeconds(233).ToUnixTimeMilliseconds()) &&
+            updates.IsEmpty, "0P wakes host immediately before script end");
+        Require(await Read("midnight") is { HostReturned: false, GroupEnded: false, ConfirmedHostKicks: 28 },
+            "0P confirms 4P without completing the host task");
+        await next.FeedAsync(Entry("00:04:17", "→ 脚本执行结束: \"AAA狗粮联机团购\", 耗时: 7分16秒") +
+            Entry("00:04:18", "配置组 \"联机狗粮\" 执行结束"));
+        Require(await Read("midnight") is { HostReturned: true, GroupEnded: true, ConfirmedHostKicks: 28 } result &&
+            result.GroupStartedAtMs == midnight.AddMinutes(-3).ToUnixTimeMilliseconds(),
+            "the terminal event belongs to the original dispatch after all three kicks");
+
+        Require(updates.TryDequeue(out var finish) && finish == ("midnight", midnight.AddSeconds(258).ToUnixTimeMilliseconds()) &&
+            updates.IsEmpty, "group end wakes a final check");
+        using (RunRecordCollector.EnterBackfillMode())
+            await new Source("historical-count", FileAt(0), "history").FeedAsync(proof);
+        Require(updates.IsEmpty, "historical player counts never wake the active dispatch");
+
+        foreach (var (name, after) in new[] {
+            ("restarted", (kick + proof).Replace("T10001", "T10002")),
+            ("different-session", (kick + proof).Replace("S5", "S6")),
+            ("unscoped", (kick + proof).Replace(scope, "")),
+            ("superseded", Entry("00:00:01", "配置组 \"其他\" 加载完成，共1个脚本，开始执行") + kick + proof),
+            ("mixed", kick + proof.Replace("P42", "P43")) })
+        {
+            await (await Roll(name, host)).FeedAsync(after);
+            Require((await Read(name)).ConfirmedHostKicks == 0, "do not join " + name);
+        }
+        await new Source("replaced", FileAt(-1), "original").FeedAsync(host);
+        await new Source("replaced", FileAt(-1), "replacement").FeedAsync(
+            (kick + proof).Replace("00:01:", "23:58:"));
+        Require((await Read("replaced")).ConfirmedHostKicks == 0, "same process cannot bridge a same-day replacement");
+        var guest = await Roll("overnight-guest", start + Entry("23:58:00", "将要进入序号1，uid为123456789的世界") +
+            Entry("23:58:01", "不处于多人世界，开始尝试加入") + Entry("23:58:02", "加入成功，队伍编号 3") +
+            Entry("23:58:03", "3P 的全部路线已完成"));
+        await guest.FeedAsync(Entry("00:00:06", "已回到单人世界，结束占位"));
+        Require(await Read("overnight-guest") is { GuestPosition: 3, GuestReturned: true },
+            "guest return after midnight retains the original position");
     }
 
     private sealed class Source(string account, string path, string identity, long offset = 0)
