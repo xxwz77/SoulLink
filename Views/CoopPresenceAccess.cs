@@ -847,14 +847,22 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         _journal.Read(selection.Account).Rooms.TryGetValue(RoomId, out var slot) &&
         slot.Selection.BindingGeneration == selection.BindingGeneration && slot.Selection.Seat == selection.Seat ? slot : null;
 
+    private long _lastHeartbeat;
+
     private void QueueHeartbeat()
     {
         lock (_gate)
         {
             if (_heartbeatStopped || _rideRulesSuspended || !ClientAccessAllowed) return;
             var token = _heartbeatLife.Token;
+            long now = Environment.TickCount64;
+            if (_lastHeartbeat != 0 && now - _lastHeartbeat > 30000)
+                ApplicationLog.Write("app", $"feature=coop_presence heartbeat=late elapsed_ms={now - _lastHeartbeat}");
+            _lastHeartbeat = now;
             if (_leaseHeartbeatPending.IsCompleted)
                 _leaseHeartbeatPending = Task.Run(() => MaintainLeasesAsync(token));
+            else
+                ApplicationLog.Write("app", "feature=coop_presence heartbeat=busy");
             if (_heartbeatPending.IsCompleted)
             {
                 var leases = _leaseHeartbeatPending;
@@ -890,12 +898,23 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
 
     private async Task MaintainSeatAsync(CoopSelection selection, CancellationToken ct)
     {
-        if (ReadSlot(selection) is not { Online: not null } slotSnapshot) return;
+        if (ReadSlot(selection) is not { Online: { } initial } slotSnapshot) return;
+        void Trace(string result, string reason)
+        {
+            long remaining = (long)(initial.Until - _clock.GetUtcNow()).TotalSeconds;
+            ApplicationLog.Write("app", $"feature=coop_presence phase=renew seat={selection.Seat:N} role={selection.Role} " +
+                $"command={initial.CommandId:N} result={result} detail={reason} previous_remaining_s={remaining}");
+        }
         if (_rideRules != null && slotSnapshot.PresenceRide is { } ride &&
             (ReadVerifiedRideFailure(selection, ride) is { Stopped: false } || HasPushedRideFailure(ride.Ride))) return;
         if (await ReconcilePushedTerminationAsync(selection, ct).ConfigureAwait(false)) return;
         var gate = WriteGate(selection);
-        if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) return;
+        if (!await gate.WaitAsync(0, ct).ConfigureAwait(false))
+        {
+            if (initial.Status == CoopWriteOutcome.Confirmed && initial.Until - _clock.GetUtcNow() <= RenewBefore)
+                Trace("skipped", "write_busy");
+            return;
+        }
         try
         {
             if (Find(selection) is not { } profile || ReadSlot(selection) is not { Online: { } online } slot) return;
@@ -927,24 +946,29 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
                 _renewDenied.TryGetValue(selection.Seat, out var deniedLease) && deniedLease == online.Lease || !Authorized()) return;
 
             // An uncertain renewal is reconciled before issuing any further write.
-            if (profile.ActiveNameImageCommand != online.CommandId || profile.ActiveNameImage is not { } image ||
-                RemoteLink.CoopOwnerSession is not { } ownerSession || !Authorized() ||
-                Host.BeginOnlineRenewal(selection, online) is not { } renewal) return;
+            if (profile.ActiveNameImageCommand != online.CommandId || profile.ActiveNameImage is not { } image)
+            { Trace("skipped", "missing_snapshot"); return; }
+            if (RemoteLink.CoopOwnerSession is not { } ownerSession || !Authorized())
+            { Trace("skipped", "authorization"); return; }
+            if (Host.BeginOnlineRenewal(selection, online) is not { } renewal)
+            { Trace("skipped", "lease_changed"); return; }
             try
             {
                 bool SameOwner() => Authorized() && ReferenceEquals(ownerSession, RemoteLink.CoopOwnerSession);
                 bool SendAllowed() => SameOwner() && Host.MaySendOnlineRenewal(renewal);
-                if (!SendAllowed()) return;
+                if (!SendAllowed()) { Trace("skipped", "owner_or_lease_changed"); return; }
                 if (linkExisting) _ownerRetryAfter[selection.Seat] = now.AddMinutes(2);
                 using var reply = await SendAsync(profile, "online", Guid.NewGuid(), online.Lease, ct, nameImageBase64: image,
                     effectiveRole: selection.Role, gainCurrent: SendAllowed, accountSession: ownerSession).ConfigureAwait(false);
                 if (reply.IsSuccessStatusCode)
                 {
                     if (RemoteLink.State.SignedIn) _ownerLinked[selection.Seat] = online.Lease;
-                    await Host.ReconcileOnlineRenewalAsync(renewal, SameOwner, ct).ConfigureAwait(false);
+                    var outcome = await Host.ReconcileOnlineRenewalAsync(renewal, SameOwner, ct).ConfigureAwait(false);
+                    Trace(outcome.ToString(), "readback");
                 }
                 else
                 {
+                    Trace("failed", $"http_{(int)reply.StatusCode}");
                     Host.EndOnlineRenewal(renewal);
                     if (reply.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
                         _renewDenied[selection.Seat] = online.Lease;
@@ -955,9 +979,9 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         catch (Exception ex) when (ex is HttpRequestException or IOException or UnauthorizedAccessException or JsonException or
-            CryptographicException or OperationCanceledException)
+            CryptographicException or OperationCanceledException or InvalidOperationException)
         {
-            ApplicationLog.Write("app", $"feature=coop_presence heartbeat=unknown error={ex.GetType().Name}");
+            Trace("unknown", ex.GetType().Name);
         }
         finally { gate.Release(); }
     }

@@ -1,5 +1,6 @@
 using System;
-using System.Reflection;
+using System.Windows;
+using System.Windows.Threading;
 using System.Threading;
 using SoulLink.Services;
 
@@ -17,13 +18,40 @@ internal static class DesktopPageRefreshCheck
         if (!condition) throw new InvalidOperationException(message);
     }
 
-    // No Application, Window, dispatcher loop or accounts. Exercise the same
-    // subscriber list and counters as the actual one-second dispatcher tick.
-    [STAThread]
-    public static void Main()
+    private static void BlockedUi()
     {
-        var pump = typeof(TickHub).GetMethod("Pump", BindingFlags.NonPublic | BindingFlags.Static)!
-            .CreateDelegate<Action>();
+        var app = new Application();
+        int ui = 0, main = 0, alternate = 0, overlap = 0;
+        using var wait = new ManualResetEventSlim();
+        using var refresh = TickHub.Register("ui", 1, () => { app.Dispatcher.VerifyAccess(); ui++; });
+        using var slow = TickHub.RegisterBackground("slow", 1, () =>
+        {
+            Interlocked.Increment(ref overlap);
+            wait.Wait(TimeSpan.FromSeconds(145));
+        });
+        using var host = TickHub.RegisterBackground("host", 15, () => Interlocked.Increment(ref main));
+        using var guest = TickHub.RegisterBackground("guest", 15, () => Interlocked.Increment(ref alternate));
+        // Intentionally never pump WPF for longer than one online lease.
+        Thread.Sleep(TimeSpan.FromSeconds(126));
+        slow.Dispose();
+        wait.Set();
+        Check(ui == 0 && main >= 8 && alternate >= 8 && overlap == 1,
+            $"blocked ui={ui}, main={main}, alternate={alternate}, slow={overlap}");
+        app.Dispatcher.Invoke(DispatcherPriority.ContextIdle, new Action(() => { }));
+        Check(ui == 1, "one coalesced refresh");
+        TickHub.Stop();
+        int count = main + alternate;
+        Thread.Sleep(1200);
+        Check(TickHub.SubscriberCount == 0 && count == main + alternate, "shutdown");
+        Console.WriteLine($"PASS 126s blocked dispatcher, host={main}, guest={alternate}, no reentry, coalesced UI");
+    }
+
+    // Deterministic page and disposal checks without a dispatcher loop.
+    [STAThread]
+    public static void Main(string[] args)
+    {
+        if (args is ["--blocked-ui"]) { BlockedUi(); return; }
+        Action pump = TickHub.StepForTest;
         int progress = 0, pulses = 0, catches = 0;
         var activity = new System.Threading.Tasks.TaskCompletionSource<bool>();
         using var business = TickHub.Register("business", 1, () => progress++);

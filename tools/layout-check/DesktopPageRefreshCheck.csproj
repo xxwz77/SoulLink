@@ -8,6 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="DesktopPageRefreshCheck.cs" />
+    <Compile Include="TickHubTestClock.cs" />
     <Compile Include="../../Services/DesktopPageRefresh.cs" Link="DesktopPageRefresh.cs" />
     <Compile Include="../../Services/TickHub.cs" Link="TickHub.cs" />
   </ItemGroup>

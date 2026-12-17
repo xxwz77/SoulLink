@@ -25,11 +25,12 @@ namespace SoulLink.Services
 
         private const int HeartbeatIntervalSeconds = 10;
         private static readonly TimeSpan MembershipCheckInterval = TimeSpan.FromSeconds(30);
+        private readonly Lock _gate = new();
         private IDisposable? _heartbeatSub;
         private CancellationTokenSource? _roomCancellation;
-        private string _roomServer = "";
+        private volatile string _roomServer = "";
         private DateTime _lastMembershipCheck;
-        private bool _heartbeating;
+        private CancellationTokenSource? _inFlight;
 
         private LobbyConnection() { }
 
@@ -64,6 +65,11 @@ namespace SoulLink.Services
 
         private void UpdateRoomHeartbeat(bool inRoom)
         {
+            lock (_gate) UpdateRoomHeartbeatLocked(inRoom);
+        }
+
+        private void UpdateRoomHeartbeatLocked(bool inRoom)
+        {
             if (!inRoom)
             {
                 StopRoomHeartbeat();
@@ -76,11 +82,17 @@ namespace SoulLink.Services
             StopRoomHeartbeat();
             _roomServer = LobbyApi.BaseUrl;
             _roomCancellation = new CancellationTokenSource();
-            _heartbeatSub = TickHub.Register("LobbyHeartbeat", HeartbeatIntervalSeconds,
-                () => _ = TickAsync());
+            var room = _roomCancellation;
+            _heartbeatSub = TickHub.RegisterBackground("LobbyHeartbeat", HeartbeatIntervalSeconds,
+                () => _ = TickAsync(room));
         }
 
         internal void StopRoomHeartbeat()
+        {
+            lock (_gate) StopRoomHeartbeatLocked();
+        }
+
+        private void StopRoomHeartbeatLocked()
         {
             _heartbeatSub?.Dispose();
             _heartbeatSub = null;
@@ -90,55 +102,67 @@ namespace SoulLink.Services
             _roomServer = "";
         }
 
-        private async Task TickAsync()
+        private async Task TickAsync(CancellationTokenSource room)
         {
-            if (_roomCancellation == null) return;
-            if (_roomServer != LobbyApi.BaseUrl)
+            CancellationToken ct;
+            DateTime? check = null;
+            lock (_gate)
             {
-                StopRoomHeartbeat();
-                return;
+                if (_roomCancellation != room || _inFlight == room) return;
+                if (_roomServer != LobbyApi.BaseUrl)
+                {
+                    StopRoomHeartbeatLocked();
+                    return;
+                }
+                ct = room.Token;
+                _inFlight = room;
+                var now = DateTime.UtcNow;
+                if (now - _lastMembershipCheck >= MembershipCheckInterval)
+                    check = _lastMembershipCheck = now;
             }
-            if (_heartbeating) return;
 
-            CancellationToken ct = _roomCancellation.Token;
-            _heartbeating = true;
+            bool Current() => _roomCancellation == room && _roomServer == LobbyApi.BaseUrl;
             try
             {
-                // 页面不可见时，低频确认座位还在线，避免被发车或移出房间后继续空转。
-                if (DateTime.UtcNow - _lastMembershipCheck >= MembershipCheckInterval)
+                if (check.HasValue)
                 {
-                    _lastMembershipCheck = DateTime.UtcNow;
-                    var (ok, _, rooms) = await LobbyApi.ListRoomsAsync(ct).ConfigureAwait(true);
-                    if (ct.IsCancellationRequested || _roomServer != LobbyApi.BaseUrl) return;
-                    if (ok && !HasOnlineSeat(rooms))
+                    var (ok, _, rooms) = await LobbyApi.ListRoomsAsync(ct).ConfigureAwait(false);
+                    lock (_gate)
                     {
-                        StopRoomHeartbeat();
-                        return;
+                        if (!Current()) return;
+                        if (ok && check == _lastMembershipCheck && !HasOnlineSeat(rooms))
+                        {
+                            StopRoomHeartbeatLocked();
+                            return;
+                        }
                     }
                 }
 
-                bool connected = await LobbyApi.HeartbeatAsync(ct).ConfigureAwait(true);
-                if (ct.IsCancellationRequested || _roomServer != LobbyApi.BaseUrl) return;
-                SetState(connected ? ConnState.Connected : ConnState.Disconnected, connected ? "" : "心跳失败");
+                bool connected = await LobbyApi.HeartbeatAsync(ct).ConfigureAwait(false);
+                lock (_gate)
+                    if (Current()) SetState(connected ? ConnState.Connected : ConnState.Disconnected, connected ? "" : "心跳失败");
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
             catch (Exception ex)
             {
                 App.AppendErrorLog("LobbyHeartbeat", ex);
-                if (!ct.IsCancellationRequested && _roomServer == LobbyApi.BaseUrl)
-                    SetState(ConnState.Disconnected, "心跳失败");
+                lock (_gate) if (Current()) SetState(ConnState.Disconnected, "心跳失败");
             }
             finally
             {
-                _heartbeating = false;
+                lock (_gate) if (_inFlight == room) _inFlight = null;
             }
         }
 
         private void SetState(ConnState state, string error)
         {
-            if (State == state && LastError == error) return;
-            State = state;
-            LastError = error;
-            StateChanged?.Invoke(state, error);
+            lock (_gate)
+            {
+                if (State == state && LastError == error) return;
+                State = state;
+                LastError = error;
+                StateChanged?.Invoke(state, error);
+            }
         }
     }
 }
