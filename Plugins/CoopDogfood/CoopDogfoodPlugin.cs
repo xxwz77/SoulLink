@@ -49,6 +49,15 @@ public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopDataSource, I
 
     public byte[] Snapshot(string operation, string accountId)
     {
+        if (operation == SoulLink.CoopSeat.GuestDispatch.Script)
+        {
+            // Only the resource inside this active, signed module is executable.
+            using var script = typeof(CoopDogfoodPlugin).Assembly.GetManifestResourceStream("GuestTask.js")
+                ?? throw new System.IO.InvalidDataException();
+            var bytes = new byte[checked((int)script.Length)];
+            script.ReadExactly(bytes);
+            return bytes;
+        }
         if (operation != "guest-routes-v1") throw new NotSupportedException();
         return SoulLink.CoopSeat.ExecutorFiles.RouteSnapshot(typeof(CoopDogfoodPlugin).Assembly, RoutesFolder());
     }
@@ -61,6 +70,7 @@ public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopDataSource, I
         CoopMainOnlineRuntime.Start(LobbyPage.ResolveCoopWaitRoomAccess());
         _roomSettings ??= new CoopRoomSettingsApi();
         _releaseSchedule ??= new CoopReleaseSchedule(_access, _manualHostTasks, _launchSettings, _roomSettings, AppIdentity.DataDir);
+        _rules.RoomApi = _roomSettings;
         _rules.Presence = _access;
         _routeB ??= new CoopRoomRouteBReporter(_access, _roomSettings);
         LogLifecycle("started");

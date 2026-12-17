@@ -4,7 +4,7 @@
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
     <DefineConstants Condition="'$(LegacyExecutorHost)' == 'true'">$(DefineConstants);LEGACY_EXECUTOR_HOST</DefineConstants>
-    <Version>1.0.277</Version>
+    <Version>1.0.278</Version>
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>

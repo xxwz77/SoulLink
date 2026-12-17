@@ -3,7 +3,7 @@
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
-    <Version>1.0.57</Version>
+    <Version>1.0.58</Version>
     <DefineConstants>$(DefineConstants);COOP_DOGFOOD_MODULE</DefineConstants>
     <DebugType>none</DebugType>
   </PropertyGroup>
@@ -14,6 +14,7 @@
     <Compile Include="../../Services/BetterGiGroupLaunchHost.cs" Link="TrackedGroupLaunch.cs" />
     <Compile Include="../../Views/CoopAlternateScheduleControl.cs" Link="CoopAlternateScheduleControl.cs" />
     <Compile Include="../../Views/CoopWaitRoomControl.cs" Link="CoopWaitRoomControl.cs" />
+    <EmbeddedResource Include="GuestTask.js" LogicalName="GuestTask.js" />
     <EmbeddedResource Include="$(SeatAssetRoot)/User/JsScript/ArtifactsGroupPurchasing/assets/ArtifactsPath/*/占位/*多人狗粮踩点2.json" LogicalName="Route/%(Filename)%(Extension)" Condition="'$(SeatAssetRoot)' != ''" />
     <Compile Include="../GameAutomation/GameSettings.cs" Link="GameSettings.cs" />
     <Compile Include="../GameAutomation/Protocol.cs" Link="Protocol.cs" />

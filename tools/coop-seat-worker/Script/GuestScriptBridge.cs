@@ -7,8 +7,18 @@ namespace SoulLink.CoopSeat;
 
 internal sealed class GuestScriptBridge(
     GuestScriptAssets assets, IGameWindow game, SeatNavigation navigation, PotParty party,
-    Action<string> report, Action<string> diagnostic, CancellationToken ct, bool watch) : IDisposable
+    Action<string> report, Action<string> diagnostic, CancellationToken ct, bool watch, bool module = false, byte[]? matchImage = null) : IDisposable
 {
+    internal const string ModuleApi = """
+        ((hostSync, hostAsync, settingsJson) => {
+          globalThis.api = Object.freeze({
+            settings: Object.freeze(JSON.parse(settingsJson)),
+            sync: (op, ...args) => JSON.parse(hostSync(op, JSON.stringify(args))),
+            run: async (op, ...args) => JSON.parse(await hostAsync(op, JSON.stringify(args)))
+          });
+        })
+        """;
+
     private readonly Dictionary<int, Frame> _frames = [];
     private readonly Dictionary<string, Mat> _templates = new(StringComparer.Ordinal);
     private int _nextFrame;
@@ -27,6 +37,7 @@ internal sealed class GuestScriptBridge(
     private int _probe;
     private ExceptionDispatchInfo? _fatal;
     internal bool Left { get; private set; }
+    internal string? FailureReason { get; private set; }
 
     private readonly GameHud _hud = new();
     private static readonly Rect SignArea = new(200, 10, 400, 70);
@@ -53,6 +64,35 @@ internal sealed class GuestScriptBridge(
         var args = document.RootElement;
         switch (command)
         {
+            case "progress" when module:
+                string code = args[0].GetString()!;
+                if (!code.StartsWith("guest-", StringComparison.Ordinal) || ExecutionDiagnostics.Phase(code) == null)
+                    throw new InvalidDataException();
+                diagnostic(code);
+                break;
+            case "fail" when module:
+                string reason = args[0].GetString()!;
+                if (!reason.StartsWith("guest-", StringComparison.Ordinal) || ExecutionDiagnostics.Reason(reason) == null)
+                    throw new InvalidDataException();
+                FailureReason = reason;
+                throw new InvalidOperationException("模块任务未完成。");
+            case "signal" when module:
+                var signal = args[0].GetString()!;
+                if (!GuestDispatch.IsJoinObservation(signal) && signal is not ("positioned:2" or "positioned:3" or "positioned:4" or "left:2" or "left:3" or "left:4") &&
+                    !(watch && Regex.IsMatch(signal, @"\Awatch:[234]:[1-9][0-9]?\z")))
+                    throw new InvalidDataException();
+                report(signal);
+                Left = signal.StartsWith("left:", StringComparison.Ordinal);
+                break;
+            case "pause" when module:
+                if (_routeActive || _frames.Count != 0) throw new InvalidOperationException();
+                ClearImages();
+                navigation.ReleaseMaps();
+                game.SuspendCapture();
+                break;
+            case "panel" when module:
+                using (var panel = GameVision.CaptureIfAvailable(game))
+                    return Encode(panel != null && party.IsGuestPanel(panel));
             case "path": return Encode(assets.List(args[0].GetString()!));
             case "folder": return Encode(assets.IsDirectory(args[0].GetString()!));
             case "image":
@@ -62,13 +102,20 @@ internal sealed class GuestScriptBridge(
             case "capture":
                 if (_frames.Count >= 8) throw new InvalidOperationException("团购识图帧未妥善释放。");
                 int id = ++_nextFrame;
-                _frames.Add(id, Capture());
+                try { _frames.Add(id, Capture()); }
+                catch (TimeoutException) when (module) { return "null"; }
                 return Encode(id);
             case "dispose":
                 if (_frames.Remove(args[0].GetInt32(), out var disposed)) disposed.Dispose();
                 break;
             case "find":
                 return Encode(FindForScript(args));
+            case "matchImage" when module && matchImage != null:
+                using (var region = new Mat(_frames[args[0].GetInt32()].Gray, Area(args[1])))
+                    return Encode(TextTemplate.Score(region, matchImage, args[2].GetInt32(), args[3].GetInt32()));
+            case "meanGray" when module:
+                using (var region = new Mat(_frames[args[0].GetInt32()].Gray, Area(args[1])))
+                    return Encode(region.Mean().Val0);
             case "ocr":
                 return Encode(ReadLines(_frames[args[0].GetInt32()].Bgr, Area(args[1])));
             case "hit":
@@ -92,11 +139,13 @@ internal sealed class GuestScriptBridge(
                 game.Click(960, 540);
                 break;
             case "hasQuery":
-                if (_hostConfirmed || _lastQuery == null || _lastQuery != args[0].GetString()) return "false";
-                using (var query = Capture())
+                if (_hostConfirmed || args[0].GetString() is not { } expected || (!module && _lastQuery != expected))
+                    return "false";
+                using (var query = GameVision.CaptureIfAvailable(game))
                 using (var screens = new GameScreens())
                 {
-                    _uidEntered = screens.MatchesQuery(game, query.Bgr, _lastQuery);
+                    _uidEntered = query != null && screens.MatchesQuery(game, query, expected);
+                    if (_uidEntered) _lastQuery = expected;
                     return Encode(_uidEntered);
                 }
             case "text":
@@ -121,8 +170,16 @@ internal sealed class GuestScriptBridge(
         switch (command)
         {
             case "wait":
-                await Task.Delay((int)Math.Clamp(args[0].GetDouble(), 0, 15_000), ct).ConfigureAwait(false);
+                await Task.Delay((int)Math.Clamp(args[0].GetDouble(), 0, module ? 60_000 : 15_000), ct).ConfigureAwait(false);
                 break;
+            case "tryMain" when module:
+                try
+                {
+                    var timeout = TimeSpan.FromMilliseconds(Math.Clamp(args[0].GetInt32(), 1000, 30000));
+                    await game.ReturnMainAsync(ct, timeout).ConfigureAwait(false);
+                    return "true";
+                }
+                catch (NavigationFailure ex) when (ex.WorldTimeout) { return "false"; }
             case "main":
                 await game.ReturnMainAsync(ct).ConfigureAwait(false);
                 break;
@@ -132,29 +189,34 @@ internal sealed class GuestScriptBridge(
             case "position":
                 var (x, y) = await navigation.PositionAsync().ConfigureAwait(false);
                 return Encode(new { x, y });
-            case "route":
+            case "route" when !module:
                 await RunRouteAsync(args[0].GetString()!).ConfigureAwait(false);
                 break;
             case "wheel":
                 if (_routeActive) game.Wheel(GuestScriptAssets.WheelDelta(args[0].GetString()!));
                 await Task.Delay(5, ct).ConfigureAwait(false);
                 break;
-            case "guest":
+            case "observe" when module:
+                try { return Encode((await party.ObserveGuestHoldAsync(ct).ConfigureAwait(false)).ToString()); }
+                finally { game.SuspendCapture(); }
+            case "runFile" when module:
+                return await RunSnapshotAsync(args[0].GetString()!, args[1].GetInt32()).ConfigureAwait(false);
+            case "guest" when !module:
                 int position = args[0].GetInt32();
                 if (!_requestSent || position is < 2 or > 4 || !await ConfirmSignAsync(position).ConfigureAwait(false))
                     throw new InvalidOperationException("无法核实当前游戏内队伍编号。");
                 _currentSeat = position;
                 break;
-            case "host":
+            case "host" when !module:
                 if (_currentSeat is < 2 or > 4)
                     throw new InvalidOperationException("尚未核实当前游戏内队伍编号。");
                 _hostConfirmed = true;
                 diagnostic("guest-joined");
                 break;
-            case "verifyRoute":
+            case "verifyRoute" when !module:
                 await VerifyRouteAsync().ConfigureAwait(false);
                 break;
-            case "holding":
+            case "holding" when !module:
                 if (!_routeVerified || _holding) throw new InvalidOperationException("团购占位路线未完成。");
                 // No pathing or pickup is in flight. Drop the script's image cache
                 // before the low-frequency checks for returning to solo.
@@ -163,7 +225,7 @@ internal sealed class GuestScriptBridge(
                 _holding = true;
                 report($"positioned:{_currentSeat}");
                 break;
-            case "minute":
+            case "minute" when !module:
                 if (!_holding || Left) throw new InvalidOperationException();
                 await Task.Delay(TimeSpan.FromMinutes(1), ct).ConfigureAwait(false);
                 try
@@ -175,7 +237,7 @@ internal sealed class GuestScriptBridge(
                     return Encode(_soloConfirmed);
                 }
                 finally { game.SuspendCapture(); }
-            case "left":
+            case "left" when !module:
                 if (!_holding || !_soloConfirmed)
                     throw new InvalidOperationException("无法核实已回到单人世界。");
                 if (Left) break;
@@ -185,6 +247,26 @@ internal sealed class GuestScriptBridge(
             default: throw new InvalidOperationException("团购脚本请求了未支持的异步操作。");
         }
         return "null";
+    }
+
+    private async Task<string> RunSnapshotAsync(string name, int index)
+    {
+        if (!_requestSent || _routeActive || index is < 2 or > 4 || name != Path.GetFileName(name) ||
+            name.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 || ExecutionData.Route(name) is null)
+            throw new InvalidDataException("路线不在本次模块快照中。");
+        var path = Path.Combine(AppContext.BaseDirectory, name);
+        var nodes = SeatRoute.Read(path, "");
+        var end = nodes[^1].Point;
+        _routeActive = true;
+        try
+        {
+            diagnostic($"guest-leg-start-{index}-1");
+            await navigation.RunFileAsync(nodes).ConfigureAwait(false);
+            ct.ThrowIfCancellationRequested();
+            diagnostic($"guest-leg-end-{index}-1");
+            return Encode(new { x = end.X, y = end.Y });
+        }
+        finally { _routeActive = false; }
     }
 
     private async Task RunRouteAsync(string path)
@@ -273,6 +355,11 @@ internal sealed class GuestScriptBridge(
         if (path == GuestScriptAssets.Recognition + "复苏.png") return null;
         Rect? match = Find(frame, path, Area(args[2]), args[3].GetDouble());
         if (match is not { } hit) return null;
+        if (module && path == GuestScriptAssets.Recognition + "requestEnter.png" && args[2].ValueKind == JsonValueKind.Null)
+        {
+            using var screens = new GameScreens();
+            if (_lastQuery == null || !screens.MatchesQuery(game, frame.Bgr, _lastQuery)) return null;
+        }
         int index = frame.Hits.Count;
         frame.Hits.Add((path, hit));
         return [hit.X, hit.Y, hit.Width, hit.Height, index];

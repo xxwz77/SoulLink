@@ -50,8 +50,9 @@ foreach (var member in members.Where(m => m.Position > 1))
     string? request = CoopRideRules.BuildIndependentGuestRequest(first, member.Seat, members, watch: true);
     var job = JsonSerializer.Deserialize<Job>(request ?? throw new Exception("Expected a guest request."))!;
     Require(job.Root == "" && job.Seat == member.Position && job.Self == member.Uid && job.NotifyLaunch && job.Watch &&
-        GuestDispatch.Accepts(GuestDispatch.V2, job) && !GuestDispatch.Accepts(GuestDispatch.V1, job),
-        "The executor uses the worker bundle and accepts the request only on the v2 operation.");
+        GuestDispatch.Accepts(GuestDispatch.Script, job) && GuestDispatch.Accepts(GuestDispatch.V2, job) &&
+        !GuestDispatch.Accepts(GuestDispatch.V1, job) && job.ModuleScript == null,
+        "A real guest request must work with both the module script and the previous v2 worker.");
     using var settings = JsonDocument.Parse(job.Settings);
     Require(settings.RootElement.GetProperty("usingCharacter").GetString() == "2" &&
         settings.RootElement.GetProperty("yourIndex").GetString() == member.Position.ToString(),

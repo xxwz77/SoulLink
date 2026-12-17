@@ -269,6 +269,8 @@ namespace SoulLink.Views
         private readonly object _gate = new();
         private readonly CancellationTokenSource _heartbeatLife = new();
         private readonly bool _heartbeatStopped = false, _rideRulesSuspended = false;
+        private sealed record RideRules(bool PreserveHostGroupOnFailure);
+        private readonly RideRules? _rideRules = new(false);
         private static readonly Guid RoomId = RetryFixture.Room;
         private const string Origin = "test";
         private const bool ClientAccessAllowed = true;

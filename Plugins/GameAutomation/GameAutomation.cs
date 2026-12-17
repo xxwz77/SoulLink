@@ -30,6 +30,9 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
     public void SetLobbyViewActive(FrameworkElement view, bool active) { }
     public object? GetService(Type serviceType) =>
         serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature =>
+#if !LEGACY_EXECUTOR_HOST
+            feature == GuestDispatch.Script ||
+#endif
             feature is Job.EnsureWorld or Job.FileRouteCapability or Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
         serviceType == typeof(PublicTask) ? (PublicTask)ExecuteFileAsync :
         serviceType == typeof(RunMatchedV1) ? (RunMatchedV1)ExecuteMatchedAsync :
@@ -199,19 +202,25 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
             if (!leave.IsGuestRelease) throw new InvalidDataException();
             return RunAsync(accountId, leave, null, onEvent, authorized, ct);
         }
-        if (operation is not (GuestDispatch.V1 or GuestDispatch.V2)) throw new UnauthorizedAccessException();
+        if (operation is not (GuestDispatch.V1 or GuestDispatch.V2 or GuestDispatch.Script)) throw new UnauthorizedAccessException();
         var job = JsonSerializer.Deserialize<Job>(request);
-        if (job is null || !GuestDispatch.Accepts(operation, job))
+        if (job is null || job.ModuleScript != null || !GuestDispatch.Accepts(operation, job) ||
+            (operation == GuestDispatch.Script ? job.MatchImage is not { Length: >= 33 and <= 131072 } : job.MatchImage != null))
             throw new InvalidDataException();
         var saved = GameSettings.Read(ModuleMessaging.ProfileKey).GetValueOrDefault(accountId);
         return RunAsync(accountId, job with { Root = "", GamePath = saved?.GamePath }, null, onEvent, authorized, ct,
-            readLegacyGamePath: operation == GuestDispatch.V1);
+            readLegacyGamePath: operation == GuestDispatch.V1, moduleScript: operation == GuestDispatch.Script);
     }
 
     private async Task RunAsync(string id, Job job, Meeting? meeting, Action<string> report, Func<bool> authorized, CancellationToken ct,
         Func<CancellationToken, Task<IDisposable>>? dispatch = null,
-        Func<string, CancellationToken, Task>? rendezvous = null, bool readLegacyGamePath = false)
+        Func<string, CancellationToken, Task>? rendezvous = null, bool readLegacyGamePath = false, bool moduleScript = false)
     {
+        // Never execute code supplied by task JSON, profile data or editable route files.
+        if (job.ModuleScript != null || !moduleScript && job.MatchImage != null) throw new InvalidDataException();
+#if LEGACY_EXECUTOR_HOST
+        if (moduleScript) throw new NotSupportedException();
+#endif
         var activity = CreateActivity(id, job);
         var finished = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         IDisposable? turn = null;
@@ -244,10 +253,16 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 // The host invokes this callback only for the worker verified against the bound account.
                 string? verifiedUser = App.Config.Accounts.SingleOrDefault(account => account.Id == id)?.UserName;
                 using var stopRegistration = token.Register(() => Interlocked.Exchange(ref authorizationLost, 1));
+                byte[]? script = null;
 #if LEGACY_EXECUTOR_HOST
                 ResourceCopy? maps = null;
                 Dictionary<string,byte[]>? routes = null;
 #else
+                if (moduleScript)
+                {
+                    script = ModuleMessaging.ModuleData("coop-dogfood", GuestDispatch.Script, id);
+                    if (script.Length is 0 or > GuestDispatch.MaxScriptBytes) throw new InvalidDataException();
+                }
                 var maps = job.IsGuestRelease || job.IsWorldProbe ? null :
                     JsonSerializer.Deserialize<ResourceCopy>(ModuleMessaging.ModuleData("executor-maps", "maps-v1", id))
                         ?? throw new InvalidDataException("请先导入地图资源。");
@@ -269,7 +284,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 if (!Current()) throw new OperationCanceledException();
                 await Wire.Write(pipe, job with
                 {
-                    GamePath = resolved, Diagnostics = true, MapData = maps, RouteData = routes,
+                    GamePath = resolved, ModuleScript = script, Diagnostics = true, MapData = maps, RouteData = routes,
                     Fight = strategy,
                     Coordinator = central > 0 ? new CoordinatorTicket(central, endpoint) : null
                 }, token).ConfigureAwait(false);

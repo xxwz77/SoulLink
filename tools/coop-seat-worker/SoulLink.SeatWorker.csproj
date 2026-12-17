@@ -4,7 +4,7 @@
     <OutputType>WinExe</OutputType>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
-    <Version>1.0.277</Version>
+    <Version>1.0.278</Version>
     <AssemblyTitle>SoulLink 会话执行通道</AssemblyTitle>
     <AssemblyName>SoulLink.Worker</AssemblyName>
     <Description>SoulLink 轻量化BGI执行器</Description>
@@ -21,6 +21,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="SoulLink.Coordinator" />
+    <InternalsVisibleTo Include="SoulLink.GuestCheck" />
     <InternalsVisibleTo Include="SoulLink.MapPack" />
     <EmbeddedResource Include="Navigation/Routes/*.slroute.json" LogicalName="SoulLink.Route.%(Filename)%(Extension)" />
     <Compile Include="../../Plugins/BgiAnomaly/Recognition/*.cs" />

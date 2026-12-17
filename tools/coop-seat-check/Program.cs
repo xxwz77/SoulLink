@@ -69,6 +69,21 @@ public sealed partial class GameAutomation
         var guest = job with { Seat = 2 };
         Check(GuestDispatch.Accepts(GuestDispatch.V2, guest) &&
             plugin.GetService(typeof(Func<string, bool>)) is Func<string, bool> offers && offers(GuestDispatch.V2));
+#if !LEGACY_EXECUTOR_HOST
+        Check(plugin.GetService(typeof(Func<string, bool>)) is Func<string, bool> tasks && tasks(GuestDispatch.Script));
+        var scripted = new Job("", 2, "{}", "100000002", "", [], "", [], null, NotifyLaunch: true);
+        Check(GuestDispatch.Accepts(GuestDispatch.Script, scripted));
+        foreach (var op in new[] { GuestDispatch.V2, GuestDispatch.Script })
+        {
+            try
+            {
+                _ = plugin.ExecuteAsync("one", op, System.Text.Json.JsonSerializer.Serialize(scripted with { ModuleScript = [1] }),
+                    _ => { }, () => true, default);
+                throw new Exception("Caller script was accepted.");
+            }
+            catch (InvalidDataException) { }
+        }
+#endif
         bool current = true;
         binding.BeforeRecheck = () => current = false;
         var revoked = plugin.RunAsync("one", guest, null, _ => throw new InvalidDataException(), () => current, default);
@@ -121,6 +136,24 @@ public sealed partial class GameAutomation
         var job = new Job("", 0, "", "", "", [], "万叶", ["07", "08"], null, Solo: true);
         try
         {
+            foreach (var index in new[] { 2, 3, 4 })
+            {
+                foreach (bool positioned in new[] { true, false })
+                {
+                    string id = $"guest-{index}-{positioned}";
+                    var records = new ExecutionRecords(id, job with { Seat = 2, Solo = false, Routes = [] }, id, "session-1");
+                    records.Begin();
+                    records.Diagnostic("guest-script");
+                    records.Diagnostic($"guest-leg-start-{index}-1");
+                    records.Diagnostic($"guest-leg-end-{index}-1");
+                    if (positioned) records.Phase("guest-positioned", ExecutionDiagnostics.Phase("guest-positioned")!);
+                    records.Persist("Finished", "测试", null);
+                    await RunRecordStore.FlushAsync();
+                    var saved = await RunRecordStore.FindRunAsync("game-automation/" + id);
+                    Check(saved?.State == (positioned ? "Finished" : "Interrupted"));
+                }
+            }
+            Console.WriteLine("2P/3P/4P single-leg tasks require confirmed positioning.");
             foreach (string status in new[] { "Finished", "Stopped", "Failed", "Interrupted" })
             {
                 var records = new ExecutionRecords(status, job, status, "session-1");
@@ -220,6 +253,7 @@ public sealed partial class GameAutomation
             File.Delete(file);
             Check(!Close("first") && Equals(Read("first"), defaults));
             Console.WriteLine("Legacy defaults, per-account recovery and close-game modes passed");
+            await VerifyGuestCycles(Load());
             var queue = Queue(true);
             var launch = Bind(queue, "WaitForGameAsync");
             var old = Bind(queue, "WaitAsync");

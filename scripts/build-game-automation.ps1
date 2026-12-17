@@ -61,6 +61,8 @@ foreach ($id in $modules.Keys) {
     New-Item -ItemType Directory -Path "$out/$id" | Out-Null
     Copy-Item -LiteralPath "$build/$name/SoulLink.$name.Plugin.dll" -Destination "$out/$id/plugin.dll"
 }
+Invoke-SeatBuild build "$root/tools/coop-guest-check" @common -o "$build/guest-check"
+Invoke-SeatBuild "$build/guest-check/SoulLink.GuestCheck.dll" "$build/CoopDogfood/SoulLink.CoopDogfood.Plugin.dll"
 # Stage a clean executor, keeping verified sources intact for offline checks.
 foreach ($file in Get-ChildItem -LiteralPath $worker -File -Recurse) {
     $leaf = [IO.Path]::GetRelativePath($worker, $file.FullName).Replace('\','/')

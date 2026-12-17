@@ -21,6 +21,8 @@ internal sealed partial class CoopRideRules
         internal bool Watch;
         internal int Sample;
         internal int LastReported = -1;
+        internal readonly ConcurrentQueue<string> Pending = new();
+        internal readonly System.Collections.Generic.HashSet<string> Observed = new();
     }
 
     private readonly ConcurrentDictionary<(Guid Ride, Guid Seat), Guest> guests = new();
@@ -63,7 +65,19 @@ internal sealed partial class CoopRideRules
             }
             var configuration = CoopGuestLaunchConfiguration.ReadOrCreate(AppIdentity.DataDir, ride.AccountId);
             bool watch = SupportsLeave(engine);
-            if (BuildIndependentGuestRequest(configuration, ride.Seat, ride.Members, watch) is not { } request)
+            var operation = SupportsCapability(engine, GuestDispatch.Script) ? GuestDispatch.Script : GuestDispatch.V2;
+            if (FindOwnMember(ride.Seat, ride.Members) is not { Position: >= 2 }) return false;
+            byte[]? template = null;
+            if (operation == GuestDispatch.Script)
+            {
+                try { template = await ReadHostImageAsync(ride, current, ct).ConfigureAwait(false); }
+                catch (Exception ex) when (!ct.IsCancellationRequested)
+                {
+                    Log("未取得本车房主昵称截图，未申请加入", ex.GetType().Name);
+                    return false;
+                }
+            }
+            if (BuildIndependentGuestRequest(configuration, ride.Seat, ride.Members, watch, template) is not { } request)
             {
                 Log("发车名单或小号席位无效，取消发车");
                 return false;
@@ -87,6 +101,13 @@ internal sealed partial class CoopRideRules
                     run.Ready.TrySetResult(true);
                     run.Dispatched.TrySetResult();
                     if (!observing) Log("已启动团购小号脚本");
+                    return;
+                }
+                if (operation == GuestDispatch.Script && run.State == "ready" && GuestDispatch.IsJoinObservation(signal))
+                {
+                    // Each observation is idempotent per ride and seat. Preserve short-lived
+                    // search failures even when the game advances before the next heartbeat.
+                    if (run.Observed.Add(signal)) run.Pending.Enqueue(signal);
                     return;
                 }
                 if (signal is "positioned:2" or "positioned:3" or "positioned:4" && run.State == "ready")
@@ -124,14 +145,16 @@ internal sealed partial class CoopRideRules
                     }
                     using var activity = CoopExecutorActivity.Observe(engine, ride.AccountId, ride.Seat, CoopExecutorActivity.Guest);
                     observing = activity.Active;
-                    await engine.ExecuteAsync(ride.AccountId, GuestDispatch.V2, request, Signal, Authorized, run.Stop.Token)
+                    await engine.ExecuteAsync(ride.AccountId, operation, request, Signal, Authorized, run.Stop.Token)
                         .ConfigureAwait(false);
                 }
                 catch (Exception error)
                 {
                     if (!run.Stop.IsCancellationRequested)
                     {
-                        run.State = "failed";
+                        // Returning to the statue is best effort. A confirmed return to solo
+                        // must still reach the release ledger even if that teleport fails.
+                        if (run.State is not ("left:2" or "left:3" or "left:4")) run.State = "failed";
                         if (!observing)
                             Log("占位中断", ExecutionDiagnostics.Reason(ExecutionDiagnostics.ErrorCode(error)));
                     }
@@ -163,9 +186,21 @@ internal sealed partial class CoopRideRules
     private async Task<bool> ObserveGuestAsync(ICoopSeatObservation seat, CancellationToken ct)
     {
         if (!guests.TryGetValue((seat.RideId, seat.SeatId), out var guest)) return false;
+        if (seat.HostInterrupted)
+        {
+            await ReleaseGuestAsync(seat.RideId, seat.SeatId).ConfigureAwait(false);
+            return true;
+        }
+        while (guest.Pending.TryPeek(out var observation))
+        {
+            await seat.ReportAsync(observation, null, ct).ConfigureAwait(false);
+            // ReportAsync returns permission to close, not a delivery acknowledgement.
+            // A timeout stays pending until the signed release arrives.
+            if (observation == "guest-join-timeout") return true;
+            guest.Pending.TryDequeue(out _);
+        }
         string state = guest.State;
-        if (seat.HostInterrupted) await ReleaseGuestAsync(seat.RideId, seat.SeatId).ConfigureAwait(false);
-        else if (state is "positioned:2" or "positioned:3" or "positioned:4")
+        if (state is "positioned:2" or "positioned:3" or "positioned:4")
         {
             int position = state[^1] - '0';
             // Keep the original in-game position even after another player leaves.

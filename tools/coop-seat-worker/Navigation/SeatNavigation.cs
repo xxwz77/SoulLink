@@ -7,6 +7,7 @@ namespace SoulLink.CoopSeat;
 internal sealed class NavigationFailure(string detail, bool stuck = false) : InvalidOperationException(detail)
 {
     internal bool Stuck { get; } = stuck;
+    internal bool WorldTimeout { get; init; }
 }
 
 internal sealed partial class SeatNavigation : IDisposable

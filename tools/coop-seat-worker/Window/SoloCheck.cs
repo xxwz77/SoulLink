@@ -506,6 +506,7 @@ internal sealed class SoloCheck : IGameWindow
             worldJob with { GamePath = "game" },
             worldJob with { Routes = ["2P"] },
             worldJob with { FileRoute = [1] },
+            worldJob with { ModuleScript = [1] },
             worldJob with { Fight = new([], 60, false) },
             worldJob with { MavuikaTravel = true },
             worldJob with { MapData = new("", new()) },

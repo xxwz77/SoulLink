@@ -380,7 +380,7 @@ internal static class Program
         }
         var paths = guest || job.TestGuest || fileNodes != null ? [] : job.Routes.Select(id => ExecutionData.PotPath(root, id)).ToArray();
         foreach (var path in paths) SeatRoute.Read(path, job.Avatar);
-        if (guest) new GuestScriptAssets(root).ReadSource();
+        if (guest && job.ModuleScript == null) new GuestScriptAssets(root).ReadSource();
         if (job.Solo) DebugShots.CleanPreviousRuns();
         stage("请先关闭 BetterGI · ");
         diagnostic("game-check");
@@ -527,7 +527,7 @@ internal static class Program
                 diagnostic("guest-script");
                 using var js = new GuestScript(root, game, nav, party, ct);
                 report("ready");
-                await js.RunAsync(job.Settings, job.Seat, report, diagnostic, job.Watch);
+                await js.RunAsync(job.Settings, job.Seat, report, diagnostic, job.Watch, job.ModuleScript, job.MatchImage, failureReason);
                 return;
             }
             if (fileNodes != null)

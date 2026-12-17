@@ -29,6 +29,7 @@ public sealed partial class GameAutomation
         private int routeOrdinal;
         private char guestRoundSeat;
         private int confirmedGuestLegs;
+        private bool guestPositioned;
         private bool persisted;
 
         private long Now => startedAt + (long)Stopwatch.GetElapsedTime(startedTick).TotalMilliseconds;
@@ -49,6 +50,7 @@ public sealed partial class GameAutomation
                     {
                         guestRoundSeat = code[^3];
                         confirmedGuestLegs = 0;
+                        guestPositioned = false;
                     }
                     StartRoute(starting);
                 }
@@ -146,7 +148,7 @@ public sealed partial class GameAutomation
 
         private bool AllRoutesConfirmed() => job.Seat != 0
             ? script != null && route == null && guestRoundSeat is >= '2' and <= '4' &&
-                confirmedGuestLegs == (guestRoundSeat == '2' ? 3 : 2)
+                confirmedGuestLegs > 0 && guestPositioned
             : closedRoutes.Count(item => item.State == Finished) == job.Routes.Length;
 
         internal void Persist(string status, string detail, string? failureCode)

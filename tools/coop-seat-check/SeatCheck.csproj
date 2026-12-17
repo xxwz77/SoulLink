@@ -21,7 +21,7 @@
     <DefineConstants>$(DefineConstants);CAPTURE_TEST</DefineConstants>
   </PropertyGroup>
   <ItemGroup Condition="'$(CaptureTest)' == 'true'">
-    <Compile Remove="Program.cs" />
+    <Compile Remove="Program.cs;GuestCycles.cs" />
     <Using Include="System.IO" />
     <Compile Include="../coop-seat-worker/Window/WindowCapture.cs" />
     <PackageReference Include="OpenCvSharp4" Version="4.11.0.20250507" />

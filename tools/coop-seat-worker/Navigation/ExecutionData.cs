@@ -25,6 +25,11 @@ internal sealed class ExecutionData : IDisposable
 
     internal static ExecutionData Bind(Job job)
     {
+        if (job.ModuleScript == null && job.MatchImage != null) throw new InvalidDataException();
+        if (job.ModuleScript != null && (job.ModuleScript.Length is 0 or > GuestDispatch.MaxScriptBytes ||
+            job.MatchImage is not { Length: >= 33 and <= 131072 } ||
+            !GuestDispatch.Accepts(GuestDispatch.Script, job) || job.RouteData is not { Count: > 0 }))
+            throw new InvalidDataException("模块脚本或路线快照无效。");
         if (current.Value != null || job.RouteData?.Any(p => p.Key != Path.GetFileName(p.Key) ||
             !p.Key.EndsWith(".json", StringComparison.OrdinalIgnoreCase) || p.Value.Length is 0 or > Job.FileLimit) == true)
             throw new InvalidDataException("会话路线数据无效。");

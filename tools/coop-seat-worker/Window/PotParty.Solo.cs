@@ -10,6 +10,10 @@ internal sealed partial class PotParty
 
     internal enum GuestHoldStatus { Unknown, Holding, Solo }
 
+    internal bool IsGuestPanel(Mat frame) =>
+        !IsMain(frame) && GameVision.Match(frame, _templates["leaveTeam"], CoopExitArea, UiThreshold) is not null &&
+        GameVision.Match(frame, _templates["kickAll"], CoopExitArea, UiThreshold) is null;
+
     internal async Task<GuestHoldStatus> ObserveGuestHoldAsync(CancellationToken ct)
     {
         var watch = Stopwatch.StartNew();
@@ -30,8 +34,7 @@ internal sealed partial class PotParty
                         _ => GuestHoldStatus.Unknown
                     };
                 }
-                else if (GameVision.Match(frame, _templates["leaveTeam"], CoopExitArea, UiThreshold) is not null &&
-                    GameVision.Match(frame, _templates["kickAll"], CoopExitArea, UiThreshold) is null)
+                else if (IsGuestPanel(frame))
                     current = GuestHoldStatus.Holding;
             }
             if (current != GuestHoldStatus.Unknown && current == previous) return current;

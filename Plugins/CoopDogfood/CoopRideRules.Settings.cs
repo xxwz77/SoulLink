@@ -93,7 +93,7 @@ internal sealed partial class CoopRideRules
     }
 
     internal static string? BuildIndependentGuestRequest(CoopGuestLaunchConfiguration configuration, Guid ownSeat,
-        IReadOnlyList<CoopRideMember> members, bool watch)
+        IReadOnlyList<CoopRideMember> members, bool watch, byte[]? template = null)
     {
         if (FindOwnMember(ownSeat, members) is not { Position: >= 2 and <= 4 } mine) return null;
         var settings = new JsonObject { ["usingCharacter"] = configuration.UsingCharacter };
@@ -103,6 +103,11 @@ internal sealed partial class CoopRideRules
             Root = "",
             Seat = mine.Position,
             Self = mine.Uid,
+            Host = "",
+            Members = Array.Empty<string>(),
+            Avatar = "",
+            Routes = Array.Empty<string>(),
+            MatchImage = template,
             Settings = settings.ToJsonString(),
             NotifyLaunch = true,
             Watch = watch

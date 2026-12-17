@@ -24,23 +24,26 @@ internal sealed class GuestScript : IDisposable
         _stop = CancellationTokenSource.CreateLinkedTokenSource(ct);
     }
 
-    internal async Task RunAsync(string settingsJson, int seat, Action<string> report, Action<string> diagnostic, bool watch)
+    internal async Task RunAsync(string settingsJson, int seat, Action<string> report, Action<string> diagnostic, bool watch, byte[]? moduleScript, byte[]? matchImage, Action<string?> failureReason)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         if (_started) throw new InvalidOperationException("一个团购脚本实例只能运行一次。");
         _started = true;
-        var settings = BuildSettings(settingsJson, seat);
-        var script = PrepareScript(_assets.ReadSource());
+        var settings = BuildSettings(settingsJson, seat, moduleScript != null, watch);
+        // Older modules have no embedded task. Keep the old adapter isolated to their protocol.
+        var script = moduleScript == null ? PrepareScript(_assets.ReadSource())
+            : new System.Text.UTF8Encoding(false, true).GetString(moduleScript);
         var ct = _stop.Token;
         ct.ThrowIfCancellationRequested();
-        using var bridge = new GuestScriptBridge(_assets, _game, _navigation, _party, report, diagnostic, ct, watch);
+        using var bridge = new GuestScriptBridge(_assets, _game, _navigation, _party, report, diagnostic, ct, watch, moduleScript != null, matchImage);
         try
         {
-            await ExecuteAsync(script, settings, bridge.Sync, bridge.Async, ct).ConfigureAwait(false);
+            await ExecuteAsync(script, settings, bridge.Sync, bridge.Async, ct, moduleScript != null).ConfigureAwait(false);
             if (!bridge.Left) throw new InvalidOperationException("团购占位未确认离队。");
         }
         finally
         {
+            if (bridge.FailureReason is { } reason) failureReason(reason);
             _game.ReleaseAll();
         }
     }
@@ -129,7 +132,7 @@ internal sealed class GuestScript : IDisposable
         _stop.Dispose();
     }
 
-    private static string BuildSettings(string input, int allocatedSeat)
+    internal static string BuildSettings(string input, int allocatedSeat, bool module = false, bool watch = false)
     {
         if (allocatedSeat is < 2 or > 4) throw new ArgumentOutOfRangeException(nameof(allocatedSeat));
         using var document = JsonDocument.Parse(input);
@@ -138,7 +141,8 @@ internal sealed class GuestScript : IDisposable
             throw new ArgumentException("团购配置须为 JSON 对象。", nameof(input));
         string Text(string name) => json.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
             ? value.GetString()!.Trim() : "";
-        var settings = new Dictionary<string, object>(StringComparer.Ordinal)
+        var settings = module ? new Dictionary<string, object>(StringComparer.Ordinal) { ["watch"] = watch }
+            : new Dictionary<string, object>(StringComparer.Ordinal)
         {
             ["groupMode"] = "按照下列配置自动进入并运行",
             ["runningOrder"] = "1",
@@ -166,9 +170,9 @@ internal sealed class GuestScript : IDisposable
         return JsonSerializer.Serialize(settings);
     }
 
-    private static async Task ExecuteAsync(
+    internal static async Task ExecuteAsync(
         string script, string settings, Func<string, string, string> sync,
-        Func<string, string, Task<string>> callAsync, CancellationToken ct)
+        Func<string, string, Task<string>> callAsync, CancellationToken ct, bool module = false)
     {
         using var engine = new V8ScriptEngine(V8ScriptEngineFlags.DisableGlobalMembers |
             V8ScriptEngineFlags.EnableTaskPromiseConversion)
@@ -176,9 +180,9 @@ internal sealed class GuestScript : IDisposable
             AllowReflection = false,
             ContinuationCallback = () => !ct.IsCancellationRequested
         };
-        var install = (ScriptObject)engine.Evaluate("SoulLinkGuestApi", GuestScriptBridge.Prelude);
+        var install = (ScriptObject)engine.Evaluate("SoulLinkGuestApi", module ? GuestScriptBridge.ModuleApi : GuestScriptBridge.Prelude);
         install.Invoke(false, sync, callAsync, settings);
-        object result = engine.Evaluate("ArtifactsGroupPurchasing/main.js", script);
+        object result = engine.Evaluate(module ? "GuestTask.js" : "ArtifactsGroupPurchasing/main.js", script);
         if (result is not Task task) throw new InvalidOperationException("团购脚本未返回可等待的执行结果。");
         try
         {

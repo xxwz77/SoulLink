@@ -38,6 +38,10 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public FightScripts? Fight { get; init; }
     // Bound exclusively by the desktop after validating the submitted job.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public byte[]? ModuleScript { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public byte[]? MatchImage { get; init; }
     public ResourceCopy? MapData { get; init; }
     public Dictionary<string, byte[]>? RouteData { get; init; }
 
@@ -48,9 +52,9 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
         Self == "" && Host == "" && Members is [] && Routes is [] && Avatar == "" && GamePath == null &&
         !Solo && !NotifyLaunch && !TestGuest && !Watch && TeamName == "" && !Rotation && !SaveScreenshots &&
         !RideEvents && !ReloginUsed && !MavuikaTravel && Fight == null && FileRoute == null &&
-        RouteData == null && MapData == null && Coordinator == null;
+        RouteData == null && MapData == null && Coordinator == null && ModuleScript == null;
 
-    internal bool IsGuestRelease => FileRoute == null && Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
+    internal bool IsGuestRelease => ModuleScript == null && FileRoute == null && Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
         Host is { Length: 9 or 10 } && Host[0] != '0' && Host.All(char.IsAsciiDigit) &&
         Root == "" && Settings == "" && Self == "" && Members is [] && Routes is [] && GamePath == null;
 }
@@ -177,6 +181,17 @@ internal static class ExecutionDiagnostics
         "guest-search" => "正在搜索本车房主",
         "guest-apply" => "已点击申请加入，等待房主放行",
         "guest-apply-again" => "已再次点击申请加入，等待房主放行",
+        "guest-query" => "正在检查 UID 搜索结果",
+        "guest-search-retry" => "未找到唯一可申请的玩家，稍后重新搜索",
+        "guest-not-found" => "未搜索到房主，稍后重试",
+        "guest-entry-denied" => "无法进入房主世界，等待开放联机后重试",
+        "guest-name-mismatch" => "昵称截图与搜索结果不符，稍后重试",
+        "guest-join-waiting" => "已申请加入，等待进入房主世界",
+        "guest-check" => "正在确认游戏内队伍编号",
+        "guest-entered" => "已确认入队，准备按游戏内编号占位",
+        "guest-endpoint" => "正在核对占位终点和队伍编号",
+        "guest-saving" => "正在打开 F2 节能占位界面",
+        "guest-rest" => "已确认节能占位，暂停连续采集",
         "guest-joined" => "已进入并核实本车房主世界",
         "guest-ready" => "团购小号脚本已启动",
         "guest-positioned" => "已确认小号到达占位点",
@@ -410,6 +425,11 @@ internal static class ExecutionDiagnostics
         "invalid-data" => "任务配置、资源或工作进程回执无效",
         "io" => "无法读取文件或与工作进程通信",
         "launch-worker" => "无法启动或连接目标会话工作进程",
+        "guest-join-timeout" => "申请加入超时，未确认进入队伍",
+        "guest-seat-invalid" => "未确认本次申请对应的队员编号",
+        "guest-endpoint-invalid" => "未确认到达占位终点或队伍编号已变化",
+        "guest-panel-missing" => "未确认 F2 多人界面，未上报节能占位",
+        "guest-release-timeout" => "等待回到单人世界超时",
         "failed" => "当前阶段未能完成",
         _ => null
     };
@@ -419,10 +439,17 @@ internal static class GuestDispatch
 {
     internal const string V1 = "coop-guest-v1";
     internal const string V2 = "coop-guest-v2";
+    internal const string Script = "coop-guest-script-v1";
+    internal const int MaxScriptBytes = 128 * 1024;
+    internal static bool IsJoinObservation(string value) => value is "guest-not-found" or "guest-entry-denied"
+        or "guest-name-mismatch" or "guest-join-waiting" or "guest-entered" or "guest-join-timeout";
 
     internal static bool Accepts(string operation, Job? job) =>
         job is { Seat: >= 2 and <= 4, TestGuest: false, Solo: false, ExitOnly: false, Root: { } root, FileRoute: null } &&
-        (operation == V2 ? root.Length == 0 : operation == V1 && Path.IsPathFullyQualified(root));
+        (operation is V2 or Script ? root.Length == 0 : operation == V1 && Path.IsPathFullyQualified(root)) &&
+        (operation != Script || job is { Routes: [], Members: [], Avatar: "", Host: "", NotifyLaunch: true,
+            TeamName: "", Rotation: false, RideEvents: false, ReloginUsed: false, Fight: null, SaveScreenshots: false,
+            MavuikaTravel: false, Settings.Length: > 0 and <= 8192 });
 }
 
 // Only the reviewed AutoHoeing routes below. The bundled JS has different commands under the same names.
@@ -464,7 +491,7 @@ internal static class PotRoutes
 
     internal static bool ValidJob(Job job)
     {
-        if (job.Fight != null && job.FileRoute == null) return false;
+        if (job.ModuleScript != null || job.Fight != null && job.FileRoute == null) return false;
         if (job.MavuikaTravel && (!job.Solo || job.ExitOnly || job.FileRoute != null || job.Rotation)) return false;
         if ((job.RideEvents && (!job.Rotation || job.Solo)) || (job.ReloginUsed && !job.RideEvents)) return false;
         if (job.SaveScreenshots && !job.Solo) return false;

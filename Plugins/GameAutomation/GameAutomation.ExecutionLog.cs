@@ -31,6 +31,8 @@ public sealed partial class GameAutomation
 
         internal void Phase(string code, string description)
         {
+            if (code == "guest-positioned" && route == null && confirmedGuestLegs > 0)
+                guestPositioned = true;
             if (lastPhase == code && !code.StartsWith("node-", StringComparison.Ordinal) &&
                 !code.StartsWith("resume-", StringComparison.Ordinal)) return;
             lastPhase = code;

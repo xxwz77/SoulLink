@@ -175,7 +175,7 @@ internal sealed class GameScreens : IDisposable
             int interval = closed ? 850 : screen is GameScreen.Unknown or GameScreen.Loading ? 750 : 450;
             await Task.Delay(interval, ct).ConfigureAwait(false);
         }
-        throw new NavigationFailure("未能确认返回原神主界面");
+        throw new NavigationFailure("未能确认返回原神主界面") { WorldTimeout = true };
 
         void Status(GameScreen screen)
         {
