@@ -2,6 +2,8 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$OutputDirectory,
+    [Parameter(Mandatory)][string]$ModuleReleaseFile,
+    [Parameter(Mandatory)][string]$ModulePackageFile,
     [string]$SigningKeyFile,
     [string]$ArtifactsDirectory
 )
@@ -10,11 +12,27 @@ $project = Split-Path -Parent $PSScriptRoot
 $output = [IO.Path]::GetFullPath($OutputDirectory)
 $stage = [IO.Directory]::CreateTempSubdirectory('soullink-coop-client-')
 $exeName = 'SoulLink.CoopClient.exe'
-$version = '1.0.3'
+$version = [regex]::Match((Get-Content -LiteralPath (Join-Path $project 'Services/CoopClientDownloads.cs') -Raw),
+    'const string Version = "(\d+\.\d+\.\d+)";').Groups[1].Value
+$module = Join-Path $stage.FullName 'coop-dogfood.soullink-module'
 
 try {
+    $release = Get-Content -LiteralPath $ModuleReleaseFile -Raw | ConvertFrom-Json
+    $package = Get-Item -LiteralPath $ModulePackageFile
+    $hostVersion = ([xml](Get-Content -LiteralPath (Join-Path $project 'SoulLink.csproj') -Raw)).SelectSingleNode('/Project/PropertyGroup/Version').InnerText
+    if (!$version -or $release.id -cne 'coop-dogfood' -or $release.author -cne 'SoulLink' -or
+        !$release.authorBindingSignature -or !$release.presentationSignature -or !$release.signature -or
+        [version]$release.version -lt [version]'1.0.60' -or [version]$release.minimumHostVersion -gt [version]$hostVersion -or
+        $release.size -ne $package.Length -or $release.sha256 -ine (Get-FileHash -LiteralPath $package.FullName).Hash) {
+        throw '独立客户端需要已审核且兼容的联机狗粮模块。'
+    }
+    $archive = [IO.Compression.ZipFile]::Open($module, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, (Resolve-Path -LiteralPath $ModuleReleaseFile).Path, 'release.json')
+        [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $package.FullName, 'module.zip')
+    } finally { $archive.Dispose() }
     $publishArgs = @('-c','Release','-r','win-x64','-f','net11.0-windows10.0.26100.0',
-        '--self-contained','true','-p:CoopClient=true','-p:BuildReleaseTools=false','-p:PublishSingleFile=true',
+        '--self-contained','true','-p:CoopClient=true',"-p:CoopClientModuleFile=$module",'-p:BuildReleaseTools=false','-p:PublishSingleFile=true',
         '-p:IncludeNativeLibrariesForSelfExtract=true','-p:IncludeAllContentForSelfExtract=true',
         '-p:EnableCompressionInSingleFile=true',
         '-p:DebugType=none','-o',$stage.FullName,'-v:q')

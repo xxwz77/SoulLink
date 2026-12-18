@@ -44,7 +44,12 @@ public static partial class QuickActionPlan
         try
         {
             var process = BrokerSecurity.InspectProcess(Environment.ProcessId);
+#if COOP_STANDALONE_CLIENT
+            // The standalone client runs inside the target login, including RDP sessions.
+            if (process.SessionId <= 0 || process.SessionId != SessionService.CurrentSessionId) return null;
+#else
             if (!IsPhysicalConsoleSession(process.SessionId)) return null;
+#endif
             var session = WtsSessionQuery.Enumerate(includeDomain: true)?.FirstOrDefault(candidate =>
                 candidate.Id == process.SessionId && candidate.State == "Active");
             if (session == null || string.IsNullOrWhiteSpace(session.Domain)) return null;

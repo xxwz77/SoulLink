@@ -947,6 +947,63 @@ try
     Require(SystemLauncher.Launches.Count == 7, "local completion cannot replace an already started dragon");
     Console.WriteLine("PASS stop before/after completion, reload and a new task after completion");
 
+    App.IsCoopClient = true;
+    var manualDragon = new CoopMainOnlineAction(CoopMainOnlineActionKind.OneDragon, "手动 日常");
+    var dailyDragon = new CoopMainOnlineAction(CoopMainOnlineActionKind.OneDragon, "定时 日常");
+    manualTasks.Save(key, "local", manualDragon, CoopMainOnlineAction.None);
+    var scheduled = new Fixture(CoopMainOnlinePlan.Create(key, "local", settings with
+    {
+        AfterHostedRide = dailyDragon, WhileWaiting = CoopMainOnlineAction.None,
+        BeforeJoin = CoopMainOnlineAction.None, JoinWhen = CoopMainOnlineJoinWhen.Immediate
+    }, day));
+    scheduled.Restart();
+    Require(CoopMainOnlinePlan.IsStandaloneSupported(scheduled.Flow), "daily dragon survives standalone plan validation");
+    CoopMainOnlineRuntime.Flow = scheduled.Flow;
+    manualTasks = LoadTasks();
+    var manualOnly = await ReserveManualRideAsync(running: true);
+    access.RideIsCurrent = true;
+    await manualTasks.CheckAsync(access, default);
+    AppendGroup(groupFinish);
+    AppendAttempt(hotkeyLogger, endKey);
+    await SettleManualRideAsync(manualOnly, completed: true);
+    await manualTasks.CheckAsync(access, default);
+    manualTasks = LoadTasks();
+    await manualTasks.CheckAsync(access, default);
+    Require(SystemLauncher.Launches.Count == 8 && SystemLauncher.Launches.Last() == "--startOneDragon \"手动 日常\"",
+        "standalone manual ride uses its own named dragon once across reload");
+
+    var at = day.Add(settings.Time.ToTimeSpan());
+    await scheduled.Scan(at);
+    scheduled.SoloDone = true;
+    scheduled.Route = "A";
+    await scheduled.Scan(at.AddSeconds(1));
+    Require(scheduled.Writes.SequenceEqual([CoopMainOnlinePlan.Solo, CoopMainOnlinePlan.Join]), "daily A route joined");
+    var scheduledDragonRide = await ReserveManualRideAsync(deferDispatch: true);
+    scheduled.Flow.CoopOwnedOnlineCommand = scheduledDragonRide.OnlineCommand;
+    RegisterGroup(scheduledDragonRide, running: true);
+    access.RideIsCurrent = true;
+    await SettleManualRideAsync(scheduledDragonRide);
+    await manualTasks.CheckAsync(access, default);
+    scheduled.HostedRideDone = access.HasCompletedHostedRide(selection, scheduledDragonRide.OnlineCommand);
+    await scheduled.Scan(at.AddSeconds(2));
+    Require(!scheduled.HostedRideDone && scheduled.Writes.Count == 2, "lobby release alone cannot start a dragon");
+    AppendGroup(groupFinish);
+    AppendAttempt(hotkeyLogger, endKey);
+    await manualTasks.CheckAsync(access, default);
+    scheduled.HostedRideDone = access.HasCompletedHostedRide(selection, scheduledDragonRide.OnlineCommand);
+    await scheduled.Scan(at.AddSeconds(3));
+    scheduled.Restart();
+    CoopMainOnlineRuntime.Flow = scheduled.Flow;
+    await manualTasks.CheckAsync(access, default);
+    await scheduled.Scan(at.AddSeconds(4));
+    var post = scheduled.Flow.FindNode(CoopMainOnlinePlan.RunAfterHostedRide)!;
+    Require(scheduled.HostedRideDone && scheduled.Writes.Count == 3 && scheduled.Writes.Last() == post.Id &&
+        post.Type == FlowNodeType.ActStartOneDragon && CoopMainOnlinePlan.TaskName(post) == dailyDragon.Name &&
+        SystemLauncher.Launches.Count == 8, "only the owning schedule dispatches the selected dragon once");
+    Console.WriteLine("PASS standalone manual and scheduled dragons, delayed completion, distinct selections and no duplicates");
+    CoopMainOnlineRuntime.Flow = null;
+    App.IsCoopClient = false;
+
     var retryRide = await ReserveManualRideAsync(deferDispatch: true);
     access.RideIsCurrent = true;
     var retryRequest = new CoopRideRequest("local", "联机", retryRide.Ride, selection.Seat, [new(selection.Seat, retryRide.HostUid!, 1)]);
@@ -1011,7 +1068,8 @@ try
         var requested = ride.DispatchedAt!.Value;
         var before = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, DateTime.Now);
         const string sid = "S-1-5-21-Fixture";
-        var launch = new SystemLauncher.Result(!running, "", pid, DispatchRoute: "角色代理", BgiForegroundConfirmed: running ? null : true);
+        var launch = new SystemLauncher.Result(!running, "", pid, DispatchRoute: App.IsCoopClient ? "当前会话" : "角色代理",
+            BgiForegroundConfirmed: running ? (App.IsCoopClient ? false : null) : true);
         DateTime? Verify(SystemLauncher.Result result, Func<bool> owns) =>
             CoopHostLaunchReceipt.Verify(result, 42, sid, exe, requested, owns);
         BgiProcessProbe.StartedTicks = requested.UtcTicks - 1;

@@ -7,6 +7,7 @@
   <Target Name="CopyCommunityRunner" AfterTargets="Build" Condition="'$(TargetFramework)' != ''">
     <PropertyGroup>
       <CommunityRunnerOut>$(MSBuildThisFileDirectory)../CommunityRuntime/Runner/bin/$(Configuration)/net11.0/</CommunityRunnerOut>
+      <CommunityRunnerOut Condition="'$(UseArtifactsOutput)' == 'true' and '$(CoopClient)' == 'true'">$(ArtifactsPath)/bin/SoulLink.CommunityRunner/$(Configuration)/</CommunityRunnerOut>
     </PropertyGroup>
     <ItemGroup>
       <CommunityRunnerFile Include="$(CommunityRunnerOut)SoulLink.CommunityRunner.exe;$(CommunityRunnerOut)SoulLink.CommunityRunner.dll;$(CommunityRunnerOut)SoulLink.CommunityRunner.deps.json;$(CommunityRunnerOut)SoulLink.CommunityRunner.runtimeconfig.json;$(CommunityRunnerOut)SoulLink.ModuleSdk.dll" />

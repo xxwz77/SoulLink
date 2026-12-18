@@ -71,7 +71,7 @@ internal sealed class CoopClientWindow : Window
     internal CoopClientWindow(bool startedInTray)
     {
         _startedInTray = startedInTray;
-        Title = "SoulLink 联机狗粮";
+        Title = $"SoulLink 联机狗粮 · 独立客户端 {CoopClientDownloads.Version}";
         var workArea = SystemParameters.WorkArea;
         Width = Math.Min(1160, Math.Max(1, workArea.Width - 24));
         Height = Math.Min(800, Math.Max(1, workArea.Height - 36));
@@ -345,13 +345,29 @@ internal sealed class CoopClientWindow : Window
         if (_sidecarChecked) return null;
         _sidecarChecked = true;
         string path = Path.Combine(AppIdentity.ExeDir, DesktopPlugins.CoopClientSidecarName);
-        if (!File.Exists(path)) return null;
         try
         {
-            await DesktopPlugins.ImportCoopClientPackageAsync(path, ignoreOlder: true, ct);
+            // Use the same signed import and hot-switch path as a manually supplied package.
+            // An existing installation can otherwise keep a module from the previous client.
+            using var bundled = typeof(CoopClientWindow).Assembly.GetManifestResourceStream(DesktopPlugins.CoopClientSidecarName);
+            if (bundled != null)
+            {
+                string temporary = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.soullink-module");
+                var file = new FileStream(temporary, FileMode.CreateNew, FileAccess.Write,
+                    FileShare.None, 65536, FileOptions.Asynchronous);
+                try
+                {
+                    await using (file) await bundled.CopyToAsync(file, ct);
+                    await DesktopPlugins.ImportCoopClientPackageAsync(temporary, ignoreOlder: true, ct);
+                }
+                finally { File.Delete(temporary); }
+            }
+            if (File.Exists(path))
+                await DesktopPlugins.ImportCoopClientPackageAsync(path, ignoreOlder: true, ct);
             return null;
         }
-        catch (InvalidOperationException error) when (!ct.IsCancellationRequested)
+        catch (Exception error) when (!ct.IsCancellationRequested &&
+            error is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
             _sidecarChecked = App.CoopClientAuthorized;
             return error.Message;

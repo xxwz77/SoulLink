@@ -11,7 +11,7 @@ using SoulLink.Services;
 internal static class App
 {
     internal static object Config { get; } = new();
-    internal static bool IsCoopClient => false;
+    internal static bool IsCoopClient { get; set; }
     internal static bool CoopClientAuthorized => true;
 }
 
@@ -98,7 +98,8 @@ namespace SoulLink.Services
 
     public static partial class BgiDataCenter
     {
-        internal static string[] ListConfigs(string account, string type) => ["本车失败", "正常后续"];
+        internal static string[] ListConfigs(string account, string type) =>
+            type == "OneDragon" ? ["本车失败", "手动 日常", "定时 日常"] : ["正常后续"];
     }
 
     internal static class SystemLauncher
