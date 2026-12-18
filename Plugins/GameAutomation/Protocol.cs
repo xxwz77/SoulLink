@@ -156,7 +156,7 @@ internal static class ExecutionDiagnostics
         "launch-wait" => "等待本机错峰启动",
         "game-launch" => "正在启动原神",
         "game-dispatched" => "已确认原神进程可用",
-        "capture" => "等待原神前台窗口和画面",
+        "capture" => "尝试激活原神窗口，等待前台画面",
         "window" => "等待本会话唯一可验证的原神窗口",
         "foreground" => "请保持原神窗口在前台",
         "geometry" => "等待原神窗口尺寸稳定（16:9）",

@@ -48,6 +48,7 @@ internal sealed class WorldEntry : DoorPrompt
         int retries = 0, poll = launching ? 900 : 550;
         string? lastCaptureError = null;
         bool receivedFrame = false;
+        var startup = new GameWindow.StartupActivation();
         GameWindow? game = null;
         string? last = null;
         void Status(string message)
@@ -65,7 +66,7 @@ internal sealed class WorldEntry : DoorPrompt
                 Mat? frame = null;
                 try
                 {
-                    game ??= new GameWindow(ct);
+                    game ??= new GameWindow(ct, receivedFrame ? null : startup);
                     frame = game.Capture();
                 }
                 catch (Exception error) when (error is InvalidOperationException or TimeoutException or System.Runtime.InteropServices.COMException)

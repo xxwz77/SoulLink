@@ -31,13 +31,14 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
     private volatile bool _focusLost;
     private volatile bool _disposed;
 
-    public GameWindow(CancellationToken ct)
+    public GameWindow(CancellationToken ct, StartupActivation? startup = null)
     {
         ct.ThrowIfCancellationRequested();
         _ct = ct;
         (_window, _pid, _process) = FindWindow();
         try
         {
+            startup?.TryActivate(this);
             RequireForeground();
             _focus = new FocusWatcher(_window, OnFocusLost);
             RequireForeground();

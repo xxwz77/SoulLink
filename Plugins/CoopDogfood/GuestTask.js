@@ -240,6 +240,6 @@
     }
     const index = await join();
     await position(index);
+    // 确认单人世界并发出 left 后，本车授权随时可能结束。下一车开始时再回神像。
     await hold(index);
-    await run("statue");
 })(api)

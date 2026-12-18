@@ -3,6 +3,16 @@ using System.Reflection;
 using System.Text.Json;
 using SoulLink.CoopSeat;
 
+var startup = new GameWindow.StartupActivation();
+if (startup.MayAttempt(1, false, true, true) || startup.MayAttempt(1, false, false, false) ||
+    !startup.MayAttempt(2, true, true, true) || !startup.MayAttempt(2, false, false, true) ||
+    startup.MayAttempt(3, false, false, true))
+    throw new InvalidDataException("Unsafe startup activation policy.");
+var blocked = new GameWindow.StartupActivation();
+if (Enumerable.Range(0, 20).Count(_ => blocked.MayAttempt(2, false, false, true)) != 6)
+    throw new InvalidDataException("Unbounded foreground requests.");
+Console.WriteLine("PASS startup restore, foreground, owner, user input and retry bounds.");
+
 // Execute the co-op module's embedded resource in the worker's real V8 runtime.
 // The simulated clock and UI never access a game, account, network or desktop.
 using (var region = new Mat(55, 475, MatType.CV_8UC1, Scalar.All(215)))
@@ -135,6 +145,8 @@ async Task Test(int seat, int admit, string scenario = "")
     async Task<string> Run(string op, string json)
     {
         await Task.Yield();
+        // The release receipt may revoke the job immediately after the solo signal.
+        Check(!signals.Any(s => s.StartsWith("left:", StringComparison.Ordinal)));
         using var input = JsonDocument.Parse(json);
         var items = input.RootElement;
         switch (op)
@@ -150,7 +162,10 @@ async Task Test(int seat, int admit, string scenario = "")
                 if (scenario == "late-entry" && requests > 0 && elapsed < 601000) return "false";
                 return "true";
             case "main": search = false; break;
-            case "statue": statues++; break;
+            case "statue":
+                Check(requests == 0 && !paused);
+                statues++;
+                break;
             case "runFile":
                 Check(requests == admit && !panel && items[1].GetInt32() == seat);
                 var name = items[0].GetString()!;
@@ -182,7 +197,7 @@ async Task Test(int seat, int admit, string scenario = "")
         if (scenario == "wrong-name") Check(observations[0] == "guest-name-mismatch");
         if (scenario == "late-entry") Check(queries == 1 && observations.SequenceEqual(new[] { "guest-entered" }));
         if (scenario == "blackout") Check(queries == 1 && observations.Count == 1 && missing >= 26);
-        Check((scenario is "" or "retry" or "offline" or "denied" or "wrong-name" or "blackout" or "late-entry") && requests == admit && statues == 2 &&
+        Check((scenario is "" or "retry" or "offline" or "denied" or "wrong-name" or "blackout" or "late-entry") && requests == admit && statues == 1 &&
             routes == (scenario == "retry" ? 2 : 1) && probes == 3 &&
             signals.SequenceEqual(new[] { $"positioned:{seat}", $"watch:{seat}:1", $"left:{seat}" }));
     }

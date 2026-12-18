@@ -36,7 +36,7 @@ internal sealed partial class CoopPresenceAccess
         Guid WaitingLease = default, DateTimeOffset? WaitingSince = null, Guid IdleOnlineCommand = default, Guid LastCleanup = default,
         Guid LastAdmissionStop = default, Guid RoleGeneration = default, CoopAlternateScheduleSettings? Schedule = null,
         DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default, DateTimeOffset? NextJoinAttemptAt = null,
-        DateOnly? ManuallyStoppedDay = null);
+        DateOnly? ManuallyStoppedDay = null, Guid ManualResumeCommand = default);
 
     // Forced release may arrive while the guest is still submitting world requests.
     // Keep the release open until the matching script is stopped or has moved on.
@@ -203,11 +203,11 @@ internal sealed partial class CoopPresenceAccess
             if (Find(selection) != profile) return false;
             var plan = ReadAlternatePlan(profile);
             if (plan.Schedule is { } saved && saved.ScheduledDay(now) != stoppedDay) return false;
-            if (plan.ManuallyStoppedDay != stoppedDay)
+            if (plan.ManuallyStoppedDay != stoppedDay || plan.ManualResumeCommand != Guid.Empty)
                 SaveAlternatePlan(profile.Seat, plan with
                 {
                     RoleGeneration = RoleGeneration(profile),
-                    ManuallyStoppedDay = stoppedDay,
+                    ManuallyStoppedDay = stoppedDay, ManualResumeCommand = default,
                 });
             return true;
         }
@@ -302,11 +302,18 @@ internal sealed partial class CoopPresenceAccess
                 candidate.ScheduleOnlineCommand == command && !Day().HasValue;
             var slot = ReadSlot(selection);
             var online = slot?.Online;
-            if (online is { Status: CoopWriteOutcome.Confirmed } && slot is { Canceled: false } && ReadLease(selection) != null)
+            if (online is { Status: CoopWriteOutcome.Confirmed } && slot is { Canceled: false } &&
+                Host.ReadVerifiedOnline(selection, online.CommandId) != null)
             {
                 var observed = plan;
                 if (Day() is { } currentDay)
+                {
                     observed = observed with { StartedDay = currentDay, ScheduleOnlineCommand = online.CommandId };
+                    // A delayed confirmation is valid only for the exact manual request.
+                    if (plan.ManuallyStoppedDay == currentDay && plan.ManualResumeCommand != Guid.Empty &&
+                        plan.ManualResumeCommand == online.CommandId)
+                        observed = observed with { ManuallyStoppedDay = null, ManualResumeCommand = default };
+                }
                 if (settings.IdleMinutes > 0 && stillWaiting && online.Lease != observed.WaitingLease)
                     observed = observed with { WaitingLease = online.Lease, WaitingSince = _clock.GetUtcNow() };
                 if (stillWaiting && (TimedOut(observed) || CutoffDue(observed, online.CommandId)))

@@ -92,7 +92,33 @@ internal sealed partial class CoopPresenceAccess
         {
             var outcome = await JoinWithConfiguredRoleAsync(requested, command, authorize, ct, manual).ConfigureAwait(false);
             if (manual)
+            {
+                if (command != Guid.Empty && !ct.IsCancellationRequested && authorize() &&
+                    Find(requested) is { Main: false } profile &&
+                    ReadSlot(requested) is { Canceled: false, Online: { } online })
+                {
+                    bool confirmed = outcome == CoopWriteOutcome.Confirmed &&
+                        Host.ReadVerifiedOnline(requested, online.CommandId) != null;
+                    lock (_gate)
+                    {
+                        // A schedule tick may also update waiting times while the request is in flight.
+                        if (Find(requested) == profile && AlternateScheduleManuallyStopped(requested, profile))
+                        {
+                            var plan = ReadAlternatePlan(profile);
+                            if (confirmed && (online.CommandId == command ||
+                                plan.ManualResumeCommand != Guid.Empty && online.CommandId == plan.ManualResumeCommand))
+                                ReplaceAlternatePlan(requested, profile, plan, plan with
+                                {
+                                    ManuallyStoppedDay = null, ManualResumeCommand = default,
+                                    StartedDay = plan.ManuallyStoppedDay, ScheduleOnlineCommand = online.CommandId
+                                });
+                            else if (online.CommandId == command && outcome is CoopWriteOutcome.Unknown or CoopWriteOutcome.Pending)
+                                ReplaceAlternatePlan(requested, profile, plan, plan with { ManualResumeCommand = command });
+                        }
+                    }
+                }
                 ApplicationLog.Write("app", $"feature=coop_presence phase=manual_join seat={requested.Seat:N} attempt={command:N} result={outcome}");
+            }
             return outcome;
         }
         finally { gate.Release(); }

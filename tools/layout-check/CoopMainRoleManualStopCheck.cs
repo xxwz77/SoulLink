@@ -122,7 +122,29 @@ try
     Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Rejected &&
         await alternate.JoinOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
         "a stopped alternate rejects a stale automatic join and keeps explicit manual join");
+    Check(alternate.ManuallyStoppedAlternateDay == null, "confirmed manual login resumes alternate cycling");
     alternate.DropLease();
+    Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
+        "same-day requeue succeeds after manual login");
+    alternate.DropLease();
+    alternate.ManuallyStoppedAlternateDay = DateOnly.FromDateTime(clock.Now);
+    Check(await alternate.JoinOnlineAsync(alternateSeat, Guid.NewGuid(), () => false, default) == CoopWriteOutcome.Rejected &&
+        alternate.ManuallyStoppedAlternateDay != null, "rejected login cannot resume the schedule");
+    alternate.JoinResult = CoopWriteOutcome.Unknown;
+    var uncertain = Guid.NewGuid();
+    Check(await alternate.JoinOnlineAsync(alternateSeat, uncertain, () => true, default) == CoopWriteOutcome.Unknown &&
+        alternate.ManuallyStoppedAlternateDay != null && alternate.ResumeCommand == uncertain, "uncertain manual login waits for its own receipt");
+    alternate.DropLease();
+    alternate.ConfirmDelayed(Guid.NewGuid());
+    await alternate.JoinOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default);
+    Check(alternate.ManuallyStoppedAlternateDay != null, "an unrelated lease cannot resume the schedule");
+    alternate.ConfirmDelayed(uncertain);
+    await alternate.JoinOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default);
+    Check(alternate.ManuallyStoppedAlternateDay == null && alternate.ResumeCommand == Guid.Empty,
+        "a verified delayed receipt resumes the same manual request");
+    alternate.DropLease();
+    alternate.ManuallyStoppedAlternateDay = DateOnly.FromDateTime(clock.Now);
+    alternate.JoinResult = CoopWriteOutcome.Confirmed;
     clock.Now = clock.Now.AddDays(1);
     Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
         "the alternate's next schedule can dispatch");
@@ -245,6 +267,21 @@ namespace SoulLink.Views
         internal List<LocalRole> Writes { get; } = [];
         internal int Preparations { get; private set; }
         internal DateOnly? ManuallyStoppedAlternateDay { get; set; }
+        internal CoopWriteOutcome JoinResult = CoopWriteOutcome.Confirmed;
+        private readonly object _gate = new();
+        internal Guid ResumeCommand;
+        internal void ConfirmDelayed(Guid command) =>
+            _slot = new(Seat(_profile).Selection, new(CoopWriteOutcome.Confirmed, command, Guid.NewGuid()));
+        private sealed record AlternatePlan(DateOnly? ManuallyStoppedDay, Guid ManualResumeCommand,
+            DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default);
+        private AlternatePlan ReadAlternatePlan(Profile _) => new(ManuallyStoppedAlternateDay, ResumeCommand);
+        private bool ReplaceAlternatePlan(CoopSelection selection, Profile profile, AlternatePlan before, AlternatePlan after)
+        {
+            if (ReadAlternatePlan(profile) != before) return false;
+            ManuallyStoppedAlternateDay = after.ManuallyStoppedDay;
+            ResumeCommand = after.ManualResumeCommand;
+            return true;
+        }
         private ICoopScheduledSessionRules ScheduledSessionRules => this;
 
         internal CoopPresenceAccess(string root, TestClock clock, CoopSelection selection, TestRules rules)
@@ -313,6 +350,8 @@ namespace SoulLink.Views
 
         private sealed class FixtureHost(CoopPresenceAccess access)
         {
+            internal Guid? ReadVerifiedOnline(CoopSelection selection, Guid command) =>
+                access._slot?.Online.CommandId == command ? access.ReadLease(selection) : null;
             internal (CoopWriteOutcome Online, Guid CommandId) Read(CoopSelection _)
                 => (access._slot is { Canceled: true, Online.Status: CoopWriteOutcome.Confirmed }
                         ? CoopWriteOutcome.Unknown : access._slot?.Online.Status ?? CoopWriteOutcome.Rejected,
@@ -325,8 +364,8 @@ namespace SoulLink.Views
             {
                 if (!authorize()) return Task.FromResult(CoopWriteOutcome.Rejected);
                 access.Writes.Add(selection.Role);
-                access._slot = new(selection, new(CoopWriteOutcome.Confirmed, command, Guid.NewGuid()));
-                return Task.FromResult(CoopWriteOutcome.Confirmed);
+                access._slot = new(selection, new(access.JoinResult, command, Guid.NewGuid()));
+                return Task.FromResult(access.JoinResult);
             }
         }
     }
