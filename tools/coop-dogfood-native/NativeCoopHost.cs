@@ -168,8 +168,18 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
         }
     }
 
-    internal async Task<CoopWriteOutcome> SetOnlineAsync(CoopSelection selected, Guid commandId,
-        Func<bool> authorize, CancellationToken ct = default, Guid replaceSettledCommand = default)
+    internal Task<CoopWriteOutcome> SetOnlineAsync(CoopSelection selected, Guid commandId,
+        Func<bool> authorize, CancellationToken ct = default, Guid replaceSettledCommand = default) =>
+        SetOnlineCoreAsync(selected, commandId, authorize, ct, replaceSettledCommand, resumeRoster: false);
+
+    internal Task<CoopWriteOutcome> ResumeRosterAsync(CoopSelection selected, Guid commandId,
+        Func<bool> authorize, CancellationToken ct, Guid original) =>
+        selected.Role == LocalRole.Main && original != Guid.Empty
+            ? SetOnlineCoreAsync(selected, commandId, authorize, ct, original, resumeRoster: true)
+            : Task.FromResult(CoopWriteOutcome.Rejected);
+
+    private async Task<CoopWriteOutcome> SetOnlineCoreAsync(CoopSelection selected, Guid commandId,
+        Func<bool> authorize, CancellationToken ct, Guid replaceSettledCommand, bool resumeRoster)
     {
         if (SelectionRefusal(selected) is { } refusal) return refusal;
         if (ct.IsCancellationRequested || !authorize() || commandId == Guid.Empty) return CoopWriteOutcome.Rejected;
@@ -181,11 +191,13 @@ internal sealed class NativeCoopHost(INativeCoopJournal journal, INativeCoopPort
             Guid originalCommand = Guid.Empty;
             if (replaceSettledCommand != Guid.Empty)
             {
-                if (slot is not { Canceled: false, Online: { Status: CoopWriteOutcome.Rejected,
+                if (slot is not { Online: { Status: CoopWriteOutcome.Rejected,
                     RecheckRequired: false, OperatorStopped: false, Revision: > 0 } prior } ||
+                    slot.Canceled != resumeRoster || resumeRoster && prior.TerminalReason != null ||
                     prior.CommandId != replaceSettledCommand || prior.TerminalReason is "admin-offline" or "frozen")
                     return CoopWriteOutcome.Rejected;
                 originalCommand = prior.OriginalOnlineCommand == Guid.Empty ? prior.CommandId : prior.OriginalOnlineCommand;
+                if (commandId == originalCommand) return CoopWriteOutcome.Rejected;
             }
             var displaced = slot == null ? state.Rooms.GetValueOrDefault(selected.Room) : null;
             if (displaced != null &&

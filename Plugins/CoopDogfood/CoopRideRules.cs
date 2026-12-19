@@ -12,6 +12,14 @@ namespace SoulLink.Plugins.CoopDogfood;
 internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings, CoopManualHostTasks manualHostTasks) :
     ICoopRideRules, ICoopScheduledSessionRules, ICoopMainRoleWindowSource, IServiceProvider
 {
+    private static readonly Func<CoopPresenceAccess, CoopSelection, bool>? ReadGuestPause =
+        typeof(CoopPresenceAccess).GetMethod("GuestRequeuePaused",
+            System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic,
+            null, [typeof(CoopSelection)], null)?.CreateDelegate<Func<CoopPresenceAccess, CoopSelection, bool>>();
+
+    internal static bool GuestPaused(CoopPresenceAccess access, CoopSelection selection) =>
+        ReadGuestPause?.Invoke(access, selection) == true;
+
     private readonly CoopLaunchQueue _launchQueue = launchSettings.Queue;
     private readonly CoopMainRoleCycleStore _roleCycles = new(AppIdentity.DataDir);
     public bool ProvidesAlternateLaunch(string group) => group == IndependentGuestGroup;
@@ -195,6 +203,8 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
             Log("已核实 BetterGI 进程，前台未确认，继续跟踪本车配置组", result.SessionId);
         else
             Log(attempt.Receipt == null ? "已确认启动 BetterGI" : "已核实 BetterGI 进程，等待配置组任务启动", result.SessionId);
+        if (!host && !result.Started && !marked && Authorized() && !ct.IsCancellationRequested)
+            GuestFailure(ride, "guest-start-failed");
         return result.Started;
     }
 
@@ -271,7 +281,9 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
         {
             if (seat.IsMain || Presence is not { } access) return null;
             var candidate = access.ConfiguredSeats().FirstOrDefault(s => s.Selection.Seat == seat.SeatId);
-            if (candidate == null || access.ReadRoleSettings(candidate.Selection) is not { Main: true } role) return null;
+            if (candidate == null) return null;
+            if (GuestPaused(access, candidate.Selection)) return "连续两车执行失败，暂停复排，手动上线成功后恢复";
+            if (access.ReadRoleSettings(candidate.Selection) is not { Main: true } role) return null;
             return StandbyBlock(seat.SeatId, role.LocalAccountId, seat.LocalNow, assignedGuest: true);
         }
         bool MayRequeue() => !seat.IsMain && seat.IsCurrent &&

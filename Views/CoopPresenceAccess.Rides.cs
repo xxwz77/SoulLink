@@ -24,7 +24,93 @@ internal sealed partial class CoopPresenceAccess
     internal ICoopScheduledSessionRules? ScheduledSessionRules => _rideRules as ICoopScheduledSessionRules;
     private bool _rideRulesSuspended;
     private sealed record Release(Guid RideId, Guid EventId, Guid RecipientSeat, string? RecipientUid, int Position, long AdmissionSequence,
-        DateTimeOffset? RequeueAt = null, bool Forced = false, bool HostInterrupted = false);
+        DateTimeOffset? RequeueAt = null, bool Forced = false, bool HostInterrupted = false, string? GuestFailure = null);
+
+    private sealed record PendingGuestFailure(Guid Ride, Guid Execution, Guid Lease, string Reason);
+    private readonly ConcurrentDictionary<Guid, PendingGuestFailure> _guestFailures = new();
+
+    private void QueueGuestFailure(CoopSelection selection, CoopPresenceRide ride, string reason)
+    {
+        if (selection.Role != LocalRole.Alternate || GuestFailureReason(reason) == null) return;
+        lock (_gate)
+        {
+            if (_heartbeatStopped || _rideRulesSuspended || !ClientAccessAllowed ||
+                Host.GameSeats.ReadPresenceRide(selection)?.Execution != ride.Execution) return;
+            _guestFailures[selection.Seat] = new(ride.Ride, ride.Execution, ride.Lease, reason);
+            QueueAssignmentWork(selection);
+        }
+        CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "上报小号失败", GuestFailureReason(reason)!,
+            $"车次 {ride.Ride:N}");
+    }
+
+    private static string? GuestFailureReason(string? code) => code switch
+    {
+        "guest-start-failed" => "小号启动失败",
+        "guest-route-failed" => "小号已入场，执行占位失败",
+        "guest-executor-failed" => "小号入场前执行失败",
+        "guest-template-unavailable" => "小号未能取得房主昵称截图",
+        _ => null
+    };
+
+    private async Task FlushGuestFailureAsync(CoopSelection selection, Profile profile, CoopPresenceRide? ride,
+        Func<bool> current, CancellationToken ct)
+    {
+        if (!_guestFailures.TryGetValue(selection.Seat, out var pending)) return;
+        if (ride == null || ride.Execution != pending.Execution || ride.Ride != pending.Ride ||
+            ride.Lease != pending.Lease || IsHostInterrupted(selection, ride.Ride) ||
+            ReadSlot(selection)?.GuestRelease?.AttemptId == ride.Ride)
+        {
+            _guestFailures.TryRemove(new(selection.Seat, pending));
+            return;
+        }
+        bool Authorized() => current() && IsAuthorized(selection) && HasUniqueSessionBinding(selection) &&
+            ReadSlot(selection) is { Online: { OperatorStopped: false, TerminalReason: null } online } &&
+            online.CommandId == ride.OnlineCommand && online.Lease == ride.Lease &&
+            !HasPushedRideFailure(ride.Ride) && !IsHostInterrupted(selection, ride.Ride);
+        if (!Authorized()) return;
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(5));
+        var observer = new NativeSeatObservation(this, selection, profile, ride, Authorized);
+        if (await observer.SendObservationAsync(pending.Reason, null, timeout.Token).ConfigureAwait(false) != null)
+            _guestFailures.TryRemove(new(selection.Seat, pending));
+    }
+
+    private async Task<bool> HandleGuestFailureAsync(CoopSelection selection, Profile profile, CoopPresenceRide? ride,
+        Func<bool> current, CancellationToken ct)
+    {
+        if (selection.Role != LocalRole.Main ||
+            !_pushedAssignments.TryGetValue(selection.Seat, out var notice) || !notice.HostInterrupted ||
+            GuestFailureReason(notice.GuestFailure) is not { } reason || notice.FailedGuest == Guid.Empty ||
+            notice.FailedGuest == selection.Seat) return false;
+        var active = ride?.Lease == notice.LeaseId ? ride : null;
+        if (active != null && (active.Ride != notice.RideId || active.LocalAccountId != profile.LocalAccountId ||
+            !active.Members.IsDefaultOrEmpty && !active.Members.Any(m => !m.Host && m.Seat == notice.FailedGuest))) return false;
+        bool OwnsLease() => current() && IsAuthorized(selection) && HasUniqueSessionBinding(selection) &&
+            _pushedAssignments.TryGetValue(selection.Seat, out var latest) && latest == notice &&
+            ReadSlot(selection) is { Online: { OperatorStopped: false, TerminalReason: null } online } &&
+            online.Lease == notice.LeaseId && (active == null || active.OnlineCommand == online.CommandId &&
+            Host.GameSeats.ReadPresenceRide(selection)?.Execution == active.Execution);
+        if (!OwnsLease()) return false;
+        // This assignment may have been canceled before the host even reserved it.
+        if (active?.DispatchedAt != null && !await StopRideApplicationAsync(selection, profile, active, OwnsLease,
+            ct, prohibition: true, guestFailed: true).ConfigureAwait(false)) return true;
+        var gate = RoleGate(selection);
+        await gate.WaitAsync(ct).ConfigureAwait(false);
+        try
+        {
+            if (!OwnsLease() || ReadSlot(selection)?.Online is not { } online) return true;
+            if (active != null) ForgetHostRuntime(selection, active);
+            var uid = active == null || active.Members.IsDefaultOrEmpty ? null :
+                active.Members.FirstOrDefault(m => m.Seat == notice.FailedGuest)?.Uid;
+            CoopModuleActivity.Write(profile.LocalAccountId, selection.Seat, "小号失败，结束等待", reason,
+                $"车次 {notice.RideId:N}" + (uid == null ? "" : $" · 小号 UID {uid}"));
+            await BeginRosterResumeLockedAsync(selection, profile, online.CommandId, notice.RideId,
+                active?.Execution ?? notice.LeaseId, ct).ConfigureAwait(false);
+        }
+        finally { gate.Release(); }
+        return true;
+    }
+
     private readonly ConcurrentDictionary<Guid, (Guid Ride, int Position, long Admission)> _boundEntries = new();
 
     private bool IsHostInterrupted(CoopSelection selection, Guid ride) =>
@@ -104,6 +190,9 @@ internal sealed partial class CoopPresenceAccess
         try
         {
             var ride = Host.GameSeats.ReadPresenceRide(selection);
+            if (await HandleGuestFailureAsync(selection, profile, ride, SameProfile, ct).ConfigureAwait(false)) return false;
+            if (selection.Role == LocalRole.Alternate)
+                await FlushGuestFailureAsync(selection, profile, ride, SameProfile, ct).ConfigureAwait(false);
             if (ride != null && await MaintainVerifiedRideFailureAsync(selection, profile, ride, ct).ConfigureAwait(false)) return false;
             if (await ReconcilePushedTerminationAsync(selection, ct).ConfigureAwait(false) || !SameProfile()) return false;
             NativeSeatObservation? observation = null;
@@ -215,7 +304,13 @@ internal sealed partial class CoopPresenceAccess
                     }
                     if (AssignmentCurrent() && SameLease())
                         launch = rules.LaunchAsync(new(reserved.LocalAccountId, reserved.GroupName, reserved.Ride, selection.Seat,
-                            members, delayMs, MarkDispatched), CanContinue, ct);
+                            members, delayMs, MarkDispatched)
+                        {
+                            ReportGuestFailure = reason =>
+                            {
+                                if (CanContinue()) QueueGuestFailure(selection, reserved, reason);
+                            }
+                        }, CanContinue, ct);
                 }
                 finally { dispatchGate.Release(); }
                 bool accepted = launch != null && await launch.ConfigureAwait(false);
@@ -362,6 +457,9 @@ internal sealed partial class CoopPresenceAccess
             bool hostInterrupted = receipt.HostInterrupted || IsHostInterrupted(selection, ride.Ride) ||
                 ReadVerifiedRideFailure(selection, ride) != null;
             bool forced = receipt.Forced || receipt.RequeueAt.HasValue;
+            if (forced && receipt.GuestFailure is ("guest-start-failed" or "guest-executor-failed" or "guest-route-failed") &&
+                isCurrent() && ReadSlot(selection)?.Online?.Lease == ride.Lease)
+                RecordGuestResult(selection, profile, ride.Ride, success: false);
             var release = new CoopGameRelease(receipt.RideId, receipt.EventId,
                 receipt.RecipientSeat, receipt.RecipientUid, receipt.Position, receipt.AdmissionSequence)
                 { Forced = forced, HostInterrupted = forced && hostInterrupted };
@@ -411,6 +509,8 @@ internal sealed partial class CoopPresenceAccess
         {
             get
             {
+                if (access.ReadAlternatePlan(profile).Failures?.Paused == true)
+                    return new(false, default, false, null, 0, false, false);
                 if (WindowAllowsGuestRequeue) return new(false, default, true, null, 0, false, false);
                 var settings = access.AlternateSettings(selection, profile);
                 return release.HostInterrupted ? settings with { Requeue = true } : settings;

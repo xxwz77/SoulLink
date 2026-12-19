@@ -36,12 +36,13 @@ internal sealed partial class CoopPresenceAccess
         Guid WaitingLease = default, DateTimeOffset? WaitingSince = null, Guid IdleOnlineCommand = default, Guid LastCleanup = default,
         Guid LastAdmissionStop = default, Guid RoleGeneration = default, CoopAlternateScheduleSettings? Schedule = null,
         DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default, DateTimeOffset? NextJoinAttemptAt = null,
-        DateOnly? ManuallyStoppedDay = null, Guid ManualResumeCommand = default);
+        DateOnly? ManuallyStoppedDay = null, Guid ManualResumeCommand = default,
+        GuestFailures? Failures = null);
 
     // Forced release may arrive while the guest is still submitting world requests.
     // Keep the release open until the matching script is stopped or has moved on.
     private async Task<bool> StopRideApplicationAsync(CoopSelection selection, Profile profile, CoopPresenceRide ride,
-        Func<bool> authorized, CancellationToken ct, bool prohibition = false)
+        Func<bool> authorized, CancellationToken ct, bool prohibition = false, bool guestFailed = false)
     {
         if ((!prohibition && selection.Role != LocalRole.Alternate) ||
             ride.DispatchedAt is not { } dispatch || ride.HostUid is not { } uid)
@@ -104,6 +105,7 @@ internal sealed partial class CoopPresenceAccess
                 groupStart.UtcDateTime, Owned, pid).ConfigureAwait(false);
             CoopModuleActivity.Write(account.Id, selection.Seat, "本车异常释放",
                 sent ? "已发送停止申请指令，等待确认" : closed ? "已关闭本车 BetterGI" : "未确认停止，暂停复排",
+                guestFailed ? $"车次 {ride.Ride:N}，小号执行失败" :
                 prohibition ? $"车次 {ride.Ride:N}，同车角色禁止联机" : $"车次 {ride.Ride:N}，本车尚未进入房主世界", session.Id);
             return closed;
         }
@@ -360,7 +362,7 @@ internal sealed partial class CoopPresenceAccess
             {
                 if (App.IsCoopClient && !App.CoopClientAuthorized || !Current() || Day() != scheduledDay) return false;
                 var current = ReadAlternatePlan(profile);
-                return current.StartedDay != scheduledDay && current.ManuallyStoppedDay != scheduledDay;
+                return current.Failures?.Paused != true && current.StartedDay != scheduledDay && current.ManuallyStoppedDay != scheduledDay;
             }
             if (!MayJoin() || !ReplaceAlternatePlan(selection, profile, plan, plan with
                 { ScheduleOnlineCommand = command, NextJoinAttemptAt = _clock.GetUtcNow().AddMinutes(1) })) return;

@@ -13,6 +13,41 @@ namespace SoulLink.Views;
 
 internal sealed partial class CoopPresenceAccess
 {
+    private sealed record GuestFailures(Guid Ride, int Count, Guid Manual = default)
+    {
+        internal bool Paused => Count >= 2;
+    }
+
+    internal bool GuestRequeuePaused(CoopSelection selection) =>
+        Find(selection) is { } profile && ReadAlternatePlan(profile).Failures?.Paused == true;
+
+    private void RecordGuestResult(CoopSelection selection, Profile profile, Guid ride, bool success)
+    {
+        lock (_gate)
+        {
+            if (Find(selection) != profile || selection.Role != LocalRole.Alternate) return;
+            var plan = ReadAlternatePlan(profile);
+            if (success && plan.Failures == null || !success && plan.Failures?.Ride == ride) return;
+            GuestFailures? next = success ? null : new(ride, Math.Min(2, (plan.Failures?.Count ?? 0) + 1));
+            if (!ReplaceAlternatePlan(selection, profile, plan, plan with { Failures = next })) return;
+            if (next?.Paused == true)
+                CoopModuleActivity.Write(profile.LocalAccountId, selection.Seat, "小号暂停复排",
+                    "已连续两车执行失败，请检查启动和占位设置后手动上线", $"车次 {ride:N}");
+        }
+    }
+
+    private void ConfirmGuestResume(CoopSelection selection, Profile profile, Guid command)
+    {
+        lock (_gate)
+        {
+            if (command == Guid.Empty || Find(selection) != profile) return;
+            var plan = ReadAlternatePlan(profile);
+            if (plan.Failures is { Paused: true } failures && failures.Manual == command &&
+                Host.ReadVerifiedOnline(selection, command) != null)
+                ReplaceAlternatePlan(selection, profile, plan, plan with { Failures = null });
+        }
+    }
+
     private sealed record NextRoleReceipt(Guid Room, Guid Seat, string Role);
     private readonly ConcurrentDictionary<Guid, (CoopMainRoleWindow Window, LocalRole Role, DateTimeOffset RetryAt)> _roleWindowRetries = new();
     private readonly CoopMainRoleManualStops _mainRoleManualStops;
@@ -94,6 +129,20 @@ internal sealed partial class CoopPresenceAccess
             if (manual)
             {
                 if (command != Guid.Empty && !ct.IsCancellationRequested && authorize() &&
+                    Find(requested) is { } binding &&
+                    ReadSlot(requested) is { Canceled: false, Selection.Role: LocalRole.Alternate, Online: { } receipt })
+                {
+                    lock (_gate)
+                    {
+                        var plan = ReadAlternatePlan(binding);
+                        if (plan.Failures is { Paused: true } failures && receipt.CommandId == command &&
+                            outcome is CoopWriteOutcome.Confirmed or CoopWriteOutcome.Unknown or CoopWriteOutcome.Pending)
+                            ReplaceAlternatePlan(requested, binding, plan, plan with { Failures = failures with { Manual = command } });
+                        if (outcome == CoopWriteOutcome.Confirmed)
+                            ConfirmGuestResume(CurrentLeaseRole(requested), binding, receipt.CommandId);
+                    }
+                }
+                if (command != Guid.Empty && !ct.IsCancellationRequested && authorize() &&
                     Find(requested) is { Main: false } profile &&
                     ReadSlot(requested) is { Canceled: false, Online: { } online })
                 {
@@ -125,12 +174,18 @@ internal sealed partial class CoopPresenceAccess
     }
 
     private async Task<CoopWriteOutcome> JoinWithConfiguredRoleAsync(CoopSelection requested, Guid command, Func<bool> authorize,
-        CancellationToken ct, bool manual = false)
+        CancellationToken ct, bool manual = false, Guid resumeRoster = default)
     {
+        Task<CoopWriteOutcome> Join(CoopSelection target, Func<bool> allowed) =>
+            resumeRoster != Guid.Empty && target.Role == LocalRole.Main
+                ? Host.ResumeRosterAsync(target, command, allowed, ct, resumeRoster)
+                : Host.SetOnlineAsync(target, command, allowed, ct);
         if (!authorize() || Find(requested) is not { } profile) return CoopWriteOutcome.Rejected;
         var configured = Seat(profile).Selection;
         var window = RoleWindow(profile);
         var now = _clock.GetLocalNow().DateTime;
+        bool Paused(LocalRole role) => !manual && role == LocalRole.Alternate && ReadAlternatePlan(profile).Failures?.Paused == true;
+        if (Paused(window?.RoleAt(now) ?? configured.Role)) return CoopWriteOutcome.Rejected;
         if (!manual && (AutomaticOnlineStopped(configured, profile) || window != null && RoleWindowManuallyStopped(profile, window, now) ||
             !profile.Main && AlternateScheduleManuallyStopped(configured, profile)))
             return CoopWriteOutcome.Rejected;
@@ -149,7 +204,7 @@ internal sealed partial class CoopPresenceAccess
         if (ReadLease(current) is not null) return CoopWriteOutcome.Confirmed;
         if (!HasUniqueSessionBinding(configured)) return CoopWriteOutcome.Rejected;
         if (!UsesStandby(profile))
-            return await Host.SetOnlineAsync(configured, command, authorize, ct).ConfigureAwait(false);
+            return await Join(configured, authorize).ConfigureAwait(false);
 
         if (!RemoteLink.State.SignedIn) return CoopWriteOutcome.Denied;
         if (window != null)
@@ -160,12 +215,12 @@ internal sealed partial class CoopPresenceAccess
             if (!window.AllowsJoin(now, RoleWindowGuestConfirmed(profile, window, now),
                 RoleWindowManuallyStopped(profile, window, now), manual))
                 return CoopWriteOutcome.Rejected;
-            var result = await Host.SetOnlineAsync(Seat(profile, scheduledRole).Selection, command,
+            var result = await Join(Seat(profile, scheduledRole).Selection,
                 () => authorize() && Find(requested) == profile && RoleWindow(profile) == window &&
                     _clock.GetLocalNow().DateTime is var currentTime && window.RoleAt(currentTime) == scheduledRole &&
                     window.Cycle(currentTime) == window.Cycle(now) &&
                     (scheduledRole != LocalRole.Alternate || GuestWindowBlock(profile, currentTime) == null) &&
-                    (manual || !RoleWindowManuallyStopped(profile, window, currentTime)), ct).ConfigureAwait(false);
+                    (manual || !RoleWindowManuallyStopped(profile, window, currentTime))).ConfigureAwait(false);
             if (result == CoopWriteOutcome.Confirmed && scheduledRole == LocalRole.Alternate)
                 RememberRoleWindowGuest(profile, window, now);
             return result;
@@ -187,11 +242,11 @@ internal sealed partial class CoopPresenceAccess
                 }
 
                 LocalRole role = decision.Role == "alternate" ? LocalRole.Alternate : LocalRole.Main;
-                if (role == attempted) return CoopWriteOutcome.RoleMismatch;
+                if (Paused(role)) return CoopWriteOutcome.Rejected;
+            if (role == attempted) return CoopWriteOutcome.RoleMismatch;
                 attempted = role;
                 var effective = Seat(profile, role).Selection;
-                var outcome = await Host.SetOnlineAsync(effective, command,
-                    () => authorize() && Find(requested) == profile, ct).ConfigureAwait(false);
+                var outcome = await Join(effective, () => authorize() && Find(requested) == profile).ConfigureAwait(false);
                 if (outcome != CoopWriteOutcome.RoleMismatch) return outcome;
             }
             return CoopWriteOutcome.RoleMismatch;
@@ -232,7 +287,7 @@ internal sealed partial class CoopPresenceAccess
             Find(configured) == profile && HasUniqueSessionBinding(configured) && RoleWindow(profile) == window &&
             _clock.GetLocalNow().DateTime is var currentTime && window.RoleAt(currentTime) == role &&
             window.Cycle(currentTime) == window.Cycle(start) && !RoleWindowManuallyStopped(profile, window, currentTime) &&
-            (role != LocalRole.Alternate || GuestWindowBlock(profile, currentTime) == null) &&
+            (role != LocalRole.Alternate || ReadAlternatePlan(profile).Failures?.Paused != true && GuestWindowBlock(profile, currentTime) == null) &&
             !AutomaticOnlineStopped(configured, profile);
         var roleGate = RoleGate(configured);
         if (!await roleGate.WaitAsync(0, ct).ConfigureAwait(false)) return;

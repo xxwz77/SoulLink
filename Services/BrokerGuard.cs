@@ -48,6 +48,7 @@ internal sealed class BrokerGuard(BrokerProgramServer programs)
         internal string Grant = "";
         internal long Started;
         internal bool Retired;
+        internal string LastFailure = "";
     }
 
     private readonly ConcurrentDictionary<int, Slot> slots = new();
@@ -89,7 +90,8 @@ internal sealed class BrokerGuard(BrokerProgramServer programs)
                 Wake();
             }
             if (!await EnsureAsync(slot, ct).ConfigureAwait(false))
-                return BrokerProtocol.Fail("GUARD_WAIT", "守护代理正在恢复。");
+                return BrokerProtocol.Fail("GUARD_WAIT", slot.LastFailure.Length == 0 ? "守护代理正在恢复。" :
+                    $"守护代理正在重试，上次失败环节 {slot.LastFailure}。");
             if (!login.Current(true) || caller.HasExited) return BrokerProtocol.Fail("LOGIN", "投送期间登录已变化。");
             string reply = await ExchangeAsync(slot, new(request.PipeName, request.Nonce, host,
                 caller.StartTime.ToFileTimeUtc(), login.Time, request.Env), ct).ConfigureAwait(false);
@@ -154,6 +156,7 @@ internal sealed class BrokerGuard(BrokerProgramServer programs)
             if (rapid) slot.Backoff.Failed(Environment.TickCount64);
         }
         if (slot.Backoff.Due > Environment.TickCount64 || !slot.Login.Current(true)) return false;
+        string stage = "prepare";
         try
         {
             var session = slot.Login.Session;
@@ -173,19 +176,49 @@ internal sealed class BrokerGuard(BrokerProgramServer programs)
                 slot.Agent.Exited += (_, _) => Wake();
                 slot.Agent.EnableRaisingEvents = true;
             }
+            stage = "connect";
             await control.WaitForConnectionAsync(timeout.Token).ConfigureAwait(false);
-            if (BrokerSecurity.ValidateClient(control, false, out int peer) != null || slot.Agent.Id != peer ||
-                slot.Agent.HasExited || slot.Agent.SessionId != session || BrokerSecurity.InspectProcess(peer).Sid != slot.Login.Sid ||
-                !BrokerProgramProtocol.MatchesProtectedImage(slot.Agent.SafeHandle, BrokerInstall.AgentExe) ||
-                !slot.Login.Current(true) ||
-                await BgiQueuePipe.ReadAsync<string>(control, timeout.Token).ConfigureAwait(false) != nonce)
+            stage = "client-token";
+            var denial = BrokerSecurity.ValidateClient(control, false, out int peer);
+            if (denial != null)
+            {
+                stage = denial.StartsWith("无法验证") ? "pipe-pid" : denial.StartsWith("读取") ? "read-token" :
+                    denial.Contains("管理员组") ? "administrator" : "elevation";
                 throw new UnauthorizedAccessException();
+            }
+            stage = "peer-pid";
+            if (slot.Agent.Id != peer || slot.Agent.HasExited) throw new UnauthorizedAccessException();
+            stage = "session";
+            if (slot.Agent.SessionId != session) throw new UnauthorizedAccessException();
+            stage = "owner";
+            if (BrokerSecurity.InspectProcess(peer).Sid != slot.Login.Sid) throw new UnauthorizedAccessException();
+            stage = "protected-image";
+            if (!BrokerProgramProtocol.MatchesProtectedImage(slot.Agent.SafeHandle, BrokerInstall.AgentExe))
+                throw new UnauthorizedAccessException();
+            stage = "login";
+            if (!slot.Login.Current(true)) throw new UnauthorizedAccessException();
+            stage = "nonce";
+            if (await BgiQueuePipe.ReadAsync<string>(control, timeout.Token).ConfigureAwait(false) != nonce)
+                throw new UnauthorizedAccessException();
+            slot.LastFailure = "";
             Log(slot, "ready");
             return true;
         }
         catch (Exception e) when (!ct.IsCancellationRequested)
         {
-            Log(slot, "start-failed " + e.GetType().Name);
+            slot.LastFailure = stage switch
+            {
+                "prepare" => "创建守护进程或管道",
+                "connect" => "代理连接管道（请核对输入桌面就绪情况）",
+                "pipe-pid" or "peer-pid" => "管道进程身份核验",
+                "read-token" or "client-token" => "读取进程令牌",
+                "administrator" or "elevation" => "管理员权限核验",
+                "session" or "owner" or "login" => "会话或登录用户核验",
+                "protected-image" => "代理路径或文件保护核验",
+                "nonce" => "启动凭据核验",
+                _ => "代理启动"
+            };
+            Log(slot, $"start-failed {e.GetType().Name} stage={stage}");
             Close(slot);
             slot.Backoff.Failed(Environment.TickCount64);
             Wake();

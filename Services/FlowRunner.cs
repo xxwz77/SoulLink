@@ -992,6 +992,7 @@ namespace SoulLink.Services
                         if (!File.Exists(exe)) return (false, "找不到 BetterGI.exe");
                         if (BindLocalSession(accountId, sessionId, cfg, allowed, out string ownerSid) is not { } ownsSession)
                             return (false, "无法核实本机的目标 Windows 用户和会话。");
+                        if (CoopMainOnlineRuntime.BlockingRide(accountId, a.Title) is { } blocked) return (false, blocked);
                         string mode = a.Get(FlowNodeCatalog.BgiQueueModeKey, FlowNodeCatalog.BgiQueueOff);
                         if (mode != FlowNodeCatalog.BgiQueueOff)
                         {

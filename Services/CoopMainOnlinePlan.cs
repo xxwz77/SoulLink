@@ -106,7 +106,8 @@ internal static class CoopMainOnlinePlan
 
     internal static bool? HostedRideFailedOutcome(string? outcome, string? reason) => (outcome, reason) switch
     {
-        ("succeeded", _) or ("failed", "host-offline" or "readiness-timeout") => false,
+        ("succeeded", _) or ("failed", "host-offline" or "readiness-timeout" or
+            "guest-start-failed" or "guest-executor-failed" or "guest-route-failed" or "guest-template-unavailable") => false,
         ("failed", "group-failed" or "placeholder-timeout" or "script-failed" or "explicit-player-failure" or
             "join-timeout" or "roster-unverified" or "release-unverified" or "required-route-missing" or "coop-prohibited") => true,
         _ => null,
@@ -267,7 +268,10 @@ internal static class CoopMainOnlinePlan
         if (!flow.ContactPulseAt.TryGetValue(CoopMainOnlinePlan.Schedule, out var last) ||
             flow.FindNode(CoopMainOnlinePlan.Schedule) is not { } timer || last.Date >= now.Date ||
             (now - last < TimeSpan.FromDays(1) && !PlcSchedule.Sample(flow, timer, now, previousScan).Value)) return true;
-        if (flow.RunningActions.Any(pair => pair.Key != RunAfterHostedRideFailure && pair.Value.IsUnconfirmed)) return false;
+        // The last action from a previous day must not be replayed or block the next schedule.
+        if (flow.RunningActions.Any(pair => pair.Key != RunAfterHostedRideFailure && pair.Value.IsUnconfirmed &&
+            !(pair.Key == RunAfterHostedRide && pair.Value.At != default && pair.Value.At.Date < now.Date))) return false;
+        flow.RunningActions.Remove(RunAfterHostedRide);
         flow.RunningActions.Remove(RunAfterHostedRideFailure);
         FlowRunLifecycle.StartRun(flow, now);
         return true;

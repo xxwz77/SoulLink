@@ -299,8 +299,9 @@ namespace SoulLink.Services
                     result.At = time;
                     if (result.IsUnconfirmed)
                     {
-                        // Keep the existing persisted marker readable by older builds.
-                        flow.RunningActions[n.Id] = new FlowActionResult { OutcomeUnknown = true, At = time, Message = "结果待确认" };
+                        // Retain process evidence for delayed launch confirmation.
+                        flow.RunningActions[n.Id] = new FlowActionResult { OutcomeUnknown = true, At = time,
+                            Message = "结果待确认", BgiRun = result.BgiRun };
                         flow.ActionResults.Remove(n.Id);
                         flow.LastRunOk = null;
                         flow.LastRunError = "";

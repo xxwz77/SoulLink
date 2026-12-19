@@ -8,7 +8,11 @@ using SoulLink.Views;
 namespace SoulLink.Services;
 
 internal sealed record CoopRideRequest(string AccountId, string Group, Guid Ride, Guid Seat,
-    IReadOnlyList<CoopRideMember> Members, long? AssignmentDelayMs, Action MarkDispatched);
+    IReadOnlyList<CoopRideMember> Members, long? AssignmentDelayMs, Action MarkDispatched)
+{
+    // Optional so modules using the original constructor continue to load.
+    public Action<string>? ReportGuestFailure { get; init; }
+}
 
 internal interface ICoopRideRules
 {

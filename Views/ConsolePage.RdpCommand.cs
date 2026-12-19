@@ -246,7 +246,8 @@ public partial class ConsolePage
         if (!allowed()) return changed;
         var account = row.Account;
         if (string.IsNullOrEmpty(ConfigStore.GetPassword(account)))
-            return "请先在账号配置中保存 RDP 密码。";
+            return string.IsNullOrEmpty(account.PasswordCipher) ? "请先在账号配置中保存 RDP 密码。" :
+                "当前 Windows 用户无法解密原 RDP 密码。更换系统或用户后，请在账号配置中重新输入并保存密码。";
         if (account.RdpBackend == RdpClientBackend.Windows) return null;
 
         // In a cold start the installed experimental modules can become ready after IPC starts.

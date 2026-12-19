@@ -118,11 +118,25 @@ try
         "an ordinary scheduled tree without a main role window can still join");
     var alternateSeat = otherSeat with { Seat = Guid.NewGuid(), Role = LocalRole.Alternate };
     var alternate = new CoopPresenceAccess(temporary, clock, alternateSeat, new TestRules());
+    var failedRide = Guid.NewGuid();
+    alternate.GuestResult(failedRide);
+    alternate.GuestResult(failedRide);
+    Check(!alternate.Paused, "replayed receipts are one failure");
+    alternate.GuestResult(Guid.NewGuid(), success: true);
+    alternate.GuestResult(Guid.NewGuid());
+    Check(!alternate.Paused, "successful positioning resets the streak");
+    alternate.GuestResult(Guid.NewGuid());
+    Check(alternate.Paused && await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default)
+        == CoopWriteOutcome.Rejected, "two consecutive failed rides suspend only automatic guest joins");
+    alternate.JoinResult = CoopWriteOutcome.Rejected;
+    Check(await alternate.JoinOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default)
+        == CoopWriteOutcome.Rejected && alternate.Paused, "rejected manual join keeps the pause");
+    alternate.JoinResult = CoopWriteOutcome.Confirmed;
     alternate.ManuallyStoppedAlternateDay = DateOnly.FromDateTime(clock.Now);
     Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Rejected &&
         await alternate.JoinOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
         "a stopped alternate rejects a stale automatic join and keeps explicit manual join");
-    Check(alternate.ManuallyStoppedAlternateDay == null, "confirmed manual login resumes alternate cycling");
+    Check(!alternate.Paused && alternate.ManuallyStoppedAlternateDay == null, "confirmed manual login resumes alternate cycling");
     alternate.DropLease();
     Check(await alternate.JoinScheduledOnlineAsync(alternateSeat, Guid.NewGuid(), () => true, default) == CoopWriteOutcome.Confirmed,
         "same-day requeue succeeds after manual login");
@@ -233,7 +247,7 @@ namespace SoulLink.Services
     }
     internal static class CoopModuleActivity
     {
-        internal static void Write(string account, Guid seat, string action, string status) { }
+        internal static void Write(string account, Guid seat, string action, string status, string? reason = null) { }
     }
 }
 
@@ -273,13 +287,18 @@ namespace SoulLink.Views
         internal void ConfirmDelayed(Guid command) =>
             _slot = new(Seat(_profile).Selection, new(CoopWriteOutcome.Confirmed, command, Guid.NewGuid()));
         private sealed record AlternatePlan(DateOnly? ManuallyStoppedDay, Guid ManualResumeCommand,
-            DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default);
-        private AlternatePlan ReadAlternatePlan(Profile _) => new(ManuallyStoppedAlternateDay, ResumeCommand);
+            DateOnly? StartedDay = null, Guid ScheduleOnlineCommand = default, GuestFailures? Failures = null);
+        private GuestFailures? _failures;
+        internal bool Paused => _failures?.Paused == true;
+        internal void GuestResult(Guid ride, bool success = false) =>
+            RecordGuestResult(Seat(_profile, LocalRole.Alternate).Selection, _profile, ride, success);
+        private AlternatePlan ReadAlternatePlan(Profile _) => new(ManuallyStoppedAlternateDay, ResumeCommand, Failures: _failures);
         private bool ReplaceAlternatePlan(CoopSelection selection, Profile profile, AlternatePlan before, AlternatePlan after)
         {
             if (ReadAlternatePlan(profile) != before) return false;
             ManuallyStoppedAlternateDay = after.ManuallyStoppedDay;
             ResumeCommand = after.ManualResumeCommand;
+            _failures = after.Failures;
             return true;
         }
         private ICoopScheduledSessionRules ScheduledSessionRules => this;
@@ -360,6 +379,8 @@ namespace SoulLink.Views
                 => Task.FromResult(access._slot?.Online.Status ?? CoopWriteOutcome.Rejected);
             internal Task<CoopWriteOutcome> ReconcileOnlineAsync(CoopSelection selection, Guid command, Func<bool> authorize, CancellationToken ct)
                 => ReconcileOnlineAsync(selection, authorize, ct);
+            internal Task<CoopWriteOutcome> ResumeRosterAsync(CoopSelection selection, Guid command, Func<bool> authorize, CancellationToken ct, Guid original) =>
+                throw new InvalidOperationException("ordinary joins must not resume a canceled roster");
             internal Task<CoopWriteOutcome> SetOnlineAsync(CoopSelection selection, Guid command, Func<bool> authorize, CancellationToken ct)
             {
                 if (!authorize()) return Task.FromResult(CoopWriteOutcome.Rejected);

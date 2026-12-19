@@ -91,6 +91,13 @@ namespace SoulLink.Services
             string arguments, string directory, CancellationToken ct, Func<bool> authorized, bool bringToForeground,
             ProgramLaunchMode mode)
         {
+            if (BgiTaskArguments.StartsTask(arguments) && BgiSessionLaunch.TryExecutable(exe, out _))
+            {
+                if (CoopMainOnlineRuntime.BlockingRide(accountId, "自动化启动任务") is { } busy)
+                    return ExecResult.Fail(busy);
+                var original = authorized;
+                authorized = () => original() && CoopMainOnlineRuntime.BlockingRide(accountId, "自动化启动任务") == null;
+            }
             if (mode is (ProgramLaunchMode.Explorer or ProgramLaunchMode.HiddenBat) &&
                 BgiSessionLaunch.TryExecutable(exe, out string bgi))
             {
@@ -614,8 +621,16 @@ namespace SoulLink.Services
                 if (owner == null) return ExecResult.Fail("无法核实程序启动的目标 Windows 用户。");
                 target = new Target { Account = target.Account, Session = target.Session, ExpectedOwnerSid = owner };
             }
-            target.Authorize = desktopBgi?.Authorized ?? (verifyTarget || automation
+            bool mayReplaceBgi = queueMode != BgiQueueMode.Off || action.Kind is ActionKind.Launch or ActionKind.Restart &&
+                (action.StopBgiFirst || BgiTaskArguments.StartsTask(action.Arguments) ||
+                 action.Kind == ActionKind.Restart && IsBgiProgram(action.ExePath));
+            var authorized = desktopBgi?.Authorized ?? (verifyTarget || automation
                 ? CreateDispatchAuthorization(target, cfg, authorize, automation) : authorize);
+            if (mayReplaceBgi && QuickActionPlan.IsAuthorized(authorized) &&
+                CoopMainOnlineRuntime.BlockingRide(target.Account.Id, action.Name) is { } reason)
+                return ExecResult.Fail(reason);
+            target.Authorize = mayReplaceBgi ? () => QuickActionPlan.IsAuthorized(authorized) &&
+                CoopMainOnlineRuntime.BlockingRide(target.Account.Id, action.Name) == null : authorized;
             ct.ThrowIfCancellationRequested();
             if (!QuickActionPlan.IsAuthorized(target.Authorize)) return ExecResult.Fail(QuickActionPlan.AuthorizationChangedMessage);
 

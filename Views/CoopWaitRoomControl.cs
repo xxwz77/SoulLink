@@ -994,7 +994,8 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                     var result = await access.JoinOnlineAsync(s, Guid.NewGuid(), () => access.IsAuthorized(s), ct);
                     if (result == CoopWriteOutcome.Rejected) _roomSettings.Refresh(force: true);
                     bool standby = access.ReadRoleSettings(s)?.Main == true && access.CurrentLeaseRole(s).Role == LocalRole.Alternate;
-                    message = result == CoopWriteOutcome.Confirmed ? standby ? "已上线，本次为占位角色。" : "已上线。"
+                    message = (access.GetType().GetMethod("RoleKeyProblem", System.Reflection.BindingFlags.Instance |
+                        System.Reflection.BindingFlags.NonPublic)?.Invoke(access, [s]) as string) ?? (result == CoopWriteOutcome.Confirmed ? standby ? "已上线，本次为占位角色。" : "已上线。"
                         : ReadHostModerationReason?.Invoke(access, s) == "frozen" ? "当前角色或账号的联机资格已冻结，解冻后可重新上线。"
                         : result switch
                         {
@@ -1003,7 +1004,7 @@ internal sealed partial class CoopWaitRoomControl : UserControl
                             CoopWriteOutcome.RoleMismatch => "房间确认的候车角色已变化，请刷新后重试。",
                             CoopWriteOutcome.Rejected => access.ExplainRejectedManualJoin(s),
                             _ => "上线结果待核对。已有未确认请求时，再次点击会先核对原请求。",
-                        };
+                        });
                 }
                 else if (!await access.OfflineAsync(s, ct)) message = "下线结果待核对。";
                 else message = access.StoppedUntilNextStart(s) is { } start

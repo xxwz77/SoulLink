@@ -31,6 +31,9 @@ public static partial class BgiDataCenter
         catch (DirectoryNotFoundException) { return new(now.Date, 0, "", ""); }
     }
 
+    internal static bool HasVerifiedExecution(FlowBgiRunReceipt receipt) =>
+        DispatchedTasks.GetValue(receipt, static run => new(run)).VerifiedExecution();
+
     internal static DateTime? ReadDispatchedTaskCompletion(FlowBgiRunReceipt receipt) =>
         DispatchedTasks.GetValue(receipt, static run => new(run)).Read(DateTime.Now);
 
@@ -93,6 +96,15 @@ public static partial class BgiDataCenter
 #else
                 receipt.OneDragon ? BgiActiveTaskKind.OneDragon : BgiActiveTaskKind.Group, receipt.TaskName, receipt.CompletionGroup);
 #endif
+        }
+
+        internal bool VerifiedExecution()
+        {
+            lock (_cursor)
+            {
+                Read(DateTime.Now);
+                return !_invalid && _parser.VerifiedExecution;
+            }
         }
 
         internal DateTime? Read(DateTime now)

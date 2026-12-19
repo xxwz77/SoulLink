@@ -1879,6 +1879,7 @@ namespace SoulLink.Views
             ? "地址 自动"
             : Model.RdpHost + ":" + (Model.RdpPort > 0 ? Model.RdpPort : 3389);
         public string UserName => Model.UserName;
-        public string PwdState => string.IsNullOrEmpty(ConfigStore.GetPassword(Model)) ? "（未保存密码）" : "已加密保存";
+        public string PwdState => !string.IsNullOrEmpty(ConfigStore.GetPassword(Model)) ? "已加密保存" :
+            string.IsNullOrEmpty(Model.PasswordCipher) ? "（未保存密码）" : "当前 Windows 用户无法解密，请重新保存密码";
     }
 }

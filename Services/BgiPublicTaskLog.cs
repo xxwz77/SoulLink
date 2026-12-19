@@ -63,6 +63,8 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
 #endif
 
     internal DateTime? CompletedAt { get; private set; }
+    internal bool VerifiedExecution { get; private set; }
+    private bool _scoped, _dragonScoped, _groupScoped;
 #if COOP_DOGFOOD_MODULE
     internal BgiDispatchedGroupStatus DispatchedGroup { get; private set; }
 #endif
@@ -101,9 +103,11 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
 #if COOP_DOGFOOD_MODULE
                 _scope = null;
 #endif
+                _scoped = false;
                 if (header.StartsWith("[", StringComparison.Ordinal))
                 {
                     var scope = Scope.Match(header.ToString());
+                    _scoped = scope.Success;
                     _current &= scope.Success && int.TryParse(scope.Groups["pid"].ValueSpan, out int pid) && pid == processId;
 #if COOP_DOGFOOD_MODULE
                     if (_current && dispatchedGroupAt.HasValue) _scope = scope.Value.TrimEnd();
@@ -134,6 +138,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
                 && message.Length > DragonConfig.Length && message[DragonConfig.Length] is ':' or '：')
             {
                 ClearGroup();
+                _dragonScoped = _scoped;
                 _dragon = message[(DragonConfig.Length + 1)..].Trim().Trim('"');
                 _dragonExecuted = _dragonFailed = false;
                 ClearStartedGroup();
@@ -157,7 +162,12 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
                 || message.StartsWith("执行配置组任务时失败", StringComparison.Ordinal))
             {
                 if (message.StartsWith("执行配置组任务时失败", StringComparison.Ordinal)) _dragonFailed = true;
-                else if (_dragon.Length > 0) _dragonExecuted = true;
+                else if (_dragon.Length > 0)
+                {
+                    _dragonExecuted = true;
+                    if (_scoped && _dragonScoped && expectedKind == BgiActiveTaskKind.OneDragon && _dragon == expectedName)
+                        VerifiedExecution = true;
+                }
                 ClearGroup();
                 if (message.StartsWith("一条龙任务执行", StringComparison.Ordinal) && _dragon.Length == 0)
                     _standaloneKnown = false;
@@ -189,6 +199,8 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             {
                 _running = _group.Length > 0;
                 if (_running) _groupExecuted = true;
+                if (_scoped && _groupScoped && _running && expectedKind == BgiActiveTaskKind.Group && _dragon.Length == 0 && _group == expectedName)
+                    VerifiedExecution = true;
                 if (_groupSequence != null && !_sequenceHasSeenGroup) _sequenceRunnerObserved = true;
             }
             else if (runnerMessage == "一条龙任务结束")
@@ -232,6 +244,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
                 ClearGroup();
                 if (valid)
                 {
+                    _groupScoped = _scoped;
                     _group = group.Name;
                     _groupId = MakeId(file, offset);
                     _startedGroup = group.Name;
@@ -267,6 +280,8 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
         {
             _running = true;
             _groupExecuted = true;
+            if (_scoped && _groupScoped && expectedKind == BgiActiveTaskKind.Group && _dragon.Length == 0 && _group == expectedName)
+                VerifiedExecution = true;
             _script = script.Groups["name"].Value.Trim().Trim('"');
         }
         else if (message.StartsWith("→ 脚本执行结束", StringComparison.Ordinal))

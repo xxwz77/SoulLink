@@ -597,7 +597,7 @@ internal sealed class CoopManualHostTasks
         }
         if (state == CoopHostedRideRecovery.Waiting &&
             !await access.ConfirmHostedRideWaitingAsync(selection, ride, recovery.RejoinCommand, ct).ConfigureAwait(false)) return;
-        bool Eligible() => Current() && SelectedAction() == action &&
+        bool Eligible() => Current() && !access.HasHostedAssignment(selection) && SelectedAction() == action &&
             access.ReadHostedRideRecovery(selection, ride, recovery.RejoinCommand, until).State == state;
         string phase = state == CoopHostedRideRecovery.Frozen ? "已确认本车冻结，离线运行" : "已确认补上线，等待发车";
         await LaunchAsync(selection, ride, action, phase, () => FinishRecovery(id, recovery), Eligible, ct,

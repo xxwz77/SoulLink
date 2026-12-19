@@ -24,8 +24,12 @@ internal sealed partial class CoopPresenceAccess
             ReadHostedRideRecoverySlot(selection, ride)?.CommandId == onlineCommand && !HasHostedAssignment(selection);
     }
 
-    internal bool HasHostedAssignment(CoopSelection selection) => ReadLease(selection) is { } lease &&
-        _pushedAssignments.TryGetValue(selection.Seat, out var assignment) && assignment.LeaseId == lease.LeaseId;
+    // The signed assignment blocks competing work even during receipt renewal.
+    // Launch itself still requires the full verified lease.
+    internal bool HasHostedAssignment(CoopSelection selection) =>
+        _pushedAssignments.TryGetValue(selection.Seat, out var assignment) &&
+        ReadSlot(selection) is { Canceled: false, Online: { OperatorStopped: false } online } &&
+        online.Lease != Guid.Empty && online.Lease == assignment.LeaseId && online.Until > _clock.GetUtcNow();
 
     internal Guid CurrentOwnedHostedOnlineCommand(CoopSelection selection, Guid originalCommand)
     {

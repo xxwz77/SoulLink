@@ -58,6 +58,21 @@ internal static partial class CoopMainOnlineRuntime
         return matches.Length == 1;
     }
 
+    internal static string? BlockingRide(string accountId, string action)
+    {
+        if (Volatile.Read(ref _current)?.Access is not CoopPresenceAccess access) return null;
+        foreach (var candidate in access.ConfiguredSeats())
+        {
+            if (access.ReadRoleSettings(candidate.Selection)?.LocalAccountId != accountId ||
+                access.ReadRoleStatus(candidate.Selection) is not { } status ||
+                !status.RideIsCurrent && !access.HasHostedAssignment(candidate.Selection)) continue;
+            string reason = $"联机进行中，已阻止「{action}」停止 BetterGI。请先结束本车。";
+            CoopModuleActivity.Write(accountId, candidate.Selection.Seat, "联机任务保护", reason, status.RideIsCurrent && status.Ride is { } ride ? $"车次 {ride.Ride:N}" : "已收到新发车指令");
+            return reason;
+        }
+        return null;
+    }
+
     internal static string[] RoleOptions(string accountId, bool alternatesOnly = false)
     {
         if (Volatile.Read(ref _current)?.Access is not CoopPresenceAccess access || accountId.Length == 0) return [];
@@ -210,12 +225,30 @@ internal static partial class CoopMainOnlineRuntime
                     ? CheckPhase(run, flow, node, selection) : CoopTaskPermission.Denied);
                 if (!dispatch.MayLaunch()) return dispatch.Refused("无法确认大号 Windows 会话或当前路线。");
                 bool needsCompletion = node.Id is CoopMainOnlinePlan.Solo or CoopMainOnlinePlan.BeforeJoin;
-                var baseline = needsCompletion ? BgiDataCenter.ReadTaskLogBaseline(fullExe, DateTime.Now) : default;
+                bool afterRide = node.Id == CoopMainOnlinePlan.RunAfterHostedRide;
+                var requestedUtc = DateTime.UtcNow;
+                var baseline = needsCompletion || afterRide ? BgiDataCenter.ReadTaskLogBaseline(fullExe, DateTime.Now) : default;
                 string args = (dragon ? "--startOneDragon " : "--startGroups ") + BgiTaskArguments.QuoteName(name);
                 var launched = await SystemLauncher.LaunchRoleBgiAsync(sessionId, ownerSid, fullExe, args,
                     Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, dispatch.MayLaunch, ct,
                     prepareAfterStop: solo ? current => CoopRideLaunch.TryApplySoloGroup(fullExe, SoloGroup(flow), sessionId, current) : null)
                     .ConfigureAwait(false);
+                if (!launched.Ok && afterRide && launched.Pid > 0 && owns())
+                {
+                    using var child = Process.GetProcessById(launched.Pid);
+                    var owner = BrokerSecurity.InspectProcess(child.Id);
+                    var start = child.StartTime.ToUniversalTime();
+                    if (owner.SessionId == sessionId && owner.Sid == ownerSid && start >= requestedUtc &&
+                        string.Equals(child.MainModule?.FileName, fullExe, StringComparison.OrdinalIgnoreCase))
+                    {
+                        var binding = new FlowBgiRunReceipt(fullExe, name, dragon, child.Id, start, baseline.Day,
+                            baseline.Offset, baseline.Identity, baseline.Fingerprint);
+                        if (BgiDataCenter.HasVerifiedExecution(binding))
+                            return new() { Ok = true, ReceiptVerifiedExecuted = true, BgiRun = binding,
+                                Message = "已从本次 BetterGI 进程核实后续任务启动。" };
+                        return new() { OutcomeUnknown = true, BgiRun = binding, Message = "等待本次 BetterGI 任务启动记录。" };
+                    }
+                }
                 if (!launched.Ok)
                     return dispatch.Refused(launched.Message, launched.Pid, launched.DispatchRoute == "角色代理",
                         !ct.IsCancellationRequested && owns());
@@ -279,7 +312,7 @@ internal static partial class CoopMainOnlineRuntime
             (flow.ActionResults.TryGetValue(CoopMainOnlinePlan.Solo, out var dispatched) &&
              dispatched.BgiRun?.RideObservedWhileWaiting == true)))
             return CoopTaskPermission.RideTakesPriority;
-        if (status.RideIsCurrent) return CoopTaskPermission.Denied;
+        if (status.RideIsCurrent || access.HasHostedAssignment(selection)) return CoopTaskPermission.Denied;
         bool allowed = node.Id switch
         {
             CoopMainOnlinePlan.Solo => status.Online.Online == CoopWriteOutcome.Rejected,
@@ -372,7 +405,7 @@ internal static partial class CoopMainOnlineRuntime
             if (!Current() || timeout.IsCancellationRequested) result = CoopWriteOutcome.Unknown;
             ApplicationLog.Write("app", $"feature=coop_main_online phase=join result={result.ToString().ToLowerInvariant()}");
             if (result == CoopWriteOutcome.Confirmed) return ConfirmedOnline();
-            return new() { Message = "联机大厅尚未确认上线。", OutcomeUnknown = result is CoopWriteOutcome.Pending or CoopWriteOutcome.Unknown };
+            return new() { Message = access.RoleKeyProblem(selection) ?? "联机大厅尚未确认上线。", OutcomeUnknown = result is CoopWriteOutcome.Pending or CoopWriteOutcome.Unknown };
         }
         catch (OperationCanceledException)
         {
@@ -438,6 +471,26 @@ internal static partial class CoopMainOnlineRuntime
     internal static async Task ReconcileJoinsAsync(AutomationFlow flow, AppConfig cfg,
         Func<FlowNode, string> account, Func<FlowNode, bool> allowed, DateTime now)
     {
+        if (Available && IsGenerated(flow) && flow.FindNode(CoopMainOnlinePlan.RunAfterHostedRide) is { } after &&
+            flow.RunningActions.TryGetValue(after.Id, out var attempt) && attempt.IsUnconfirmed &&
+            attempt.BgiRun is { } binding && allowed(after) && account(after) == flow.AccountId &&
+            TryAccount(flow.AccountId, out var local) &&
+            string.Equals(BgiPathResolver.GetPath(local.UserName), binding.Exe, StringComparison.OrdinalIgnoreCase) &&
+            binding.OneDragon == (after.Type == FlowNodeType.ActStartOneDragon) &&
+            binding.TaskName == CoopMainOnlinePlan.TaskName(after) &&
+            BgiDataCenter.HasVerifiedExecution(binding) && allowed(after))
+        {
+            flow.RunningActions.Remove(after.Id);
+            flow.ActionResults[after.Id] = new() { At = attempt.At, Ok = true, ReceiptVerifiedExecuted = true,
+                BgiRun = binding, Message = "已核实本次后续任务启动，不重复投送。" };
+            try { await ConfigStore.SaveConfirmedAsync(cfg).ConfigureAwait(false); }
+            catch
+            {
+                flow.ActionResults.Remove(after.Id);
+                flow.RunningActions[after.Id] = attempt;
+                throw;
+            }
+        }
         var nodes = flow.Nodes.Where(node => node.Type == FlowNodeType.ActCoopWaitRoomJoin &&
             flow.RunningActions.TryGetValue(node.Id, out var pending) && pending.IsUnconfirmed).ToArray();
         if (nodes.Length == 0 || !Available) return;

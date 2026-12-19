@@ -14,7 +14,8 @@ namespace SoulLink.Views;
 
 internal sealed partial class CoopPresenceAccess
 {
-    private sealed record AssignmentNotice(Guid Seat, Guid LeaseId, Guid RideId, bool HostInterrupted = false);
+    private sealed record AssignmentNotice(Guid Seat, Guid LeaseId, Guid RideId, bool HostInterrupted = false,
+        string? GuestFailure = null, Guid FailedGuest = default);
     private sealed record TerminationNotice(Guid Seat, Guid LeaseId, string TerminalReason);
     private sealed record RideFailureNotice(Guid RideId, Guid ResponsibleSeat, string Reason);
     private sealed record AssignmentSnapshot(Guid Room, AssignmentNotice[]? Assignments, TerminationNotice[]? Terminations = null,

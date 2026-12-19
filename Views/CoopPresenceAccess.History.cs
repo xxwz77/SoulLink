@@ -11,7 +11,12 @@ using SoulLink.Services;
 namespace SoulLink.Views;
 
 internal sealed record CoopOwnerHistoryScope(string Origin, object SessionIdentity);
-internal sealed record CoopRideHistoryMember(Guid Seat, string Uid, string Name, int Position, string Role, string? OwnerLabel, bool IsMine);
+internal sealed record CoopRideHistoryMember(Guid Seat, string Uid, string Name, int Position, string Role, string? OwnerLabel, bool IsMine)
+{
+    // Null means unavailable. Zero means no confirmed entry.
+    public int? ObservedPosition { get; init; }
+    public string[]? JoinReports { get; init; }
+}
 internal sealed record CoopRideHistoryItem(Guid RideId, string RideNumber, string RideDay, int RideSequence,
     DateTimeOffset DepartedAt, CoopRideHistoryMember[] Members, string? Outcome, string? OutcomeReason, Guid? ResponsibleSeat,
     string? RoomName = null);
@@ -56,7 +61,7 @@ internal sealed partial class CoopPresenceAccess
                 ride.RoomName is { } room && !ValidHistoryText(room, 120) ||
                 !DateOnly.TryParseExact(ride.RideDay, "yyyy-MM-dd", CultureInfo.InvariantCulture, DateTimeStyles.None, out var day) ||
                 ride.Members is not { Length: 4 } members ||
-                members.Any(member => member == null || member.Seat == Guid.Empty || !ValidUid(member.Uid) ||
+                members.Any(member => member == null || member.Seat == Guid.Empty || member.ObservedPosition is < 0 or > 4 || !ValidUid(member.Uid) ||
                     !ValidHistoryText(member.Name, 40) || member.Role != (member.Position == 1 ? "main" : "alternate") ||
                     (member.OwnerLabel is { Length: > 0 } owner && !ValidHistoryText(owner, 128))) ||
                 members.Select(member => member.Seat).Distinct().Count() != 4 ||

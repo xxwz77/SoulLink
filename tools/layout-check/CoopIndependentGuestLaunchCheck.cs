@@ -104,6 +104,21 @@ foreach (string invalid in new[]
     catch (Exception e) when (e is InvalidDataException or JsonException) { }
     Require(File.ReadAllText(first.FilePath) == invalid, "An invalid configuration remains available for correction.");
 }
+var events = new HashSet<string>();
+var failed = new InvalidOperationException();
+Require(CoopRideRules.GuestExecutionFailure("", events, new TimeoutException()) == "guest-start-failed" &&
+    CoopRideRules.GuestExecutionFailure("ready", events, failed) == "guest-executor-failed",
+    "A verified execution failure is reportable even before dispatch.");
+events.Add("guest-entered");
+Require(CoopRideRules.GuestExecutionFailure("ready", events, failed) == "guest-route-failed" &&
+    CoopRideRules.GuestExecutionFailure("positioned:2", events, failed) == null &&
+    CoopRideRules.GuestExecutionFailure("left:3", events, failed) == null &&
+    CoopRideRules.GuestExecutionFailure("ready", events, new OperationCanceledException()) == null,
+    "An interrupted route is distinct from an occupied seat, return to solo, or cancellation.");
+events.Clear();
+events.Add("guest-join-timeout");
+Require(CoopRideRules.GuestExecutionFailure("ready", events, failed) == null,
+    "Ordinary application timeout cannot cancel the other seats or count against the guest.");
 Console.WriteLine("Coop independent guest launch checks passed.");
 
 static void Require(bool condition, string description)

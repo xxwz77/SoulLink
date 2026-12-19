@@ -191,7 +191,7 @@ internal sealed partial class CoopPresenceAccess
     private sealed class NativeSeatObservation(CoopPresenceAccess access, CoopSelection selection, Profile profile,
         CoopPresenceRide ride, Func<bool> current, bool reconcile = false) : ICoopSeatObservation
     {
-        private bool _mayClose, _rosterCanceled;
+        private bool _mayClose, _rosterCanceled, _timeoutLogged;
         private BgiCoopHostFailure _hostFailure;
         private BgiCoopSeatEvidence? _evidence;
         private string? _runtimeEnded;
@@ -365,7 +365,12 @@ internal sealed partial class CoopPresenceAccess
                     .ConfigureAwait(false);
                 CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "房主中断，已释放小号",
                     reconciled == CoopWriteOutcome.Rejected ? "房主已下线" : "房主下线待确认",
-                    $"车次 {ride.Ride:N}，{_runtimeEnded ?? "BetterGI 联机运行已结束"}");
+                    $"车次 {ride.Ride:N} · " + (_hostFailure switch
+                    {
+                        BgiCoopHostFailure.Group => "配置组执行失败",
+                        not BgiCoopHostFailure.None => "联机脚本执行失败",
+                        _ => _runtimeEnded ?? "未发现本车正常完成记录，BetterGI 联机任务已停止"
+                    }));
             }
             finally { gate.Release(); }
         }
@@ -382,6 +387,12 @@ internal sealed partial class CoopPresenceAccess
                     access.Find(selection) == profile && access.HasUniqueSessionBinding(selection);
                 if (!Authorized() || !IsCurrent() || HostInterrupted ||
                     access.ReadSlot(selection)?.Online is not { } online || online.Lease != ride.Lease) return;
+                if (!_timeoutLogged)
+                {
+                    _timeoutLogged = true;
+                    CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "队友未齐，取消发车",
+                        "房主等待队员到齐超时，正在释放席位", $"车次 {ride.Ride:N} · 可在发车记录查看未确认入场的队员");
+                }
                 Guid Command(string phase) => new(SHA256.HashData(Encoding.ASCII.GetBytes(
                     $"roster-cancel:{ride.Ride:N}:{ride.Execution:N}:{phase}")).AsSpan(0, 16));
                 using var reply = await access.SendAsync(profile, "report-outcome", Command("reason"), ride.Lease, ct,
@@ -395,12 +406,9 @@ internal sealed partial class CoopPresenceAccess
                     is not { Ok: true, Outcome: "failed", OutcomeReason: "readiness-timeout" } ack || ack.RideId != ride.Ride) return;
                 if (!Authorized() || !IsCurrent() || HostInterrupted ||
                     await SendObservationAsync("host-stopped", null, ct).ConfigureAwait(false) == null) return;
-                if (!Authorized() || !IsCurrent() ||
-                    !await access.OfflineAsync(selection, ct, Authorized, online.CommandId, Command("release")).ConfigureAwait(false)) return;
-                if (!Authorized() || access.ReadSlot(selection)?.Online?.CommandId != online.CommandId) return;
-                var result = await access.JoinWithConfiguredRoleAsync(selection, Command("renew"), Authorized, ct).ConfigureAwait(false);
-                CoopModuleActivity.Write(ride.LocalAccountId, selection.Seat, "队友未齐，取消发车",
-                    result == CoopWriteOutcome.Confirmed ? "已重新等车" : "重新上线待核实", $"车次 {ride.Ride:N}");
+                if (!Authorized() || !IsCurrent()) return;
+                await access.BeginRosterResumeLockedAsync(selection, profile, online.CommandId, ride.Ride,
+                    ride.Execution, ct).ConfigureAwait(false);
             }
             finally { gate.Release(); }
         }
@@ -408,7 +416,7 @@ internal sealed partial class CoopPresenceAccess
         // Legacy modules can still load, but the service now settles occupied seats directly.
         public Task<bool> IsHoldingTimeoutDueAsync(TimeSpan minimumRideAge, CancellationToken ct) => Task.FromResult(false);
 
-        private async Task<NativeSeatReceipt?> SendObservationAsync(string observation, int? position, CancellationToken ct)
+        internal async Task<NativeSeatReceipt?> SendObservationAsync(string observation, int? position, CancellationToken ct)
         {
             if (!IsCurrent()) return null;
             string identity = $"native-seat:{ride.Ride:N}:{selection.Seat:N}:{observation}";
@@ -419,6 +427,10 @@ internal sealed partial class CoopPresenceAccess
                 await reply.Content.ReadFromJsonAsync<NativeSeatReceipt>(ct).ConfigureAwait(false) is not { } receipt ||
                 receipt.RideId != ride.Ride || receipt.Seat != selection.Seat || receipt.Observation != observation)
                 return null;
+            if (!IsHost && position is >= 2 and <= 4 && IsCurrent() &&
+                (observation is "guest-holding" or "guest-positioned" or "guest-returned" ||
+                 observation.StartsWith("guest-watch-", StringComparison.Ordinal)))
+                access.RecordGuestResult(selection, profile, ride.Ride, success: true);
             if (observation is "host-stopped" or "host-returned")
                 access.ForgetHostRuntime(selection, ride);
             return receipt;
@@ -429,5 +441,70 @@ internal sealed partial class CoopPresenceAccess
                 DateTimeOffset.FromUnixTimeMilliseconds(groupStartedAtMs), IsCurrent, ct) : Task.CompletedTask;
 
         public Task<bool> CloseGameAsync(CancellationToken ct) => Task.FromResult(false);
+    }
+    private sealed record RosterResume(CoopSelection Selection, Profile Profile, Guid Online, Guid Ride,
+        Guid Release, Guid Renew, DateTimeOffset Until)
+    {
+        public bool WaitingLogged { get; set; }
+    }
+    private readonly ConcurrentDictionary<Guid, RosterResume> _rosterResumes = new();
+
+    private Task BeginRosterResumeLockedAsync(CoopSelection selection, Profile profile, Guid online,
+        Guid ride, Guid execution, CancellationToken ct)
+    {
+        Guid Command(string phase) => new(SHA256.HashData(Encoding.ASCII.GetBytes(
+            $"roster-cancel:{ride:N}:{execution:N}:{phase}")).AsSpan(0, 16));
+        var resume = new RosterResume(selection, profile, online, ride, Command("release"), Command("renew"),
+            _clock.GetUtcNow().AddMinutes(15));
+        _rosterResumes[selection.Seat] = resume;
+        return ResumeRosterLockedAsync(resume, ct);
+    }
+
+    private async Task ResumeRosterLockedAsync(RosterResume item, CancellationToken ct)
+    {
+        var selection = item.Selection;
+        bool SameBinding() => !ct.IsCancellationRequested && IsAuthorized(selection) &&
+            Find(selection) == item.Profile && HasUniqueSessionBinding(selection);
+        bool Original() => SameBinding() && ReadSlot(selection)?.Online is { OperatorStopped: false } online &&
+            online.CommandId == item.Online && online.TerminalReason == null;
+        void Finish(string message)
+        {
+            _rosterResumes.TryRemove(new KeyValuePair<Guid, RosterResume>(selection.Seat, item));
+            CoopModuleActivity.Write(item.Profile.LocalAccountId, selection.Seat, "取消发车后复排", message, $"车次 {item.Ride:N}");
+        }
+        void LogWaiting()
+        {
+            if (item.WaitingLogged) return;
+            item.WaitingLogged = true;
+            CoopModuleActivity.Write(item.Profile.LocalAccountId, selection.Seat, "取消发车后复排",
+                "正在核对原车下线结果，确认后自动复排", $"车次 {item.Ride:N}");
+        }
+        if (!Original() || _clock.GetUtcNow() >= item.Until)
+        {
+            Finish("已停止复排，原上线请求已变更、已手动停止或超过恢复期限");
+            return;
+        }
+        try
+        {
+            if (!await OfflineAsync(selection, ct, Original, item.Online, item.Release).ConfigureAwait(false))
+            {
+                LogWaiting();
+                return;
+            }
+            if (!Original()) return;
+            var result = await JoinWithConfiguredRoleAsync(selection, item.Renew, SameBinding, ct, resumeRoster: item.Online).ConfigureAwait(false);
+            Finish(result switch
+            {
+                CoopWriteOutcome.Confirmed => "已重新等车",
+                CoopWriteOutcome.Pending or CoopWriteOutcome.Unknown => "已提交复排，正在核对上线结果",
+                _ => RoleKeyProblem(selection) ?? "当前排程、上线权限或手动停止状态不允许复排"
+            });
+        }
+        catch (Exception e) when (!ct.IsCancellationRequested && e is HttpRequestException or IOException or
+            JsonException or CryptographicException or OperationCanceledException)
+        {
+            LogWaiting();
+            ApplicationLog.Write("app", $"feature=coop_presence ride={item.Ride:N} phase=roster_resume error={e.GetType().Name}");
+        }
     }
 }

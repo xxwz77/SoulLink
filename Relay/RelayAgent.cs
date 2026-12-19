@@ -840,8 +840,17 @@ namespace SoulLink.Relay
             try { SetProcessDPIAware(); } catch { }
             if (args.Any(a => a == "--require-elevated"))
             {
-                string? failure = AgentSecurity.Validate(Process.GetCurrentProcess().SessionId,
-                    Services.BrokerArguments.NonceFromArgs(args));
+                using var self = Process.GetCurrentProcess();
+                bool guard = args.Contains("--guard-v1");
+                string? failure = AgentSecurity.Validate(self.SessionId, _deploymentNonce, out bool pending);
+                // RDP can advertise Active before the input desktop is accessible. Never attach before validation.
+                for (int retry = 0; guard && pending && retry < 6; retry++)
+                {
+                    if (retry == 0) Log("守护代理等待输入桌面就绪，错误 5");
+                    System.Threading.Thread.Sleep(100 * (retry + 1));
+                    failure = AgentSecurity.Validate(self.SessionId, _deploymentNonce, out pending);
+                    if (failure == null) Log($"守护代理输入桌面已就绪，重试 {retry + 1} 次");
+                }
                 if (failure != null) { Log("拒绝启动：" + failure); return 5; }
             }
 

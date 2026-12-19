@@ -31,8 +31,11 @@ namespace SoulLink.Relay
             }
         }
 
-        internal static string? Validate(int session, string? nonce)
+        internal static string? Validate(int session, string? nonce) => Validate(session, nonce, out _);
+
+        internal static string? Validate(int session, string? nonce, out bool desktopPending)
         {
+            desktopPending = false;
             if (!SystemLauncherSessionIsElevated()) return "代理未获得管理员提权令牌";
             if (Process.GetCurrentProcess().SessionId != session) return "代理不在目标会话";
             if (string.IsNullOrWhiteSpace(nonce) || nonce.Length != 32) return "代理缺少部署 nonce";
@@ -43,7 +46,12 @@ namespace SoulLink.Relay
                 && !desktop.EndsWith("\\default", StringComparison.OrdinalIgnoreCase))
                 return "代理桌面错误：" + desktop;
             IntPtr input = OpenInputDesktop(0, false, GENERIC_READ);
-            if (input == IntPtr.Zero) return "无法打开目标输入桌面：" + Marshal.GetLastWin32Error();
+            if (input == IntPtr.Zero)
+            {
+                int code = Marshal.GetLastWin32Error();
+                desktopPending = code == 5;
+                return "无法打开目标输入桌面：" + code;
+            }
             CloseDesktop(input); return null;
         }
 

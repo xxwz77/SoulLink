@@ -177,6 +177,14 @@ immediate.Restart();
 await immediate.Scan(day.AddHours(4).AddSeconds(3));
 Require(immediate.Writes.Count == 2, "unconfirmed room join survives restart without a second write");
 var pending = immediate.Flow.RunningActions[CoopMainOnlinePlan.Join];
+var oldFollowUp = JsonSerializer.Deserialize<AutomationFlow>(JsonSerializer.Serialize(immediate.Flow))!;
+oldFollowUp.RunningActions.Clear();
+oldFollowUp.RunningActions[CoopMainOnlinePlan.RunAfterHostedRide] = new()
+    { OutcomeUnknown = true, At = day.AddHours(7) };
+Require(CoopMainOnlinePlan.PrepareRound(oldFollowUp, day.AddHours(8), null) &&
+    oldFollowUp.RunningActions.ContainsKey(CoopMainOnlinePlan.RunAfterHostedRide), "same-day follow-up cannot be duplicated");
+Require(CoopMainOnlinePlan.PrepareRound(oldFollowUp, day.AddDays(1).AddHours(5), null) &&
+    !oldFollowUp.RunningActions.ContainsKey(CoopMainOnlinePlan.RunAfterHostedRide), "old unconfirmed final action does not block a fresh day");
 Require(!CoopMainOnlinePlan.PrepareRound(immediate.Flow, day.AddDays(1).AddHours(5), null) &&
     ReferenceEquals(immediate.Flow.RunningActions[CoopMainOnlinePlan.Join], pending), "next day preserves unconfirmed join");
 bool updateRejected = false;
@@ -311,6 +319,10 @@ foreach (string? outcome in new string?[] { null, "unknown", "succeeded", "faile
 }
 Require(CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "host-offline") == false &&
     CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "readiness-timeout") == false &&
+    CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "guest-start-failed") == false &&
+    CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "guest-route-failed") == false &&
+    CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "guest-executor-failed") == false &&
+    CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "guest-template-unavailable") == false &&
     CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "unrecognized") == null &&
     CoopMainOnlinePlan.HostedRideFailedOutcome("failed", "coop-prohibited") == true, "only known failures are recognized for recovery");
 var uncertainFallback = new Fixture(CoopMainOnlinePlan.Create(key, "local", failureSettings, day));
@@ -526,6 +538,16 @@ try
         BgiDispatchedGroupEvidence.ReadDispatchedTaskCompletion(resumed) != null, "completion is available before and after restoring the dispatch baseline");
 
     const string dragonLogger = "BetterGenshinImpact.GameTask.OneDragon.OneDragonTask";
+    var launchBaseline = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, now);
+    var launch = new FlowBgiRunReceipt(exe, "后续", true, pid, now.ToUniversalTime(), launchBaseline.Day,
+        launchBaseline.Offset, launchBaseline.Identity, launchBaseline.Fingerprint);
+    File.AppendAllText(file, Log(3, "启用一条龙配置：后续", dragonLogger));
+    Require(!BgiDispatchedGroupEvidence.HasVerifiedExecution(launch), "selection alone cannot confirm a launch");
+    File.AppendAllText(file, Log(3, "一条龙任务执行: 1/2", dragonLogger));
+    Require(BgiDispatchedGroupEvidence.HasVerifiedExecution(launch) &&
+        !BgiDispatchedGroupEvidence.HasVerifiedExecution(launch with { Pid = pid + 1 }) &&
+        !BgiDispatchedGroupEvidence.HasVerifiedExecution(launch with { TaskName = "其他" }),
+        "lost focus receipt reconciles only against the matching process and task");
     var childBaseline = BgiDispatchedGroupEvidence.ReadTaskLogBaseline(exe, now);
     var child = new FlowBgiRunReceipt(exe, "日常", true, pid, now.ToUniversalTime(), childBaseline.Day,
         childBaseline.Offset, childBaseline.Identity, childBaseline.Fingerprint) { CompletionGroup = "采集" };
@@ -547,6 +569,33 @@ try
     Require(await host.SetOnlineAsync(selection, idleCommand, () => true) == CoopWriteOutcome.Confirmed &&
         !host.CancelIdleOnline(selection, Guid.NewGuid()) && host.CancelIdleOnline(selection, idleCommand),
         "only the exact automation-owned idle lease can be canceled");
+    // Lost status during a roster timeout must not produce a second online write before expiry is proven.
+    var waitingPorts = new TestPresence(selection);
+    var waitingHost = new NativeCoopHost(SqliteCoopJournal.CreateNew(Path.Combine(data.FullName, "roster.sqlite"), Guid.NewGuid()),
+        waitingPorts, waitingPorts, TimeProvider.System);
+    var originalCommand = Guid.NewGuid();
+    Require(await waitingHost.SetOnlineAsync(selection, originalCommand, () => true) == CoopWriteOutcome.Confirmed &&
+        waitingHost.CancelRoom(selection), "roster cancellation starts");
+    waitingPorts.AllowPositiveReadback = false;
+    Require(await waitingHost.ReconcileOnlineAsync(selection, originalCommand, () => true) == CoopWriteOutcome.Unknown &&
+        waitingPorts.OnlineWrites == 1, "missing status is never release evidence");
+    var renew = Guid.NewGuid();
+    Require(await waitingHost.ResumeRosterAsync(selection, renew, () => true, default, originalCommand)
+        == CoopWriteOutcome.Rejected, "unknown release prevents resume");
+    waitingPorts.ExpiredLease = waitingPorts.CurrentLease;
+    Require(waitingHost.CancelRoom(selection) &&
+        await waitingHost.ReconcileOnlineAsync(selection, originalCommand, () => true) == CoopWriteOutcome.Rejected &&
+        await waitingHost.ResumeRosterAsync(selection, renew, () => true, default, Guid.NewGuid()) == CoopWriteOutcome.Rejected &&
+        await waitingHost.ResumeRosterAsync(selection, renew, () => true, default, originalCommand) == CoopWriteOutcome.Confirmed &&
+        waitingPorts.OnlineWrites == 2, "verified release allows one fresh online write");
+    var resumedLease = waitingHost.ReadVerifiedOnline(selection, renew)!;
+    Require(waitingHost.GameSeats.ReservePresenceRide(selection, Guid.NewGuid(), resumedLease.LeaseId, "local", "联机", () => true)
+        is { OriginalOnlineCommand: var firstOnline } && firstOnline == originalCommand, "new ride preserves the daily schedule");
+    waitingPorts.ExpiredLease = waitingPorts.CurrentLease;
+    Require(waitingHost.CancelRoom(selection, operatorStopped: true) &&
+        await waitingHost.ReconcileOnlineAsync(selection, renew, () => true) == CoopWriteOutcome.Rejected &&
+        await waitingHost.ResumeRosterAsync(selection, Guid.NewGuid(), () => true, default, renew) == CoopWriteOutcome.Rejected &&
+        waitingPorts.OnlineWrites == 2, "manual offline blocks a stale roster resume");
     var assignedProfile = selection with { Account = Guid.NewGuid(), BindingGeneration = Guid.NewGuid(), Seat = Guid.NewGuid() };
     var assignedPorts = new TestPresence(assignedProfile);
     var assignedHost = new NativeCoopHost(SqliteCoopJournal.CreateNew(Path.Combine(data.FullName, "assigned.sqlite"), Guid.NewGuid()),

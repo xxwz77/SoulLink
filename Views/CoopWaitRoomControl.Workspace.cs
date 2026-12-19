@@ -596,6 +596,8 @@ internal sealed partial class CoopWaitRoomControl
                 "frozen" => "最近一次联机因角色或账号被冻结而中断或被拒。解冻后可重新上线。",
                 _ when _roomSettings.MaintenanceActive => "角色离线。联机维护期间暂停上线。",
                 "admin-offline" => "管理员已让该角色下线。可手动重新上线。",
+                _ when selected is { } paused && _getAccess() is CoopPresenceAccess active &&
+                    CoopRideRules.GuestPaused(active, paused) => "小号连续两车执行失败，已暂停复排。手动上线成功后恢复。",
                 _ => "角色离线。"
             };
         _currentRole.Text = $"当前会话 {session?.Label ?? "未选会话"} · {_roleSummary.Text}";

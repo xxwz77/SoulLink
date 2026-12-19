@@ -173,7 +173,13 @@ internal sealed partial class CoopRideRules
                 if (await LaunchGroupAsync(ride, Allowed, ct, attempt).ConfigureAwait(false)) return true;
             }
         }
-        if (!seat.IsHost) { Forget(); return false; }
+        if (!seat.IsHost)
+        {
+            if (!stopping && !ct.IsCancellationRequested && attempt.Current())
+                GuestFailure(attempt.Ride, "guest-start-failed");
+            Forget();
+            return false;
+        }
         if (await seat.ReportAsync("host-stopped", null, ct).ConfigureAwait(false)) Forget();
         return true;
     }

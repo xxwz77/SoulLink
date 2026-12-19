@@ -41,6 +41,9 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         string StandbyGroupName = "",
         [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] Guid RoleGeneration = default)
     {
+        public byte[] Secret { get; set; } = Secret;
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public byte[]? PendingSecret { get; set; }
         // The active receipt snapshot may change without rebinding role authorization.
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
         public byte[]? ActiveNameImage { get; set; }
@@ -570,10 +573,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         string? ticket = onlineTicket ?? (action is ("online" or "next-role" or "report-gains")
             ? await RemoteLink.CoopTicketAsync(action, p.Seat, command, null, null, ct).ConfigureAwait(false) : null);
         if (gainCurrent?.Invoke() == false) throw new OperationCanceledException(ct);
-        using var key = ECDsa.Create();
-        var secret = ProtectedData.Unprotect(p.Secret,null,DataProtectionScope.CurrentUser);
-        try { key.ImportPkcs8PrivateKey(secret,out _); }
-        finally { CryptographicOperations.ZeroMemory(secret); }
+        using var key = await OpenRoleKeyAsync(p, session, ct).ConfigureAwait(false);
         var role = effectiveRole ?? (p.Main ? LocalRole.Main : LocalRole.Alternate);
         return await SendSignedAsync(p.Origin, p.Seat, role == LocalRole.Main ? "main" : "alternate", p.Name + " · " + p.Uid,
             key, action, command, lease, ct, ride, recipientSeat, recipientUid, position, admissionSequence,
@@ -722,6 +722,11 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             if (joining || !response.IsSuccessStatusCode)
                 ApplicationLog.Write("app", $"feature=coop_presence phase={action}_response seat={s.Seat:N} command={cmd.CommandId:N} http={(int)response.StatusCode} verified={receipt != null}");
             return receipt;
+        }
+        catch (RoleKeyUnavailableException)
+        {
+            // A preflight failure proves this write wasn't sent, never the fate of a previous write.
+            return joining ? NotSent("role_key_unavailable") : null;
         }
         catch (Exception error) when (!ct.IsCancellationRequested && error is HttpRequestException or IOException or
             JsonException or OperationCanceledException or InvalidOperationException or CryptographicException)
@@ -899,7 +904,22 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
 
     private async Task MaintainSeatAsync(CoopSelection selection, CancellationToken ct)
     {
+        if (_rosterResumes.TryGetValue(selection.Seat, out var resume))
+        {
+            var role = RoleGate(selection);
+            if (!await role.WaitAsync(0, ct).ConfigureAwait(false)) return;
+            try
+            {
+                if (_rosterResumes.TryGetValue(selection.Seat, out var current) && current == resume)
+                    await ResumeRosterLockedAsync(resume, ct).ConfigureAwait(false);
+            }
+            finally { role.Release(); }
+            return;
+        }
         if (ReadSlot(selection) is not { Online: { } initial } slotSnapshot) return;
+        if (selection.Role == LocalRole.Alternate && !slotSnapshot.Canceled && initial.Status == CoopWriteOutcome.Confirmed &&
+            Find(selection) is { } guestProfile && ReadAlternatePlan(guestProfile).Failures?.Manual == initial.CommandId)
+            ConfirmGuestResume(selection, guestProfile, initial.CommandId);
         void Trace(string result, string reason)
         {
             long remaining = (long)(initial.Until - _clock.GetUtcNow()).TotalSeconds;

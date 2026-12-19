@@ -153,7 +153,8 @@ namespace SoulLink.Services
                 if (graph.Paths.TryGetValue(node, out var path) && !blocked.Contains(path) && !flow.ActionResults.ContainsKey(node)) Earlier(until);
             }
             if (flow.RunningActions.Any(item => item.Value.IsUnconfirmed &&
-                    graph.Find(item.Key)?.Type == FlowNodeType.ActCoopWaitRoomJoin))
+                    (graph.Find(item.Key)?.Type == FlowNodeType.ActCoopWaitRoomJoin ||
+                     item.Key == CoopMainOnlinePlan.RunAfterHostedRide && item.Value.BgiRun != null)))
                 Earlier(now.AddSeconds(15));
             return new(due, calendar, wake, accountInputsChanged, triggered ? nextSecond : null);
 

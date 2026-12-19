@@ -35,22 +35,38 @@ internal sealed partial class CoopRideRules
     internal static string EnsureIndependentGuestConfig(string accountId) =>
         CoopGuestLaunchConfiguration.ReadOrCreate(AppIdentity.DataDir, accountId).FilePath;
 
+    // Older hosts only expose observations after dispatch. Never mark a launch
+    // as dispatched just to report an error to one of those hosts.
+    private static void GuestFailure(CoopRideRequest ride, string reason)
+    {
+        if (ride.GetType().GetProperty("ReportGuestFailure")?.GetValue(ride) is Action<string> report)
+            report(reason);
+        else
+            CoopModuleActivity.Write(ride.AccountId, ride.Seat, "小号执行失败", "当前主程序不支持提前通知房主", $"车次 {ride.Ride:N}");
+    }
+
     private async Task<bool> LaunchGuestAsync(CoopRideRequest ride, Func<bool> current, CancellationToken ct)
     {
         void Log(string result, string? reason = null) =>
             CoopModuleActivity.Write(ride.AccountId, ride.Seat, CoopExecutorActivity.GuestAction, result, reason);
         var key = (ride.Ride, ride.Seat);
+        bool Failed(string reason = "guest-start-failed")
+        {
+            if (!stopping && !ct.IsCancellationRequested && current())
+                GuestFailure(ride, reason);
+            return false;
+        }
         try
         {
             if (stopping || Engine is not { } engine || !current())
             {
                 Log("未启用轻量化BGI执行器或本车授权已失效，取消发车");
-                return false;
+                return Failed();
             }
             if (!SupportsCapability(engine, GuestDispatch.V2))
             {
                 Log("当前轻量化BGI执行器版本不支持独立发车，请更新后重试");
-                return false;
+                return Failed();
             }
 
             foreach (var old in guests.Where(x => x.Key.Seat == ride.Seat && x.Key.Ride != ride.Ride))
@@ -61,7 +77,7 @@ internal sealed partial class CoopRideRules
             if (CoopRideLaunch.LocalAccounts().Count(account => account.Id == ride.AccountId) != 1)
             {
                 Log("未能核验目标本地会话，取消发车");
-                return false;
+                return Failed();
             }
             var configuration = CoopGuestLaunchConfiguration.ReadOrCreate(AppIdentity.DataDir, ride.AccountId);
             bool watch = SupportsLeave(engine);
@@ -74,7 +90,7 @@ internal sealed partial class CoopRideRules
                 catch (Exception ex) when (!ct.IsCancellationRequested)
                 {
                     Log("未取得本车房主昵称截图，未申请加入", ex.GetType().Name);
-                    return false;
+                    return Failed("guest-template-unavailable");
                 }
             }
             if (BuildIndependentGuestRequest(configuration, ride.Seat, ride.Members, watch, template) is not { } request)
@@ -141,6 +157,7 @@ internal sealed partial class CoopRideRules
                         .ConfigureAwait(false) || !Preparing())
                     {
                         run.State = "failed";
+                        if (Preparing()) Failed();
                         return;
                     }
                     using var activity = CoopExecutorActivity.Observe(engine, ride.AccountId, ride.Seat, CoopExecutorActivity.Guest);
@@ -152,6 +169,8 @@ internal sealed partial class CoopRideRules
                 {
                     if (!run.Stop.IsCancellationRequested)
                     {
+                        if (Authorized() && GuestExecutionFailure(run.State, run.Observed, error) is { } failure)
+                            Failed(failure);
                         // Returning to the statue is best effort. A confirmed return to solo
                         // must still reach the release ledger even if that teleport fails.
                         if (run.State is not ("left:2" or "left:3" or "left:4")) run.State = "failed";
@@ -179,7 +198,7 @@ internal sealed partial class CoopRideRules
         {
             Log("准备失败，请检查本会话的轻量发车配置",
                 ExecutionDiagnostics.Reason(ExecutionDiagnostics.ErrorCode(error)));
-            return false;
+            return Failed();
         }
     }
 

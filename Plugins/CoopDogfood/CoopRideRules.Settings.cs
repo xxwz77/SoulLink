@@ -14,6 +14,14 @@ internal sealed partial class CoopRideRules
     internal const string IndependentGuestGroup = "@soullink/independent-guest";
     internal enum RideExecutor { BetterGi, IndependentGuest }
 
+    internal static string? GuestExecutionFailure(string state, IReadOnlySet<string> observations, Exception error)
+    {
+        if (state is not ("" or "ready") || error.GetBaseException() is OperationCanceledException ||
+            observations.Contains("guest-join-timeout")) return null;
+        if (state == "") return "guest-start-failed";
+        return observations.Contains("guest-entered") ? "guest-route-failed" : "guest-executor-failed";
+    }
+
     private const string Script = "ArtifactsGroupPurchasing";
     private const string LegacyRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283";
     private const string PriorRideScript = "SoulLinkCoop_ArtifactsGroupPurchasing_283_RosterPng";
