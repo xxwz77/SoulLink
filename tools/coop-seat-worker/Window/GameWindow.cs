@@ -12,6 +12,8 @@ using Windows.Storage.Streams;
 
 namespace SoulLink.CoopSeat;
 
+internal sealed class WindowBindingFailure() : InvalidOperationException("当前 Windows 会话需有且仅有一个可验证归属的原神窗口。");
+
 internal sealed partial class GameWindow : IGameFrame, IDisposable
 {
     internal const int Width = 1920;
@@ -138,7 +140,10 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
             && WaitForSingleObject(_process, 0) == 0x102)
             return;
         OnFocusLost();
-        throw new NavigationFailure("绑定的原神窗口已关闭或不在前台");
+        throw new NavigationFailure("绑定的原神窗口已关闭或不在前台")
+        {
+            ReasonCode = IsIconic(_window) ? "window-minimized" : "window-focus-lost"
+        };
     }
 
     private void OnFocusLost()
@@ -156,7 +161,7 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
             && TryCrop(dwm, width, height, origin, client, out var crop)) return crop;
         if (GetWindowRect(_window, out var window)
             && TryCrop(window, width, height, origin, client, out crop)) return crop;
-        throw new InvalidOperationException("截图范围与原神客户区不一致，请保持窗口尺寸不变后重试。");
+        throw new WindowGeometryFailure("截图范围与原神客户区不一致，请保持窗口尺寸不变后重试。");
     }
 
     private (Rect Client, NativePoint Origin) ClientBounds()
@@ -164,7 +169,7 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
         NativePoint origin = default;
         if (!GetClientRect(_window, out var client) || !ClientToScreen(_window, ref origin)
             || client.Width <= 0 || client.Height <= 0 || Math.Abs(client.Width * 9L - client.Height * 16L) > 16)
-            throw new InvalidOperationException("原神客户区需使用 16:9 分辨率。");
+            throw new WindowGeometryFailure("原神客户区需使用 16:9 分辨率。");
         return (new Rect(0, 0, client.Width, client.Height), origin);
     }
 
@@ -230,7 +235,7 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
             }, 0)) throw new Win32Exception(Marshal.GetLastPInvokeError(), "无法枚举当前会话的游戏窗口。");
 
             if (candidates.Count != 1 || ambiguousOwner)
-                throw new InvalidOperationException("当前 Windows 会话需有且仅有一个可验证归属的原神窗口。");
+                throw new WindowBindingFailure();
             var result = candidates[0];
             candidates.Clear();
             return result;

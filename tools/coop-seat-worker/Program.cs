@@ -199,6 +199,8 @@ internal static class Program
 
     private static string DiagnosticReason(Exception error) => error.GetBaseException() switch
     {
+        NavigationFailure { ReasonCode: { } code } => code,
+        NavigationFailure { Message: "当前 Windows 会话缺少 OCR 语言包" } => "ocr-unavailable",
         NavigationFailure { Message: "脱离墙面后未确认前进，停止持续按键" } => "wall-exit",
         NavigationFailure { Message: "路线攀爬超时，未确认翻过墙沿" } => "wall-timeout",
         NavigationFailure { Message: var message } when message.StartsWith("移动无进展", StringComparison.Ordinal) => "no-progress",
@@ -297,10 +299,8 @@ internal static class Program
         {
             stage("发车前检查游戏主界面 · ");
             diagnostic("game-check");
-            if (Running("BetterGI")) throw new NavigationFailure("BetterGI 仍在运行，未接管游戏");
-            if (!Running("YuanShen", "GenshinImpact")) { report("absent"); return; }
-            using var window = new GameWindow(ct);
-            report(await WorldPreflight.RunAsync(window, entry, () => !Running("BetterGI"), ct));
+            report(await WorldPreflight.ProbeAsync(() => !Running("BetterGI"),
+                () => Running("YuanShen", "GenshinImpact"), entry, ct));
             return;
         }
         if (job.IsGuestRelease)

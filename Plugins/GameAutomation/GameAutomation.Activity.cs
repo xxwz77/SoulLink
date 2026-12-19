@@ -39,7 +39,7 @@ public sealed partial class GameAutomation
         private readonly int? sessionId = AccountStateCenter.Get(accountId)?.SessionId;
         private string phase = "dispatch";
         private string phaseDescription = ExecutionDiagnostics.Phase("dispatch")!;
-        private string? errorCode;
+        internal string? ErrorCode { get; private set; }
         private string? node;
         private string? nodeCode;
         private bool terminal;
@@ -76,7 +76,7 @@ public sealed partial class GameAutomation
             if (value.StartsWith(failure, StringComparison.Ordinal))
             {
                 string code = value[failure.Length..];
-                if (ExecutionDiagnostics.Reason(code) != null) errorCode = code;
+                if (ExecutionDiagnostics.Reason(code) != null) ErrorCode = code;
             }
             else
             {
@@ -99,7 +99,7 @@ public sealed partial class GameAutomation
             if (terminal) return;
             terminal = true;
             bool stopped = code is "stopped" or "stopped-auth" or "stopped-module" or "stopped-request";
-            if (!stopped) code = errorCode ?? code;
+            if (!stopped) code = ErrorCode ?? code;
             string result = stopped ? "执行停止" : "执行失败";
             string reason = ExecutionDiagnostics.Reason(code) ?? ExecutionDiagnostics.Reason("failed")!;
             string context = node != null && !phase.StartsWith("node-", StringComparison.Ordinal) ? node + " · " : "";

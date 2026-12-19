@@ -152,6 +152,7 @@ internal static class ExecutionDiagnostics
         "worker" => "已核验并连接目标会话工作进程",
         "assets" => "正在校验执行资源",
         "game-check" => "正在检查本会话的游戏和 BetterGI",
+        "window-restore" => "正在还原原神窗口",
         "game-path" => "正在核验已绑定的原神位置",
         "launch-wait" => "等待本机错峰启动",
         "game-launch" => "正在启动原神",
@@ -313,6 +314,7 @@ internal static class ExecutionDiagnostics
     internal static string? EntryPhase(string value) => value switch
     {
         "等待原神前台窗口" => "capture",
+        "正在还原原神窗口" => "window-restore",
         "等待本会话唯一可验证的原神窗口" => "window",
         "请保持原神窗口在前台" => "foreground",
         "等待原神窗口尺寸稳定（16:9）" => "geometry",
@@ -352,9 +354,36 @@ internal static class ExecutionDiagnostics
         _ => "failed"
     };
 
+    internal const string ProbeFailureKey = "SoulLink.GameAutomation.WorldProbeFailure";
+
+    // The optional code crosses module load contexts. Never echo arbitrary worker text in a ride log.
+    internal static string ProbeFailure(Exception error, bool timedOut)
+    {
+        if (timedOut) return "等待主界面预检结果超时";
+        if (error.Data[ProbeFailureKey] is string code && Reason(code) is { } detail) return detail;
+        // Legacy executors provide a display message but no structured reason.
+        return error.Data["SoulLink.GameAutomation.UserMessage"] switch
+        {
+            "发车前检查游戏主界面 · 绑定的原神窗口已关闭或不在前台" => "原神窗口已关闭、最小化或不在前台",
+            "发车前检查游戏主界面 · BetterGI 仍在运行，未接管游戏" or
+            "发车前检查游戏主界面 · BetterGI 已重新启动，停止接管游戏" => Reason("bettergi-running")!,
+            "发车前检查游戏主界面 · 当前 Windows 会话缺少 OCR 语言包" => Reason("ocr-unavailable")!,
+            _ when error is OperationCanceledException => "检查期间任务授权或会话状态已变化",
+            _ => Reason(ErrorCode(error)) ?? "执行器未能完成检查"
+        };
+    }
+
     internal static string? Reason(string code) => code switch
     {
         "bettergi-running" => "本会话仍在运行 BetterGI",
+        "window-unverified" => "未找到本会话唯一可验证的原神窗口",
+        "window-minimized" => "原神窗口仍处于最小化状态，未能还原",
+        "window-background" => "原神窗口未能进入前台",
+        "window-focus-lost" => "检查期间原神窗口失去焦点或已关闭",
+        "window-geometry" => "原神窗口尺寸不稳定或不是 16:9",
+        "frame-timeout" => "等待原神窗口画面超时",
+        "loading-timeout" => "原神黑屏或加载超时，未确认主界面",
+        "ocr-unavailable" => "当前 Windows 会话缺少 OCR 语言包",
         "game-missing" => "请打开原神或绑定原神位置",
         "game-path-invalid" => "已绑定的原神位置不可用",
         "busy" => "执行器不可用或本会话已有任务",

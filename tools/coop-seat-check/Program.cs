@@ -221,6 +221,18 @@ public sealed partial class GameAutomation
     {
         var type = Assembly.LoadFrom(Path.GetFullPath(assemblyPath))
             .GetType("SoulLink.Plugins.CoopDogfood.CoopLaunchSettings", true)!;
+        // Exercise the real module's reason reader across the separately compiled plugin boundary.
+        var read = type.Assembly.GetType("SoulLink.CoopSeat.ExecutionDiagnostics", true)!
+            .GetMethod("ProbeFailure", BindingFlags.Static | BindingFlags.NonPublic);
+        if (read != null)
+        {
+            const string legacy = "发车前检查游戏主界面 · 绑定的原神窗口已关闭或不在前台";
+            var failure = new WorkerFailure(legacy, "window-minimized");
+            Check((string?)read.Invoke(null, [failure, false]) == ExecutionDiagnostics.Reason("window-minimized"));
+            Check(((string?)read.Invoke(null, [new WorkerFailure(legacy), false]))?.Contains("前台") == true);
+            Check(!new WorkerFailure(legacy, "unreviewed").Data.Contains(ExecutionDiagnostics.ProbeFailureKey));
+            Console.WriteLine("World preflight failure handoff and legacy worker fallback passed.");
+        }
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
         var root = Directory.CreateTempSubdirectory("queue-");
         var dir = root.CreateSubdirectory("coop-wait-room");

@@ -189,7 +189,7 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
             if (!result.Started) attempt.Failed = true;
             departures[ride.Seat] = attempt;
         }
-        launchSettings.Report(ride.AccountId, ride.Ride, !result.Started ? "发车未完成，请查看本车日志" :
+        launchSettings.Report(ride.AccountId, ride.Ride, !result.Started ? attempt.PreflightFailure ?? "发车未完成，请查看本车日志" :
             attempt.Receipt != null ? "已核实 BetterGI 进程，等待配置组任务启动" : "发车时已确认 BetterGI 启动");
         string session = result.SessionId?.ToString(CultureInfo.InvariantCulture) ?? "unresolved";
         string received = ride.AssignmentDelayMs?.ToString(CultureInfo.InvariantCulture) ?? "unknown";
@@ -198,7 +198,7 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
             $" phase={result.Phase} assignment_ms={received} total_ms={result.TotalMs} stop_ms={result.StopMs} write_ms={result.WriteMs} dispatch_wait_ms={result.DispatchWaitMs} launch_ms={result.LaunchMs}{error}");
         if (!result.Started)
             CoopModuleActivity.Write(ride.AccountId, ride.Seat, "发车准备", "失败",
-                $"{result.Reason}（{reference}）", result.SessionId);
+                $"{attempt.PreflightFailure ?? result.Reason}（{reference}）", result.SessionId);
         else if (result.Phase == "foreground_unconfirmed")
             Log("已核实 BetterGI 进程，前台未确认，继续跟踪本车配置组", result.SessionId);
         else

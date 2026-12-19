@@ -13,6 +13,79 @@ if (Enumerable.Range(0, 20).Count(_ => blocked.MayAttempt(2, false, false, true)
     throw new InvalidDataException("Unbounded foreground requests.");
 Console.WriteLine("PASS startup restore, foreground, owner, user input and retry bounds.");
 
+// Simulate window state changes without querying a real desktop or starting a game.
+var events = new List<string>();
+GameWindow.StartupActivation? activation = null;
+int bindings = 0;
+var ready = await WorldPreflight.BindAsync(policy =>
+{
+    activation ??= policy;
+    if (activation != policy) throw new InvalidDataException("Activation budget was reset.");
+    return ++bindings switch
+    {
+        1 => throw new NavigationFailure("minimized") { ReasonCode = "window-minimized" },
+        2 => throw new NavigationFailure("background") { ReasonCode = "window-focus-lost" },
+        _ => "ready"
+    };
+}, () => true, events.Add, default);
+if (ready != "ready" || bindings != 3 || !events.SequenceEqual(["正在还原原神窗口", "等待原神前台窗口"]))
+    throw new InvalidDataException("Restore and activation did not finish before the probe.");
+if (await WorldPreflight.ProbeAsync(() => true, () => false, events.Add, default) != "absent")
+    throw new InvalidDataException("A missing game must be left to BetterGI.");
+bindings = 0;
+try
+{
+    await WorldPreflight.BindAsync<bool>(_ =>
+    {
+        bindings++;
+        throw new NavigationFailure("background") { ReasonCode = "window-focus-lost" };
+    }, () => true, events.Add, default);
+    throw new InvalidDataException("Background window accepted.");
+}
+catch (NavigationFailure error) when (error.ReasonCode == "window-background" && bindings == 7) { }
+bindings = 0;
+try
+{
+    await WorldPreflight.BindAsync<bool>(_ => { bindings++; throw new WindowBindingFailure(); },
+        () => bindings == 0, events.Add, default);
+    throw new InvalidDataException("Binding continued after BetterGI restarted.");
+}
+catch (NavigationFailure error) when (error.ReasonCode == "bettergi-running" && bindings == 1) { }
+using (var stop = new CancellationTokenSource())
+{
+    try
+    {
+        await WorldPreflight.BindAsync<bool>(_ => throw new WindowBindingFailure(),
+            () => true, _ => stop.Cancel(), stop.Token);
+        throw new InvalidDataException("Cancelled window probe continued.");
+    }
+    catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+}
+using (var frame = new Mat(108, 192, MatType.CV_8UC3, Scalar.Black))
+{
+    if (!WorldPreflight.IsBlack(frame)) throw new InvalidDataException("Black transition frame not detected.");
+    frame.SetTo(Scalar.White);
+    if (WorldPreflight.IsBlack(frame)) throw new InvalidDataException("Normal frame classified as black.");
+}
+foreach (string code in new[] { "window-unverified", "window-minimized", "window-background", "window-focus-lost",
+    "bettergi-running", "window-geometry", "capture-failed", "frame-timeout", "loading-timeout", "ocr-unavailable" })
+{
+    var failure = new Exception();
+    failure.Data[ExecutionDiagnostics.ProbeFailureKey] = code;
+    if (ExecutionDiagnostics.ProbeFailure(failure, false) != ExecutionDiagnostics.Reason(code))
+        throw new InvalidDataException("Lost preflight reason: " + code);
+}
+var legacyError = new Exception();
+legacyError.Data["SoulLink.GameAutomation.UserMessage"] = "发车前检查游戏主界面 · 绑定的原神窗口已关闭或不在前台";
+if (!ExecutionDiagnostics.ProbeFailure(legacyError, false).Contains("前台") ||
+    !ExecutionDiagnostics.ProbeFailure(legacyError, true).Contains("超时"))
+    throw new InvalidDataException("Missing legacy or timeout detail.");
+legacyError.Data[ExecutionDiagnostics.ProbeFailureKey] = "unreviewed";
+legacyError.Data["SoulLink.GameAutomation.UserMessage"] = "unreviewed";
+if (ExecutionDiagnostics.ProbeFailure(legacyError, false).Contains("unreviewed"))
+    throw new InvalidDataException("Untrusted diagnostic text leaked.");
+Console.WriteLine("PASS world probe restore, focus, timeout, absent, cancellation, BetterGI, black frames and reason compatibility.");
+
 // Execute the co-op module's embedded resource in the worker's real V8 runtime.
 // The simulated clock and UI never access a game, account, network or desktop.
 using (var region = new Mat(55, 475, MatType.CV_8UC1, Scalar.All(215)))

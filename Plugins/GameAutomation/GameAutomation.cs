@@ -352,7 +352,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                         case "error":
                             if (signal.Value.Length > 80 || signal.Value.Any(char.IsControl)) throw new InvalidDataException();
                             if (signal.Value == "本会话已有游戏任务") activity.WorkerDiagnostic("failure:busy");
-                            throw new WorkerFailure(signal.Value);
+                            throw new WorkerFailure(signal.Value, job.IsWorldProbe ? activity.ErrorCode : null);
                         default: throw new InvalidDataException();
                     }
                 }
@@ -404,8 +404,10 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
 
     private sealed class WorkerFailure : Exception
     {
-        internal WorkerFailure(string message) : base(message)
+        internal WorkerFailure(string message, string? probeCode = null) : base(message)
         {
+            if (probeCode != null && ExecutionDiagnostics.Reason(probeCode) != null)
+                Data[ExecutionDiagnostics.ProbeFailureKey] = probeCode;
             var parts = message.Split(" · ");
             var node = Array.FindIndex(parts, p => p.StartsWith("节点 ", StringComparison.Ordinal));
             var technical = parts[^1].EndsWith("Exception", StringComparison.Ordinal);

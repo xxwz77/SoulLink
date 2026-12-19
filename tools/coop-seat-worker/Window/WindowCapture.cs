@@ -11,6 +11,8 @@ using WinRT;
 
 namespace SoulLink.CoopSeat;
 
+internal sealed class WindowGeometryFailure(string detail) : InvalidOperationException(detail);
+
 internal sealed class WindowCaptureFailure : InvalidOperationException
 {
     public WindowCaptureFailure(string stage, Exception? cause = null, bool retryable = true) : base(stage, cause)
@@ -195,7 +197,7 @@ internal sealed class WindowCapture : IDisposable
                 {
                     ObjectDisposedException.ThrowIf(_disposed, this);
                     if (_frameFailure is not null) throw _frameFailure;
-                    if (_closed) throw new InvalidOperationException("原神捕获窗口已关闭或捕获会话已失效。");
+                    if (_closed) throw new WindowCaptureFailure("原神捕获窗口已关闭或捕获会话已失效。");
                     frame = _latest;
                     received = _received;
                     _latest = null;
@@ -245,7 +247,7 @@ internal sealed class WindowCapture : IDisposable
         using var source = GetTexture(frame.Surface);
         var desc = source.Description;
         if (crop.Right > desc.Width || crop.Bottom > desc.Height)
-            throw new InvalidOperationException("原神窗口尺寸在截图时发生了变化。");
+            throw new WindowGeometryFailure("原神窗口尺寸在截图时发生了变化。");
 
         if (_staging is null || _staging.Description.Width != desc.Width || _staging.Description.Height != desc.Height)
         {

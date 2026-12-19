@@ -8,6 +8,7 @@ internal sealed class NavigationFailure(string detail, bool stuck = false) : Inv
 {
     internal bool Stuck { get; } = stuck;
     internal bool WorldTimeout { get; init; }
+    internal string? ReasonCode { get; init; }
 }
 
 internal sealed partial class SeatNavigation : IDisposable

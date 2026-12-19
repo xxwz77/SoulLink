@@ -24,6 +24,14 @@ internal sealed partial class CoopRideRules
         internal bool Current() => current();
         internal FlowBgiRunReceipt? Receipt { get; private set; }
         internal bool Failed;
+        internal string? PreflightFailure { get; private set; }
+
+        private InvalidOperationException StopPreflight(string detail, Exception? error = null)
+        {
+            PreflightFailure = $"主界面预检失败 · {detail}";
+            Log(PreflightFailure);
+            return new InvalidOperationException(PreflightFailure, error);
+        }
         private int session;
         private string owner = "";
         private DateTimeOffset requested;
@@ -73,8 +81,7 @@ internal sealed partial class CoopRideRules
             }
             catch (Exception error) when (!ct.IsCancellationRequested)
             {
-                Log("主界面预检未完成，已停止发车");
-                throw new InvalidOperationException("主界面预检未完成。", error);
+                throw StopPreflight(ExecutionDiagnostics.ProbeFailure(error, deadline.IsCancellationRequested), error);
             }
             if (!Allowed()) throw new OperationCanceledException();
             switch (outcome)
@@ -93,8 +100,13 @@ internal sealed partial class CoopRideRules
                     Log("菜单未能关闭，将按设置重启原神");
                     break;
                 default:
-                    Log(outcome == "manual" ? "需要手动处理游戏界面，已停止发车" : "未能确认主界面，已停止发车");
-                    throw new InvalidOperationException("未确认游戏就绪。");
+                    throw StopPreflight(outcome switch
+                    {
+                        "manual" => "需要手动处理当前游戏界面",
+                        "menu-timeout" => "菜单未能关闭，未启用超时重启",
+                        "unconfirmed" => "等待游戏主界面超时",
+                        _ => "未收到执行器的主界面检查结果"
+                    });
             }
             // Pin the exact game observed before the probe. A newly opened process is never a restart target.
             if (game == null || game.HasExited || !Allowed()) throw new InvalidOperationException("原神实例已变化。");
