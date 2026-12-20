@@ -43,6 +43,7 @@ namespace SoulLink.Views
         public RemoteAdminPage()
         {
             InitializeComponent();
+            InitializeSections();
             // ★ 3.1.11：按钮被挡住时用户点了，就把原因写到提示行（并让提示行闪一下）。
             //   以前是 IsEnabled=false，点击被 WPF 直接吞掉，用户只看到"点了没反应"。
             BtnCreateUser.BlockedFeedback = ShowNewUserHint;
@@ -78,7 +79,12 @@ namespace SoulLink.Views
                 var line = DateTime.Now.ToString("HH:mm:ss") + "  " + msg;
                 LogText.Text += (LogText.Text.Length == 0 ? "" : Environment.NewLine) + line;
                 OperationsPanel.Header = $"操作日志 · {++_operationCount:N0} 条";
-                if (isError) OperationsPanel.IsExpanded = true;
+                if (isError)
+                {
+                    OperationsPanel.IsExpanded = true;
+                    LogsTab.SetResourceReference(ForegroundProperty, "RoseBrush");
+                    LogsTab.ToolTip = line;
+                }
                 LogScroll.ScrollToEnd();
                 if (component != null)
                     ApplicationLog.Write(component, msg);
@@ -93,6 +99,7 @@ namespace SoulLink.Views
             LogText.Text = "";
             _operationCount = 0;
             OperationsPanel.Header = "操作日志";
+            ClearLogAlert();
         }
 
         private void BtnShowNewUser_Click(object sender, RoutedEventArgs e)
@@ -124,6 +131,7 @@ namespace SoulLink.Views
                     : WrapDirBox.Text;
                 RefreshWrapStatus();
                 await RefreshSessionDetailsAsync(cards);
+                UpdateVisibleRows();
             }
             catch (Exception ex)
             {
@@ -169,7 +177,13 @@ namespace SoulLink.Views
 
         private async void BtnRefresh_Click(object sender, RoutedEventArgs e)
         {
-            try { await ReloadAsync(); Log("已刷新"); }
+            try
+            {
+                if (SessionsTab.IsChecked == true || ProfilesTab.IsChecked == true)
+                    await AccountStateCenter.ForceRefreshAsync(App.Config);
+                await ReloadAsync();
+                Log("已刷新");
+            }
             catch (Exception ex) { Log("刷新失败：" + ex.Message, true); }
         }
 
@@ -196,6 +210,8 @@ namespace SoulLink.Views
             }
 
             OtherUsersPanel.Visibility = OtherUserList.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
+            OthersSection.Visibility = UsersTab.IsChecked == true ? OtherUsersPanel.Visibility : Visibility.Collapsed;
+            AccountsHeading.Text = $"本机 Windows 账户 · {UserList.Children.Count:N0}";
             OtherUsersPanel.Header = $"其他 Windows 账户 · {OtherUserList.Children.Count:N0} 个";
             if (!hadOtherUsers && OtherUserList.Children.Count > 0)
                 OtherUsersPanel.IsExpanded = cards.Count == 0;
@@ -235,43 +251,27 @@ namespace SoulLink.Views
         private UIElement BuildUserCard(LocalUserInfo user, Account[] profiles, List<WindowsSessionCard> cards)
         {
             var account = profiles.FirstOrDefault();
-            var content = new StackPanel();
-            var heading = new Grid();
-            heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            heading.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            heading.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            var userName = new StringInfo(user.Name);
-            string initials = userName.LengthInTextElements == 0 ? "—"
-                : userName.SubstringByTextElements(0, Math.Min(2, userName.LengthInTextElements)).ToUpperInvariant();
-            var badgeText = CardText(initials, 12, "DesktopAccent", FontWeights.Bold);
-            badgeText.HorizontalAlignment = HorizontalAlignment.Center;
-            badgeText.VerticalAlignment = VerticalAlignment.Center;
-            var badge = new Border { Child = badgeText, Width = 36, Height = 36, CornerRadius = new CornerRadius(10),
-                Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Top };
-            badge.SetResourceReference(Border.BackgroundProperty, "DesktopSelection");
-            heading.Children.Add(badge);
-
-            var titleGroup = new StackPanel { Margin = new Thickness(0, 0, 10, 0) };
+            var heading = CreateRow(user.Name, account?.Caption, out var info, out var actions);
             string title = account == null || string.IsNullOrWhiteSpace(account.Caption) ? user.Name : account.Caption;
-            var name = CardText(title, 14, "TextPrimary", FontWeights.Bold);
-            name.ToolTip = title;
-            titleGroup.Children.Add(name);
-            string? history = account == null ? null : IsLocalWindowsName(account.UserName, user.Name)
-                ? "正在读取今日运行记录…" : "运行数据未关联";
-            var summary = CardText(AccountSubtitle(user, title, history), 11, "TextSecondary");
-            summary.Margin = new Thickness(0, 3, 0, 0);
-            titleGroup.Children.Add(summary);
-            var policy = CardText(WindowsAccountPolicy(user), 11, "TextSecondary");
-            policy.Margin = new Thickness(0, 3, 0, 0);
-            policy.ToolTip = policy.Text;
-            titleGroup.Children.Add(policy);
-            Grid.SetColumn(titleGroup, 1);
-            heading.Children.Add(titleGroup);
-
-            var actions = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Top };
-            if (account != null)
+            if (account == null) AddRowDetail(info, WindowsAccountPolicy(user));
+            else
             {
+                string history = IsLocalWindowsName(account.UserName, user.Name) ? "正在读取今日运行记录…" : "运行数据未关联";
+                var state = new WrapPanel();
+                var session = AddSessionField(state, "", true);
+                var delivery = AddSessionField(state, "代理投送 · ", true);
+                info.Children.Add(state);
+                AddRowDetail(info, WindowsAccountPolicy(user));
+                var metrics = new WrapPanel();
+                var group = AddSessionField(metrics, "配置组 · ");
+                var pickups = AddSessionField(metrics, "拾取次数 · ");
+                info.Children.Add(metrics);
+                var summary = AddRowDetail(info, AccountSubtitle(user, title, history));
+                summary.Visibility = Visibility.Collapsed;
+                metrics.SetBinding(ToolTipProperty, new System.Windows.Data.Binding("Text") { Source = summary });
+                heading.MinHeight = 100;
+                cards.Add(new WindowsSessionCard(user, account, summary, session, delivery, group, pickups));
+
                 var settings = CardButton("RDP 设置", "打开该账号的 RDP 设置");
                 if (profiles.Length == 1)
                     settings.Click += (_, _) => OpenRdpSettings(user, account.Id);
@@ -288,34 +288,11 @@ namespace SoulLink.Views
                     settings.Click += (_, _) => OpenCardMenu(settings);
                 }
                 actions.Children.Add(settings);
+                AddOpenAction(actions, profiles);
             }
             if (!IsReadOnly(user))
                 actions.Children.Add(BuildUserActions(user));
-            Grid.SetColumn(actions, 2);
-            heading.Children.Add(actions);
-            content.Children.Add(heading);
-
-            if (account != null)
-            {
-                var detail = new Grid();
-                detail.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                detail.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-                detail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                detail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-                var session = AddSessionField(detail, 0, 0, "Windows 会话");
-                var delivery = AddSessionField(detail, 0, 1, "代理投送");
-                var group = AddSessionField(detail, 1, 0, "配置组");
-                var pickups = AddSessionField(detail, 1, 1, "拾取次数");
-                var inner = new Border { Child = detail, CornerRadius = new CornerRadius(13),
-                    Padding = new Thickness(14, 10, 14, 3), Margin = new Thickness(0, 11, 0, 0) };
-                inner.SetResourceReference(Border.BackgroundProperty, "GlassFillStrong");
-                content.Children.Add(inner);
-                cards.Add(new WindowsSessionCard(user, account, summary, session, delivery, group, pickups));
-            }
-
-            var card = new Border { Child = content, Padding = new Thickness(0, 11, 0, 13), BorderThickness = new Thickness(0, 1, 0, 0) };
-            card.SetResourceReference(Border.BorderBrushProperty, "StrokeSoft");
-            return card;
+            return heading;
         }
 
         private static TextBlock CardText(string text, double size, string color, FontWeight? weight = null)
@@ -326,16 +303,16 @@ namespace SoulLink.Views
             return result;
         }
 
-        private static TextBlock AddSessionField(Grid grid, int row, int column, string heading)
+        private static TextBlock AddSessionField(WrapPanel line, string heading, bool prominent = false)
         {
-            var field = new StackPanel { Margin = new Thickness(0, 0, column == 0 ? 12 : 0, 9) };
-            field.Children.Add(CardText(heading, 11, "TextSecondary"));
-            var value = CardText("未采集", 12, "TextPrimary", FontWeights.SemiBold);
-            value.Margin = new Thickness(0, 3, 0, 0);
+            var field = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 2, 12, 1) };
+            if (heading.Length != 0) field.Children.Add(CardText(heading, prominent ? 13 : 12, prominent ? "TextPrimary" : "TextSecondary"));
+            var value = CardText("未采集", prominent ? 13 : 12, prominent ? "TextPrimary" : "TextSecondary",
+                prominent ? FontWeights.SemiBold : FontWeights.Normal);
+            value.MaxWidth = 185;
+            value.SetBinding(ToolTipProperty, new System.Windows.Data.Binding("Text") { Source = value });
             field.Children.Add(value);
-            Grid.SetRow(field, row);
-            Grid.SetColumn(field, column);
-            grid.Children.Add(field);
+            line.Children.Add(field);
             return value;
         }
 
@@ -356,8 +333,8 @@ namespace SoulLink.Views
 
         private Button CardButton(string text, string name)
         {
-            var button = new Button { Content = text, ToolTip = name, FontSize = 12,
-                Padding = new Thickness(10, 5, 10, 5), Margin = new Thickness(5, 0, 0, 0) };
+            var button = new Button { Content = text, ToolTip = name, FontSize = 13,
+                Padding = new Thickness(12, 8, 12, 8), Margin = new Thickness(9, 0, 0, 0) };
             button.SetResourceReference(StyleProperty, "DesktopButton");
             AutomationProperties.SetName(button, name);
             return button;
@@ -373,7 +350,7 @@ namespace SoulLink.Views
             menu.Items.Add(new Separator());
             menu.Items.Add(UserAction("删除账户", () => DeleteUserAsync(user), danger: true));
 
-            var button = CardButton("⋯", $"{user.Name} 的账户操作");
+            var button = CardButton("账户操作", $"{user.Name} 的账户操作");
             button.ContextMenu = menu;
             button.Click += (_, _) => OpenCardMenu(button);
             return button;

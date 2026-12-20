@@ -27,10 +27,10 @@ public partial class MainWindow
         var frame = new Border
         {
             Padding = new Thickness(5),
-            CornerRadius = new CornerRadius(12),
             BorderThickness = new Thickness(1),
             Child = _sidebarSubmenuItems,
         };
+        frame.SetResourceReference(Border.CornerRadiusProperty, "DesktopMenuRadius");
         frame.SetResourceReference(Border.BackgroundProperty, "PopupBackground");
         frame.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
         _sidebarSubmenu.Child = frame;
@@ -188,7 +188,7 @@ public partial class MainWindow
                 new SidebarTab("用户配置", NavigateToRdpUserConfiguration),
                 new SidebarTab("RDP 设置", () => NavigateTo("rdp-settings"))
             },
-            "update" => FromTabStrip<Button>(UpdateTabs, tab => NavigateTo((string)tab.Tag)),
+            "update" => FromTabStrip<Button>(UpdateTabs, OpenUpdateTab),
             "sessions" => FromTabStrip<ToggleButton>(LobbyView.LobbyTabs, tab =>
             {
                 NavigateTo("sessions");

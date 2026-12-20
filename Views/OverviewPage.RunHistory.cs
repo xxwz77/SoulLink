@@ -52,17 +52,47 @@ public partial class OverviewPage
     private bool _rawLogHasMore;
     private BgiLogLevel _historyRenderedLevels = BgiLogLevel.All;
 
-    private sealed record OverviewHistoryRow(DesktopRunHistory.Entry Entry, string Owner)
+    private sealed record OverviewHistoryRow(string AccountId, string Owner, string Caption,
+        DesktopRunHistory.Entry? Entry, BgiLogCenter.CurrentGroupLog? Live)
     {
-        public string StartTime => Entry.StartTime;
-        public string Caption => Entry.Caption;
-        public string Group => Entry.Group;
-        public string Status => Entry.Status;
-        public string State => Entry.Run.State;
-        public string AccessibleName => $"{Owner} · {Entry.AccessibleName}";
+        public string StartTime => Entry?.StartTime ?? (Live!.StartedAt == DateTime.MinValue ? "—" : Live.StartedAt.ToString("HH:mm:ss"));
+        public string Group => Live?.Name ?? Entry!.Group;
+        public string Status => Live?.State switch
+        {
+            "Paused" => "已暂停",
+            "Stopping" => "正在停止",
+            "Running" => "运行中",
+            _ => Entry!.Status
+        };
+        public string State => Live?.State ?? Entry!.Run.State;
+        public string AccessibleName => $"{Owner} · {StartTime}，{Caption}，{Group}，{Status}";
     }
 
-    private sealed record OverviewLogEvent(long Timestamp, string Kind, string Message, string Tone, string Detail = "",
+    // Preserve the stored history. A reconnect can report an active group before the next database read.
+    private OverviewHistoryRow[] DisplayRuns(Account[] accounts, Account? selected, DesktopRunHistory.Entry[] rows)
+    {
+        var owners = accounts.DistinctBy(account => account.Id).ToDictionary(a => a.Id, StringComparer.Ordinal);
+        var live = _observedGroups.Where(pair => _historyDay == DateTime.Today && pair.Group != null &&
+                owners.ContainsKey(pair.Id) && (selected == null || selected.Id == pair.Id))
+            .ToDictionary(pair => pair.Id, pair => pair.Group!, StringComparer.Ordinal);
+        var active = new List<OverviewHistoryRow>();
+        var history = new List<OverviewHistoryRow>(rows.Length);
+        foreach (var row in rows)
+        {
+            string owner = owners.TryGetValue(row.AccountId, out var account) ? AccountShortName(account) : row.Caption;
+            if (live.TryGetValue(row.AccountId, out var current) && current.MatchesActiveRecord(row.Run))
+            {
+                active.Add(new(row.AccountId, owner, row.Caption, row, current));
+                live.Remove(row.AccountId);
+            }
+            else history.Add(new(row.AccountId, owner, row.Caption, row, null));
+        }
+        foreach (var (id, current) in live)
+            active.Add(new(id, AccountShortName(owners[id]), owners[id].Caption, null, current));
+        return [.. active.OrderByDescending(row => row.Live!.StartedAt), .. history];
+    }
+
+    internal sealed record OverviewLogEvent(long Timestamp, string Kind, string Message, string Tone, string Detail = "",
         RouteRecord? Route = null, BgiLogLevel Level = BgiLogLevel.Information)
     {
         public string Time => DesktopRunHistory.At(Timestamp).ToString("HH:mm:ss");
@@ -181,43 +211,44 @@ public partial class OverviewPage
         RollupButton.IsEnabled = accounts.Length > 0;
         AutomationProperties.SetName(RollupButton, selected == null ? period + "，全部会话，查看单个账号" : period + "，返回全部会话");
         RollupPicks.Text = _historyLoaded ? rows.Sum(row => (long)row.Picks).ToString("N0") : "—";
+        if (IncomeMode.IsChecked == true)
+        {
+            var counts = rows.GroupBy(row => row.AccountId).ToDictionary(group => group.Key, group => group.Sum(row => (long)row.Picks));
+            var picks = accounts.Where(account => counts.ContainsKey(account.Id))
+                .Select(account => new IncomePickLine(DescribeAccount(account), $"{counts[account.Id]:N0} 次")).ToArray();
+            ShowRows(IncomePickRows, picks);
+            IncomePicksTitle.Text = _historyDay == DateTime.Today ? "拾取次数" : $"拾取次数 · {_historyDay:yyyy-MM-dd}";
+            IncomePicksEmpty.Visibility = picks.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+            IncomePicksEmpty.Text = _historyLoaded ? "暂无拾取记录" : "正在读取运行记录…";
+        }
         RollupKinds.Text = _pickedItems == null ? "—" : accounts.Where(account => selected == null || account.Id == selected.Id)
             .SelectMany(account => _pickedItems.TryGetValue(account.Id, out var items) ? items.Keys.AsEnumerable() : Enumerable.Empty<string>()).Distinct(StringComparer.Ordinal).Count().ToString("N0");
-        RollupRuns.Text = _historyLoaded ? rows.Length.ToString("N0") : "—";
+        var displayRows = DisplayRuns(accounts, selected, rows);
+        RollupRuns.Text = _historyLoaded ? displayRows.Length.ToString("N0") : "—";
         RollupCompleted.Text = _historyLoaded ? rows.Count(row => row.Run.State == "Finished").ToString("N0") : "—";
         HistoryEmpty.Text = _historyLoaded ? "暂无运行记录" : "正在读取运行记录…";
-        HistoryEmpty.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        HistoryEmpty.Visibility = displayRows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         OverviewGroupHeading.Text = _historyDay == DateTime.Today ? "当前配置组" : "最近配置组";
-        var owners = accounts.DistinctBy(account => account.Id)
-            .ToDictionary(account => account.Id, AccountShortName, StringComparer.Ordinal);
-        var displayRows = rows.Select(row => new OverviewHistoryRow(row, owners.GetValueOrDefault(row.AccountId) ?? row.Caption)).ToArray();
-        // Only follow a current run identified by the data center. A manual selection stays pinned.
-        if (!_logHidden && !_manualHistorySelection && _historyDay == DateTime.Today && FollowLog.IsChecked == true)
-        {
-            foreach (var row in rows)
-            {
-                if (row.Run.State != "Running" ||
-                    BgiLogCenter.OverviewGroupLog(AccountStateCenter.Get(row.AccountId)) is not { } active ||
-                    !active.IsRecord(row.Run)) continue;
-                if (_liveLogAccountId != row.AccountId || _liveGroup?.IsRecord(row.Run) != true)
-                    SetLiveSelection(row.AccountId, active);
-                break;
-            }
-        }
+        MonitorGroupHeading.Text = "BetterGI / " + OverviewGroupHeading.Text;
+        if (!_logHidden && !_manualHistorySelection && FollowLog.IsChecked == true &&
+            displayRows.FirstOrDefault(row => row.Live != null) is { Live: { } active } current &&
+            (_liveLogAccountId != current.AccountId || _liveGroup != active))
+            SetLiveSelection(current.AccountId, active);
         _syncingHistory = true;
         try
         {
             ShowRows(HistoryList, displayRows);
             var currentRows = (OverviewHistoryRow[])HistoryList.ItemsSource;
-            HistoryList.SelectedItem = currentRows.FirstOrDefault(row => _historySelection != null &&
-                row.Entry.AccountId == _historySelection.AccountId && row.Entry.Run.RunId == _historySelection.Run.RunId ||
-                _liveLogAccountId == row.Entry.AccountId && row.State == "Running" && _liveGroup?.IsRecord(row.Entry.Run) == true);
+            HistoryList.SelectedItem = currentRows.FirstOrDefault(row =>
+                (_historySelection != null && row.AccountId == _historySelection.AccountId &&
+                    row.Entry?.Run.RunId == _historySelection.Run.RunId) ||
+                (_liveLogAccountId == row.AccountId && row.Live != null && row.Live == _liveGroup));
         }
         finally { _syncingHistory = false; }
         if (_liveLogAccountId != null) RefreshLiveLog();
         else if (_historySelection == null && !_logHidden)
         {
-            if (rows.FirstOrDefault() is { } first)
+            if (displayRows.FirstOrDefault() is { } first)
             {
                 if (HistoryList.Items.Count > 0)
                 {
@@ -225,7 +256,12 @@ public partial class OverviewPage
                     try { HistoryList.SelectedIndex = 0; }
                     finally { _syncingHistory = false; }
                 }
-                SelectRunLog(first);
+                if (first.Live is { } live)
+                {
+                    SetLiveSelection(first.AccountId, live);
+                    RefreshLiveLog();
+                }
+                else SelectRunLog(first.Entry!);
             }
             else
             {
@@ -311,14 +347,15 @@ public partial class OverviewPage
     private void HistoryList_SelectionChanged(object sender, SelectionChangedEventArgs e)
     {
         if (_syncingHistory || e.Source != HistoryList || HistoryList.SelectedItem is not OverviewHistoryRow row) return;
-        SelectRunLog(row.Entry);
+        if (row.Live is { } live) SelectLiveLog(row.AccountId, live);
+        else SelectRunLog(row.Entry!);
         _manualHistorySelection = true;
     }
 
     private void SelectRunLog(DesktopRunHistory.Entry row)
     {
         var current = _historyDay == DateTime.Today ? BgiLogCenter.OverviewGroupLog(AccountStateCenter.Get(row.AccountId)) : null;
-        if (row.Run.State == "Running" && current?.IsRecord(row.Run) == true)
+        if (current?.MatchesActiveRecord(row.Run) == true)
         {
             SelectLiveLog(row.AccountId, current);
             return;
@@ -350,7 +387,9 @@ public partial class OverviewPage
             return;
         }
         UpdateLogMode();
-        if (_showRawLog && StructuredLogList.SelectedIndex is var index && index >= 0 && index < _liveRawRanges.Length)
+        if (_showRawLog && StructuredLogList.SelectedItem is OverviewLogEvent selectedEvent &&
+            Array.FindIndex(_scopeEvents, entry => ReferenceEquals(entry, selectedEvent)) is var index &&
+            index >= 0 && index < _liveRawRanges.Length)
         {
             _logScroll?.Abort();
             _logScroll = null;
@@ -399,7 +438,28 @@ public partial class OverviewPage
 
     private void SetStructuredLog(OverviewLogEvent[] entries, string message)
     {
-        ShowRows(StructuredLogList, entries);
+        _scopeEvents = entries;
+        _scopeMessage = message;
+        ShowScopeEvents();
+    }
+
+    private OverviewLogEvent[] _scopeEvents = [];
+    private string _scopeMessage = "";
+
+    private void LogScope_Checked(object sender, RoutedEventArgs e)
+    {
+        if (_ready) ShowScopeEvents();
+    }
+
+    private void ShowScopeEvents()
+    {
+        // Filter data-center events only. Keep the original array aligned with raw log ranges.
+        var entries = LogProblems.IsChecked == true
+            ? _scopeEvents.Where(entry => entry.Tone is "Failed" or "Critical" or "Warning").ToArray()
+            : LogCompleted.IsChecked == true
+                ? _scopeEvents.Where(entry => entry.Tone == "Completed").ToArray() : _scopeEvents;
+        StructuredLogList.ItemsSource = entries;
+        var message = entries.Length == 0 && _scopeEvents.Length > 0 ? "当前记录中没有符合条件的事件。" : _scopeMessage;
         LogDetailMessage.Text = message;
         LogDetailMessage.Visibility = !_showRawLog && message.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
     }
@@ -518,7 +578,7 @@ public partial class OverviewPage
         }
     }
 
-    private static async Task<OverviewLogEvent[]> ReadHistoryEventsAsync(DesktopRunHistory.Entry entry, CancellationToken token)
+    internal static async Task<OverviewLogEvent[]> ReadHistoryEventsAsync(DesktopRunHistory.Entry entry, CancellationToken token)
     {
         var run = entry.Run;
         var routeQuery = RunRecordStore.QueryRoutesAsync(run.RunId, token);

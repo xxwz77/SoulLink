@@ -261,19 +261,23 @@ internal sealed partial class CoopRideRules
         bool Current() => !stopping && !ct.IsCancellationRequested && seat.IsCurrent &&
             ReferenceEquals(Engine, engine) && ledger.ReadPresenceRide(selection)?.Execution == ride.Execution &&
             ledger.ReadDueGuestRelease(selection, seat.RideId)?.EventId == receipt.EventId;
+        // Pin the original game before awaiting LeaveHost. A replacement started during exit is never a target.
+        using var close = CoopPausedGuestClose.Capture(access, selection, ride, launchSettings, Current);
         try
         {
             using var activity = CoopExecutorActivity.Observe(engine, ride.LocalAccountId, seat.SeatId, CoopExecutorActivity.Guest, releasing: true);
             await engine.ExecuteAsync(ride.LocalAccountId, PotRoutes.LeaveHost, ride.HostUid,
                 _ => { }, Current, ct).ConfigureAwait(false);
-            LogRelease(seat, "已确认离开原车，准备复排");
-            return Current();
         }
         catch (Exception) when (!ct.IsCancellationRequested)
         {
             LogRelease(seat, "未能确认退出原车，暂缓复排");
             return false;
         }
+        if (!Current()) return false;
+        LogRelease(seat, "已确认离开原车");
+        if (close != null) await close.AfterLeaveAsync(ct).ConfigureAwait(false);
+        return Current();
     }
 
     private async Task ReleaseGuestAsync(Guid ride, Guid seat)

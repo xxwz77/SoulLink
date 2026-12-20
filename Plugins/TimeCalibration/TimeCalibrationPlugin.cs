@@ -135,6 +135,10 @@ public sealed class TimeCalibrationPlugin : ISoulLinkDesktopPlugin
     {
         if (Status is not null && status.State.Revision < Status.State.Revision) return;
         if (Status == status && Error == null) return;
+        if (Status != null && status.State.LastResult is { } result && result != Status.State.LastResult)
+            ApplicationLog.Write(Id, $"operation=sync source={result.Source} automatic={result.Automatic} success={result.Success}");
+        if (Status != null && status.State.SettingsRevision != Status.State.SettingsRevision)
+            ApplicationLog.Write(Id, $"operation=settings result=updated automatic={status.State.Settings.Automatic}");
         Status = status;
         Error = null;
         Changed?.Invoke();
@@ -151,6 +155,7 @@ public sealed class TimeCalibrationPlugin : ISoulLinkDesktopPlugin
         };
         if (Error == message) return;
         Error = message;
+        ApplicationLog.Write(Id, $"operation=calibration result=failed reason={error.GetType().Name}");
         LogBus.Warn("系统时间校准", message);
         Changed?.Invoke();
     }

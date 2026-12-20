@@ -25,6 +25,12 @@ public interface IDesktopLobbyTabs : ISoulLinkDesktopPlugin
 /// <summary>启用时将模块的主视图加入桌面侧栏。</summary>
 public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
 
+/// <summary>独立侧栏页，按声明顺序展示同一作者、同一分类中已启用的模块。名称来自签名发布条目。</summary>
+public interface IDesktopSidebarGroup : IDesktopSidebarModule
+{
+    System.Collections.Generic.IReadOnlyList<string> PageModuleIds { get; }
+}
+
 /// <summary>从已启用的模块取得一次性数据副本。接收方负责按约定的版本校验数据。</summary>
 public interface IDesktopDataSource : ISoulLinkDesktopPlugin
 {

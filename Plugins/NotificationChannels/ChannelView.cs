@@ -39,7 +39,7 @@ internal sealed class ChannelView : ScrollViewer
 #if CHANNEL_BIND
         // WeChat supplies all of these values on scan. Keep the refreshed cursor and token out of editable UI.
         panel.Children.Add(qr);
-        AddButton("扫码绑定微信", BindAsync);
+        AddButton("扫码绑定微信", "bind", BindAsync);
 #else
         var optional = new StackPanel();
         foreach (var field in ChannelProvider.Fields)
@@ -67,12 +67,12 @@ internal sealed class ChannelView : ScrollViewer
             panel.Children.Add(options);
         }
 #if CHANNEL_EDITOR
-        AddButton("选择 Discord 推送目标", EditAsync);
+        AddButton("选择 Discord 推送目标", "choose-target", EditAsync);
 #endif
         if (inputs.Count > 0)
-            AddButton("保存配置", _ => { module.Save(ReadFields()); result.Text = "配置已保存。"; return Task.CompletedTask; });
+            AddButton("保存配置", "save", _ => { module.Save(ReadFields()); result.Text = "配置已保存。"; return Task.CompletedTask; });
 #endif
-        AddButton("发送测试通知", async token =>
+        AddButton("发送测试通知", "test", async token =>
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
             timeout.CancelAfter(TimeSpan.FromSeconds(60));
@@ -103,7 +103,7 @@ internal sealed class ChannelView : ScrollViewer
         return fields;
     }
 
-    private void AddButton(string title, Func<CancellationToken,Task> execute)
+    private void AddButton(string title, string action, Func<CancellationToken,Task> execute)
     {
         var button = new Button { Content = title, Margin = new Thickness(0,12,8,0), Padding = new Thickness(12,5,12,5) };
         button.SetResourceReference(StyleProperty, "GhostButton");
@@ -113,13 +113,27 @@ internal sealed class ChannelView : ScrollViewer
             if (current != null) return;
             (CancellationTokenSource operation, TaskCompletionSource finished) work;
             try { work = module.BeginEditorOperation(); }
-            catch (InvalidOperationException e) { result.Text = e.Message; return; }
+            catch (InvalidOperationException e) { module.Log.Write(action, "unavailable", e); result.Text = e.Message; return; }
             using var operation = work.operation;
             current = operation;
             result.Text = "";
             actions.IsEnabled = false;
-            try { await execute(operation.Token); }
-            catch (Exception error) { if (!operation.IsCancellationRequested) result.Text = NotificationChannel.ErrorText(error); }
+            module.Log.Write(action, "started");
+            try
+            {
+                await execute(operation.Token);
+                module.Log.Write(action, action == "test" ? "submitted" : "completed");
+            }
+            catch (OperationCanceledException error) when (error.CancellationToken == operation.Token)
+            {
+                module.Log.Write(action, "cancelled", error);
+            }
+            catch (Exception error)
+            {
+                module.Log.Write(action, operation.IsCancellationRequested ? "cancelled" :
+                    error is OperationCanceledException ? "timeout" : "failed", error);
+                if (!operation.IsCancellationRequested) result.Text = NotificationChannel.ErrorText(error);
+            }
             finally
             {
                 current = null;
@@ -137,7 +151,7 @@ internal sealed class ChannelView : ScrollViewer
     {
         var fields = ReadFields();
         var edited = await ChannelProvider.EditAsync(module.ContextForEditor(fields), Window.GetWindow(this), token);
-        if (edited == null) return;
+        if (edited == null) throw new OperationCanceledException(token);
         token.ThrowIfCancellationRequested();
         foreach (var (key,value) in edited)
         {

@@ -35,10 +35,8 @@ namespace SoulLink.Views
         public SettingsPage()
         {
             InitializeComponent();
-            // 等默认选项和三个面板都已创建，再响应鼠标、键盘和辅助功能的选择。
-            GeneralTab.Checked += SettingsSection_Checked;
-            AppearanceTab.Checked += SettingsSection_Checked;
-            NetworkTab.Checked += SettingsSection_Checked;
+            foreach (RadioButton tab in SettingsTabs.Children)
+                tab.Checked += SettingsSection_Checked;
             CardTransparencySlider.AddHandler(Thumb.DragStartedEvent,
                 new DragStartedEventHandler((_, _) => _draggingCardTransparency = true));
             CardTransparencySlider.AddHandler(Thumb.DragCompletedEvent,
@@ -55,6 +53,7 @@ namespace SoulLink.Views
                     _draggingGlassFrost = false;
                     SaveGlassFrost();
                 }));
+            AddThemeChoices(ThemeEditions, DesktopPalette.Editions);
             var illustrated = DesktopPalette.Featured;
             foreach (var palette in illustrated.Where(choice => !choice.Dark))
                 ThemeFeaturedHeaders.Children.Add(new TextBlock
@@ -717,11 +716,17 @@ namespace SoulLink.Views
             DeliveryModeCombo.SelectedIndex = (int)mode;
             BrokerPanel.Visibility = mode == AgentDeliveryMode.WindowsService ? Visibility.Visible : Visibility.Collapsed;
             ManualPanel.Visibility = mode == AgentDeliveryMode.Manual ? Visibility.Visible : Visibility.Collapsed;
-            DeliveryModeHint.Text = mode switch
+            DeliveryModeHint.ToolTip = mode switch
             {
                 AgentDeliveryMode.WindowsService => "更新服务和代理后，Windows 服务会在本次登录期间守护本机代理，异常退出时自动恢复。主程序关闭期间暂停远控，重新连接时核验身份。局域网账号仍使用远端配对代理。",
                 AgentDeliveryMode.Manual => "请在目标本机 Windows 会话运行 SoulLink.Agent.exe。局域网账号在远端启动已配对的代理。",
                 _ => "请保持 SoulLink 以管理员身份运行。主程序会通过 SYSTEM 计划任务投送本机代理，掉线后自动重试。退出主程序后停止守护。局域网账号仍使用远端配对代理。",
+            };
+            DeliveryModeHint.Text = mode switch
+            {
+                AgentDeliveryMode.WindowsService => "由常驻服务守护。",
+                AgentDeliveryMode.Manual => "不自动投送。需要在目标会话中启动代理。",
+                _ => "由主程序守护 SYSTEM 计划任务。"
             };
             return mode;
         }
@@ -747,7 +752,7 @@ namespace SoulLink.Views
                     ManualAgentMode.NotifyLocalDeliveryChanged();
                     AgentSync.RequestRecheck("投送方式已切换");
                 }
-                LogBus.Info("投送方式已切换", ((ComboBoxItem)combo.SelectedItem).Content.ToString() ?? "");
+                LogBus.Info("投送方式已切换", ((ListBoxItem)combo.SelectedItem).Content.ToString() ?? "");
             }
             catch (Exception error)
             {
@@ -771,7 +776,7 @@ namespace SoulLink.Views
 
         internal void ShowLanPairing(string accountId)
         {
-            ShowSettingsSection(NetworkTab);
+            ShowSettingsSection(LanTab);
             LanAccount.SelectedItem = (LanAccount.ItemsSource as Account[])?.FirstOrDefault(account => account.Id == accountId);
             ShowLanStatus();
             _ = Dispatcher.InvokeAsync(() =>
@@ -795,13 +800,31 @@ namespace SoulLink.Views
 
         private void ApplySettingsSection(RadioButton tab)
         {
-            GeneralPanel.Visibility = ReferenceEquals(tab, GeneralTab) ? Visibility.Visible : Visibility.Collapsed;
-            AppearancePanel.Visibility = ReferenceEquals(tab, AppearanceTab) ? Visibility.Visible : Visibility.Collapsed;
-            NetworkPanel.Visibility = ReferenceEquals(tab, NetworkTab) ? Visibility.Visible : Visibility.Collapsed;
-            if (ReferenceEquals(tab, NetworkTab)) LoadLanSettings();
+            FrameworkElement selected = tab == StartupTab ? StartupPanel
+                : tab == BindingTab ? BindingPanel
+                : tab == AppearanceTab ? AppearancePanel
+                : tab == NetworkTab ? NetworkPanel
+                : tab == LanTab ? LanPanel
+                : tab == MaintenanceTab ? MaintenancePanel
+                : GeneralPanel;
+            foreach (var panel in new[] { GeneralPanel, StartupPanel, BindingPanel, AppearancePanel, NetworkPanel, LanPanel, MaintenancePanel })
+                panel.Visibility = panel == selected ? Visibility.Visible : Visibility.Collapsed;
+            if (tab == LanTab) LoadLanSettings();
+            if (tab == NetworkTab)
+                UpdateChannelState.Text = CloudUpdater.IncludesExperimentalUpdates
+                    ? "测试版推送与下载 · 已开启" : "测试版推送与下载 · 已关闭";
             SettingsHeading.Text = (string)tab.Content;
             if (IsVisible && Window.GetWindow(this) is MainWindow main)
-                main.RevealSection(AppearancePanel.IsVisible ? AppearancePanel : NetworkPanel.IsVisible ? NetworkPanel : GeneralPanel);
+                main.RevealSection(selected);
+        }
+
+        private void ManageChannel_Click(object sender, RoutedEventArgs e) =>
+            (Window.GetWindow(this) as MainWindow)?.ReturnToModuleRepository(ExperimentalModule.Id);
+
+        private void ShowLog_Click(object sender, RoutedEventArgs e)
+        {
+            ShowSettingsSection(MaintenanceTab);
+            _ = Dispatcher.InvokeAsync(() => LogCard.BringIntoView(), System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
         private void RefreshAppearance()
@@ -812,12 +835,17 @@ namespace SoulLink.Views
             GlassFrostSlider.Value = settings.GlassFrost;
             DesktopClickParticles.IsChecked = settings.DesktopClickParticles;
             DesktopGlassMotion.IsChecked = settings.DesktopGlassMotion;
+            ThemeCardCheck.IsChecked = settings.DesktopThemeCards;
+            ThemeCardCheck.IsEnabled = !settings.DesktopLightweight;
+            LightweightCheck.IsChecked = settings.DesktopLightweight;
+            CompactCheck.IsChecked = settings.DesktopCompact;
+            foreach (var control in new Control[] { CardTransparencySlider, GlassFrostSlider, DesktopGlassMotion, DesktopClickParticles })
+                control.IsEnabled = !settings.DesktopLightweight;
             ThemeFollowSystem.IsChecked = settings.ThemeMode == 0;
             ThemeLightMode.IsChecked = settings.ThemeMode == 1;
             ThemeDarkMode.IsChecked = settings.ThemeMode == 2;
             foreach (var theme in _desktopThemeChoices)
                 theme.IsChecked = (string)theme.Tag == ThemeManager.Palette.Id;
-            RefreshCustomArtwork(settings);
 
             int tier = Math.Clamp(settings.EffectTier, 0, 2);
             EffectHigh.IsChecked = tier == 0;
@@ -941,6 +969,16 @@ namespace SoulLink.Views
             ConfigStore.Save(App.Config);
         }
 
+        private void DesktopLayout_Click(object sender, RoutedEventArgs e)
+        {
+            var settings = App.Config.Settings;
+            settings.DesktopThemeCards = ThemeCardCheck.IsChecked == true;
+            settings.DesktopLightweight = LightweightCheck.IsChecked == true;
+            settings.DesktopCompact = CompactCheck.IsChecked == true;
+            SaveAppearance();
+            ThemeManager.RefreshEffects();
+        }
+
         private void DesktopGlassMotion_Click(object sender, RoutedEventArgs e)
         {
             App.Config.Settings.DesktopGlassMotion = DesktopGlassMotion.IsChecked == true;
@@ -1033,11 +1071,11 @@ namespace SoulLink.Views
             var account = LanAccount.SelectedItem as Account;
             LanUnpair.IsEnabled = account?.LanAgentBinding?.Length == 64;
             LanExportPairing.IsEnabled = account != null && !RdpSessionOperation.IsLocalHost(account.RdpHost);
-            LanStatus.Text = account == null ? "请先在中控台添加账号并保存其远端 RDP 地址。"
+            LanStatus.Text = account == null ? "请先在「账号与会话」添加被控端账号并保存其 RDP 地址。"
                 : account.LanAgentBinding == "revoked" ? "配对已解除。重新导出配对文件后可恢复此远端账号。"
                 : !LanUnpair.IsEnabled ? "此账号尚未配对。"
-                : LanAgentHost.ListenFailure.Length > 0 ? "A 的局域网监听失败：" + LanAgentHost.ListenFailure
-                : (LanAgentHost.Online(account.Id) ? "已配对 · B 的代理在线。" : "已配对 · 等待 B 的代理连接。") + LanAgentHost.CheckTime(account.Id);
+                : LanAgentHost.ListenFailure.Length > 0 ? "控制端未能启动局域网监听，" + LanAgentHost.ListenFailure
+                : (LanAgentHost.Online(account.Id) ? "已配对 · 被控端代理在线。" : "已配对 · 等待被控端代理连接。") + LanAgentHost.CheckTime(account.Id);
         }
 
         private void RefreshLanStatus_Click(object sender, RoutedEventArgs e)
@@ -1050,7 +1088,7 @@ namespace SoulLink.Views
         {
             try
             {
-                if (LanAccount.SelectedItem is not Account account) throw new ArgumentException("请选择 B 的目标账号。");
+                if (LanAccount.SelectedItem is not Account account) throw new ArgumentException("请选择被控端的目标账号。");
                 if (!App.Config.Accounts.Contains(account) || !AccountScope.IsAllowed(account) ||
                     RdpSessionOperation.IsLocalHost(account.RdpHost))
                     throw new ArgumentException("请先在中控台保存此账号的远端 RDP 地址。");
@@ -1066,7 +1104,7 @@ namespace SoulLink.Views
                 var programs = LanPrograms.Text.Split(new[] { '\r', '\n' }, StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
                 LanAgentHost.ExportPairing(account, LanAddress.Text.Trim(), port, LanLogDirectory.Text, programs, path);
                 ShowLanStatus();
-                LanStatus.Text = "配对文件已保存。将它和手动代理一起复制到 B，在 " + account.EffectiveRdpUserName + " 的 Windows 会话中运行 SoulLink.Agent.exe。";
+                LanStatus.Text = "配对文件已保存。将它和手动代理一起复制到被控端，在 " + account.EffectiveRdpUserName + " 的 Windows 会话中运行 SoulLink.Agent.exe。";
             }
             catch (Exception ex) { LanStatus.Text = "导出失败：" + ex.Message; }
         }
@@ -1074,7 +1112,7 @@ namespace SoulLink.Views
         private void UnpairLanAgent_Click(object sender, RoutedEventArgs e)
         {
             if (LanAccount.SelectedItem is not Account account || !Dialogs.Confirm(
-                "解除后 B 的配对文件将失效，此远端账号的快捷动作会停止。继续吗？", "解除配对", true)) return;
+                "解除后被控端的配对文件将失效，此远端账号的快捷动作会停止。继续吗？", "解除配对", true)) return;
             try { LanAgentHost.Unpair(account); ShowLanStatus(); }
             catch (Exception ex) { LanStatus.Text = "解除失败：" + ex.Message; }
         }
@@ -1234,7 +1272,8 @@ namespace SoulLink.Views
                 {
                     AutoStart.MarkerStatus.Current or AutoStart.MarkerStatus.Updated => "已保存。下次开机自启时生效。",
                     AutoStart.MarkerStatus.Disabled => "已保存。启用开机自启后生效。",
-                    _ => "已保存。未能更新现有登录任务，请核对启动账户后重新启用开机自启。",
+                    AutoStart.MarkerStatus.WrongUser => "已保存。旧任务未绑定主用户，请在上方改为主用户启动。",
+                    _ => "已保存。未能核实现有登录任务，请重新检查开机自启。",
                 };
             }
             finally { _startupUpdateSaving = false; }
@@ -1249,51 +1288,31 @@ namespace SoulLink.Views
             return false;
         }
 
-        /// <summary>填充启动账户与自动连接列表，并回显当前自启状态。</summary>
+        private int _autoStartRead;
+        private AutoStart.MarkerStatus _shownAutoStart = AutoStart.MarkerStatus.Unverified;
+
         private async Task RefreshAutoStartAsync()
         {
-            try
+            RefreshStartupRdpRows();
+            if (_autoStartBusy) return;
+            int read = ++_autoStartRead;
+            AutoStartButton.IsEnabled = false;
+            var status = await AutoStart.InspectLoginTaskAsync(Environment.ProcessPath ?? "");
+            if (read == _autoStartRead && !_autoStartBusy) ShowAutoStart(status);
+        }
+
+        private void ShowAutoStart(AutoStart.MarkerStatus status)
+        {
+            _shownAutoStart = status;
+            (AutoStartButtonText.Text, AutoStartStatus.Text) = status switch
             {
-                // ① 启动账户候选：当前登录用户 + 本机所有已启用的本地账户
-                AutoStartUserCombo.Items.Clear();
-                var users = new List<string>();
-                if (AccountScope.Allows(AutoStart.CurrentUser)) users.Add(AutoStart.CurrentUser);
-                // 从账号配置里补充（这些是本机能登录的 RDP 用户）
-                foreach (var a in AccountScope.Accounts(App.Config))
-                {
-                    string n = string.IsNullOrWhiteSpace(a.RdpUserName) ? a.UserName : a.RdpUserName;
-                    if (!string.IsNullOrWhiteSpace(n) &&
-                        !users.Contains(n, StringComparer.OrdinalIgnoreCase))
-                        users.Add(n);
-                }
-                foreach (var u in users) AutoStartUserCombo.Items.Add(u);
-
-                // 选上次保存的；没有就选当前用户（默认）
-                string saved = App.Config.Settings.AutoStartUser;
-                int idx = 0;
-                if (!string.IsNullOrWhiteSpace(saved))
-                    for (int i = 0; i < AutoStartUserCombo.Items.Count; i++)
-                        if (string.Equals(AutoStartUserCombo.Items[i]?.ToString(), saved,
-                                          StringComparison.OrdinalIgnoreCase)) { idx = i; break; }
-                AutoStartUserCombo.SelectedIndex = idx;
-
-                // ② 逐个显示所选意图与当前能力，勾选不等于能连接。
-                RefreshStartupRdpRows();
-
-                // ③ 状态回显
-                bool on = AutoStart.IsEnabled();
-                AutoStartButtonText.Text = on ? "关闭开机自启" : "启用开机自启";
-                if (on)
-                {
-                    string? bound = AutoStart.GetBoundUser();
-                    AutoStartStatus.Text = "计划任务：已开启"
-                        + (string.IsNullOrWhiteSpace(bound) ? "" : "（" + bound + " 登录时启动）");
-                }
-                else AutoStartStatus.Text = "计划任务：未开启（登录时不会自动启动）";
-
-                await Task.CompletedTask;
-            }
-            catch (Exception ex) { AutoStartStatus.Text = "读取自启状态失败：" + ex.Message; }
+                AutoStart.MarkerStatus.Disabled => ("启用开机自启", "计划任务未开启，登录时不会自动启动。"),
+                AutoStart.MarkerStatus.WrongUser => ("改为主用户启动", "旧任务的登录触发者或运行账户与主用户不符，请更新为主用户。"),
+                AutoStart.MarkerStatus.Current or AutoStart.MarkerStatus.Updated =>
+                    ("关闭开机自启", "计划任务已开启，主用户登录时启动。"),
+                _ => ("重新检查", "未能核实登录计划任务，请检查任务计划程序及当前权限。")
+            };
+            AutoStartButton.IsEnabled = true;
         }
 
         private StartupRdpRows? _startupRdpRows;
@@ -1413,33 +1432,29 @@ namespace SoulLink.Views
         {
             if (_autoStartBusy || _startupUpdateSaving) return;
             _autoStartBusy = true;
+            AutoStartButton.IsEnabled = false;
             try
             {
-                bool on = AutoStart.IsEnabled();
-                if (on)
+                string exe = Environment.ProcessPath ?? "";
+                var status = await AutoStart.InspectLoginTaskAsync(exe);
+                // If the registration changed since rendering, show the actual action first.
+                if (status != _shownAutoStart || status == AutoStart.MarkerStatus.Unverified)
                 {
-                    AutoStartStatus.Text = "正在关闭…";
-                    var (ok, msg) = await AutoStart.DisableAsync();
-                    AutoStartStatus.Text = msg;
-                    if (ok) AutoStartButtonText.Text = "启用开机自启";
+                    ShowAutoStart(status);
+                    return;
                 }
-                else
-                {
-                    string user = AutoStartUserCombo.SelectedItem as string;
-                    if (string.IsNullOrWhiteSpace(user)) user = AutoStart.CurrentUser;
-                    string exe = Environment.ProcessPath ?? "";
-
-                    App.Config.Settings.AutoStartUser = user;
-                    ConfigStore.Save(App.Config);
-
-                    AutoStartStatus.Text = "正在创建计划任务…";
-                    var (ok, msg) = await AutoStart.EnableAsync(user, exe);
-                    AutoStartStatus.Text = msg;
-                    if (ok) AutoStartButtonText.Text = "关闭开机自启";
-                }
+                bool enable = status is AutoStart.MarkerStatus.Disabled or AutoStart.MarkerStatus.WrongUser;
+                AutoStartStatus.Text = enable ? "正在设置主用户登录时启动…" : "正在关闭…";
+                var (ok, message) = enable ? await AutoStart.EnableAsync(exe) : await AutoStart.DisableAsync();
+                ShowAutoStart(await AutoStart.InspectLoginTaskAsync(exe));
+                if (!ok) AutoStartStatus.Text = message;
             }
             catch (Exception ex) { AutoStartStatus.Text = "操作失败：" + ex.Message; }
-            finally { _autoStartBusy = false; }
+            finally
+            {
+                _autoStartBusy = false;
+                AutoStartButton.IsEnabled = true;
+            }
         }
 
         /// <summary>

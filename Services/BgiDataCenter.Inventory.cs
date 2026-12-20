@@ -60,7 +60,85 @@ public static partial class BgiDataCenter
         @"^=====\s*第\s*\d+\s*次\s*·\s*\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}\s*·\s*耗时\s*\d+(?:\.\d+)?\s*s\s*=====$",
         RegexOptions.CultureInvariant | RegexOptions.NonBacktracking);
 
+    // Optional, read-only feeds. The absence of a provider leaves the scan code path unchanged.
+    internal sealed record InventoryFeed(int Version, string AccountId, InventoryProfile Profile, bool IsDefault,
+        InventoryScan[] Scans);
+    internal sealed record InventoryReader(string Account, Func<InventoryFeed?> Read, Action EnsureCurrent);
+    static partial void ResolveInventoryReader(string user, ref InventoryReader? reader);
+
+    private static InventoryReader? ReaderFor(string user)
+    {
+        InventoryReader? reader = null;
+        ResolveInventoryReader(user, ref reader);
+        return reader;
+    }
+
+    private static bool IsInventoryArchiveProfile(string? profile) =>
+        profile is { Length: 17 or 18 } && profile.StartsWith("archive:", StringComparison.Ordinal) &&
+        profile.AsSpan("archive:".Length).IndexOfAnyExceptInRange('0', '9') < 0;
+
+    private static async Task<InventoryProfileSummary[]> OptionalScanProfilesAsync(string user)
+    {
+        try { return await GetScanProfilesAsync(user).ConfigureAwait(false); }
+        catch (InventoryFault ex) when (ex.Status == 409) { return []; }
+    }
+
     internal static async Task<InventoryProfileSummary[]> GetInventoryProfilesAsync(string user)
+    {
+        var reader = ReaderFor(user);
+        if (reader == null || await Task.Run(reader.Read).ConfigureAwait(false) is not { } feed)
+            return await GetScanProfilesAsync(user).ConfigureAwait(false);
+        var source = await OptionalScanProfilesAsync(user).ConfigureAwait(false);
+        reader.EnsureCurrent();
+        var item = new InventoryProfileSummary(feed.Profile.Id, feed.Profile.Name, true);
+        return feed.IsDefault ? [item, .. source] : [.. source, item];
+    }
+
+    internal static async Task<InventoryResult> GetInventoryAsync(string user, string? profile, string? record)
+    {
+        var reader = ReaderFor(user);
+        InventoryFeed? feed = null;
+        if (reader != null)
+        {
+            try { feed = await Task.Run(reader.Read).ConfigureAwait(false); }
+            catch (InventoryFault ex) when (ex.Status == 503 && profile != null && !profile.Contains(':'))
+            {
+                // An unreadable optional feed cannot prevent an explicit local scan request.
+                reader.EnsureCurrent();
+            }
+        }
+        if (profile?.Contains(':') == true && profile != feed?.Profile.Id)
+            throw new InventoryFault(404, "档案来源不可用");
+        if (reader == null || feed == null)
+            return await GetScanInventoryAsync(user, profile, record).ConfigureAwait(false);
+
+        bool requested = profile == feed.Profile.Id ||
+            (profile == null && (record != null ? feed.Scans.Any(s => s.Id == record) : feed.IsDefault));
+        if (!requested)
+        {
+            InventoryResult? original;
+            try { original = await GetScanInventoryAsync(user, profile, record).ConfigureAwait(false); }
+            catch (InventoryFault ex) when (ex.Status == 409 && profile == null && record == null)
+            { original = null; }
+            reader.EnsureCurrent();
+            if (original != null && (original.Profile != null || profile != null || record != null))
+                return original with { Profiles = feed.IsDefault
+                    ? [feed.Profile, .. original.Profiles] : [.. original.Profiles, feed.Profile] };
+        }
+        var selected = record == null ? feed.Scans[0] : feed.Scans.FirstOrDefault(s => s.Id == record)
+            ?? throw new InventoryFault(404, "本档案中未找到此记录");
+        var available = (await OptionalScanProfilesAsync(user).ConfigureAwait(false))
+            .Select(p => new InventoryProfile(p.Id, p.Name));
+        var result = new InventoryResult(true, reader.Account,
+            feed.IsDefault ? [feed.Profile, .. available] : [.. available, feed.Profile], feed.Profile.Id,
+            feed.Scans.Select(s => new InventoryRecord(s.Id, s.Name, s.ScannedAt, s.ScannedAt)).ToArray(),
+            selected, ReadInventoryFollows(reader.Account), DefaultInventoryRetention, false, null);
+        reader.EnsureCurrent();
+        return result;
+    }
+
+
+    private static async Task<InventoryProfileSummary[]> GetScanProfilesAsync(string user)
     {
         var (account, root) = FindInventoryRoot(user);
         var folders = await ReadInventorySnapshotAsync(account, root).ConfigureAwait(false);
@@ -69,7 +147,7 @@ public static partial class BgiDataCenter
         return folders.Select(f => new InventoryProfileSummary(f.Profile.Id, f.Profile.Name, f.Records.Length > 0)).ToArray();
     }
 
-    internal static async Task<InventoryResult> GetInventoryAsync(string user, string? profile, string? record)
+    private static async Task<InventoryResult> GetScanInventoryAsync(string user, string? profile, string? record)
     {
         var (account, root) = FindInventoryRoot(user);
         var folders = await ReadInventorySnapshotAsync(account, root).ConfigureAwait(false);
@@ -103,11 +181,15 @@ public static partial class BgiDataCenter
 
     internal static async Task<IReadOnlyList<InventoryFollow>> SetInventoryFollowAsync(string user, string category, string name, bool followed)
     {
-        var (account, root) = FindInventoryRoot(user);
         if (!ValidInventoryToken(category, 120) || !ValidInventoryToken(name, 160))
             throw new InventoryFault(400, "须提供有效的物品和分类");
+        var reader = ReaderFor(user);
+        InventoryFeed? feed = reader == null ? null : await Task.Run(reader.Read).ConfigureAwait(false);
+        bool inFeed = feed != null && (!followed || feed.Scans.Any(s => s.Categories
+            .Any(c => c.Name == category && c.Items.Any(v => v.Name == name))));
+        var (account, root) = inFeed ? (reader!.Account, "") : FindInventoryRoot(user);
         var item = new InventoryFollow(category, name);
-        if (followed)
+        if (followed && !inFeed)
         {
             var folders = await ReadInventorySnapshotAsync(account, root).ConfigureAwait(false);
             if (!folders.Any(folder => folder.Files.Any(file => file.Scan.Categories
@@ -115,11 +197,11 @@ public static partial class BgiDataCenter
                 !HasSavedInventoryItem(account, root, folders, category, name))
                 throw new InventoryFault(404, "该账号的扫描记录中没有此物品");
         }
-        RequireCurrentInventoryRoot(account, root);
-
         lock (InventoryFollowGate)
         {
             var data = LoadInventoryFollows();
+            if (inFeed) reader!.EnsureCurrent();
+            else RequireCurrentInventoryRoot(account, root);
             if (!data.TryGetValue(account, out var list)) list = [];
             bool changed;
             if (followed)
@@ -144,9 +226,20 @@ public static partial class BgiDataCenter
 
     internal static IReadOnlyList<InventoryPoint> GetInventoryHistory(string user, string profile, string category, string name)
     {
-        var (account, root) = FindInventoryRoot(user);
         if (!ValidInventoryToken(profile, 255) || !ValidInventoryToken(category, 120) || !ValidInventoryToken(name, 160))
             throw new InventoryFault(400, "须指定扫描目录、分类和物品");
+        if (profile.Contains(':'))
+        {
+            if (!IsInventoryArchiveProfile(profile)) throw new InventoryFault(404, "档案来源不可用");
+            var reader = ReaderFor(user);
+            var feed = reader?.Read();
+            if (feed == null || feed.Profile.Id != profile) throw new InventoryFault(404, "档案来源不可用");
+            var history = feed.Scans.Reverse().Select(s => new InventoryPoint(s.ScannedAt,
+                s.Categories.FirstOrDefault(c => c.Name == category)?.Items.FirstOrDefault(v => v.Name == name)?.Count)).ToArray();
+            reader!.EnsureCurrent();
+            return history;
+        }
+        var (account, root) = FindInventoryRoot(user);
         var points = ReadInventoryHistory(account, root, profile, category, name);
         RequireCurrentInventoryRoot(account, root);
         return points;

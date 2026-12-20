@@ -1,6 +1,6 @@
 # 茶包小号启动器
 
-可选桌面插件 `nexus-bgi-holder`，版本 `1.0.0`。需使用 SoulLink 7.7.0 或更高版本。插件默认不安装、不启用，本地构建不会上架。
+可选桌面插件 `nexus-bgi-holder`，版本 `1.0.1`。需使用 SoulLink 7.7.0 或更高版本。插件默认不安装、不启用，本地构建不会上架。
 
 本模块在 2026-12-17 适配了茶包接令代码，改由 SoulLink 核验并发起本机连接，使用桌面日志归档。茶包接令代码沿用 GNU GPL v3，许可证全文随程序集嵌入（`NexusBGI.LICENSE`）。[模块源码及构建说明](https://github.com/xxwz77/SoulLink/tree/main/Plugins/NexusBgiHolder)和下方标注的茶包源码共同对应此版本。
 

@@ -7,12 +7,7 @@ using System.Runtime.InteropServices;
 namespace SoulLink.Relay
 {
     /// <summary>
-    /// BitBlt 抓屏后端（第一步：行为与旧 SessionRecorder.GrabJpeg 完全一致）。
-    ///
-    /// ★ 搬迁说明：
-    ///   把原 SessionRecorder 里的「Win32 P/Invoke + 光标叠加 + JPEG 编码」原样搬到这里，
-    ///   一个字节逻辑都不改。SessionRecorder 只负责环形缓冲 / 录制 / 直播调度，抓帧细节
-    ///   交给 IScreenCapture 实现。第二步 WGC 实现同一接口即可无缝替换。
+    /// BitBlt 主显示器抓屏后端。直播和 JPEG 共用相同的桌面合成与光标叠加逻辑。
     /// </summary>
     internal sealed class BitBltCapture : IScreenCapture
     {
@@ -100,7 +95,7 @@ namespace SoulLink.Relay
             public IntPtr hbmColor;
         }
 
-        [DllImport("gdi32.dll")] private static extern bool BitBlt(IntPtr hdc, int x, int y, int w, int h,
+        [DllImport("gdi32.dll", SetLastError = true)] private static extern bool BitBlt(IntPtr hdc, int x, int y, int w, int h,
             IntPtr hdcSrc, int x1, int y1, uint rop);
         [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleDC(IntPtr hdc);
         [DllImport("gdi32.dll")] private static extern IntPtr CreateCompatibleBitmap(IntPtr hdc, int w, int h);
@@ -109,10 +104,24 @@ namespace SoulLink.Relay
         [DllImport("gdi32.dll")] private static extern bool DeleteObject(IntPtr h);
 
         private const uint SRCCOPY = 0x00CC0020;
+        private const uint CAPTUREBLT = 0x40000000;
         private const int SM_CXSCREEN = 0;
         private const int SM_CYSCREEN = 1;
 
         private ImageCodecInfo? _jpeg;
+
+        internal delegate bool DesktopBlit(IntPtr destination, IntPtr source, int width, int height, uint operation);
+
+        internal static bool CopyDesktop(IntPtr destination, IntPtr screen, int width, int height, DesktopBlit? blit = null)
+        {
+            if (destination == IntPtr.Zero || screen == IntPtr.Zero) return false;
+            blit ??= static (dst, src, w, h, op) => BitBlt(dst, 0, 0, w, h, src, 0, 0, op);
+            // SRCCOPY 单独使用时可能漏掉分层窗口。只在驱动明确不支持时兼容旧路径。
+            if (blit(destination, screen, width, height, SRCCOPY | CAPTUREBLT)) return true;
+            const int ERROR_NOT_SUPPORTED = 50, ERROR_INVALID_PARAMETER = 87;
+            return Marshal.GetLastPInvokeError() is ERROR_NOT_SUPPORTED or ERROR_INVALID_PARAMETER
+                && blit(destination, screen, width, height, SRCCOPY);
+        }
 
         private ImageCodecInfo JpegCodec()
         {
@@ -171,11 +180,12 @@ namespace SoulLink.Relay
                 int w = GetSystemMetrics(SM_CXSCREEN), h = GetSystemMetrics(SM_CYSCREEN);
                 if (w <= 0 || h <= 0) return null;
                 hScreen = GetDC(IntPtr.Zero);
+                if (hScreen == IntPtr.Zero) return null;
                 hMem = CreateCompatibleDC(hScreen);
                 hBmp = CreateCompatibleBitmap(hScreen, w, h);
                 if (hMem == IntPtr.Zero || hBmp == IntPtr.Zero) return null;
                 old = SelectObject(hMem, hBmp);
-                if (!BitBlt(hMem, 0, 0, w, h, hScreen, 0, 0, SRCCOPY)) return null;
+                if (!CopyDesktop(hMem, hScreen, w, h)) return null;
                 if (includeCursor) { try { DrawCursorOn(hMem, w, h); } catch { } }
                 using var bmp = Image.FromHbitmap(hBmp);
                 using var copy = new Bitmap(w, h, PixelFormat.Format32bppArgb);
@@ -227,7 +237,7 @@ namespace SoulLink.Relay
                 hBmp = CreateCompatibleBitmap(hScreen, w, h);
                 if (hMem == IntPtr.Zero || hBmp == IntPtr.Zero) return null;
                 old = SelectObject(hMem, hBmp);
-                if (!BitBlt(hMem, 0, 0, w, h, hScreen, 0, 0, SRCCOPY)) return null;
+                if (!CopyDesktop(hMem, hScreen, w, h)) return null;
 
                 try { DrawCursorOn(hMem, w, h); } catch { }
 

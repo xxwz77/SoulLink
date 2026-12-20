@@ -21,7 +21,7 @@ public partial class LaunchPage
     private void UpdateAutomationSelectionScope(Account? account, List<CardState> cards)
     {
         bool canSelect = account != null && (AccountScope.IsAllowed(account, App.Config)
-            || AccountScope.IsPrimaryUser(account.UserName, App.Config)) && cards.Count >= 2;
+            || AccountScope.IsPrimaryUser(account.UserName, App.Config)) && cards.Count(c => c.Owner == account) >= 2;
         if (IsSelectingAutomations && (!canSelect || _automationSelectionAccountId != account?.Id))
             EndAutomationSelection();
 
@@ -46,7 +46,10 @@ public partial class LaunchPage
         if (IsSelectingAutomations) EndAutomationSelection();
         else
         {
-            _automationSelectionAccountId = _renderedAccount?.Id;
+            if (_renderedAccount is not { } account || !SelectOwner(account)) return;
+            _allSessions = false;
+            SyncSessionButtons();
+            _automationSelectionAccountId = account.Id;
             _renderedCards = null;
         }
         RefreshAutomationList();

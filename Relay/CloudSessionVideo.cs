@@ -180,6 +180,24 @@ internal static class CloudSessionVideo
         }
     }
 
+    internal static void CaptureModeChanged()
+    {
+        lock (Gate)
+        {
+            if (Viewers.Count == 0) return;
+            // The old generation cannot publish any more packets. Its finally
+            // block starts a new capture worker for the same connected viewers.
+            _viewerGeneration++;
+            foreach (var viewer in Viewers)
+            {
+                viewer.Reset();
+                viewer.ResetPressure();
+            }
+            _requestIdr = true;
+            Changed.Set();
+        }
+    }
+
     internal static Viewer? Subscribe(int bitrateKbps)
     {
         if (!SessionRecorder.RemoteControlEnabled || !ValidBitrate(bitrateKbps)) return null;
@@ -304,12 +322,12 @@ internal static class CloudSessionVideo
         bool waitingForKeyFrame = true;
         bool waitingForEncoderOutput = false;
         bool waitingForEncoderInput = false;
-        bool stoppedWithoutViewers = false;
         try
         {
             capture = createCapture();
             SessionRecorder.CloudReadback.SetEnabled(true);
             Volatile.Write(ref _diagnosticCapture, CaptureLabel(capture));
+            RelayAgent.LogQuiet($"[cloud-video] 抓屏 mode={SessionRecorder.RequestedCaptureMode} backend={CaptureLabel(capture)}");
             var settings = SessionRecorder.CloudEncodingDefaults;
             int fps = Math.Clamp(settings.Fps, 1, 30);
             while (SessionRecorder.RemoteControlEnabled)
@@ -319,11 +337,7 @@ internal static class CloudSessionVideo
                 bool drainCurrentEncoder;
                 lock (Gate)
                 {
-                    if (Viewers.Count == 0 || generation != _viewerGeneration)
-                    {
-                        stoppedWithoutViewers = true;
-                        return;
-                    }
+                    if (Viewers.Count == 0 || generation != _viewerGeneration) return;
                     AdjustBitrateLocked(Environment.TickCount64);
                     bitrate = _bitrate;
                     bitrateRevision = _bitrateRevision;
@@ -371,8 +385,14 @@ internal static class CloudSessionVideo
                 {
                     Interlocked.Increment(ref _captureMisses);
                     Volatile.Write(ref _diagnosticStage, "waiting_capture");
+                    if (capture is DxgiDdaCapture { BlocksCaptureFallback: true })
+                    {
+                        captureFailures = 0;
+                        continue;
+                    }
                     if (++captureFailures == fps && capture is not BitBltCapture)
                     {
+                        RelayAgent.LogQuiet($"[cloud-video] {CaptureLabel(capture)} 连续未出帧，切换 BitBlt");
                         capture.Dispose();
                         capture = new BitBltCapture(reuseBgraBuffer: true);
                         Volatile.Write(ref _diagnosticCapture, CaptureLabel(capture));
@@ -465,7 +485,8 @@ internal static class CloudSessionVideo
                 _worker = null;
                 if (Volatile.Read(ref _diagnosticStage) != "encode_error")
                     Volatile.Write(ref _diagnosticStage, "");
-                if (stoppedWithoutViewers && Viewers.Count > 0 && SessionRecorder.RemoteControlEnabled)
+                // A superseded worker may have failed in flight before checking the generation.
+                if (generation != _viewerGeneration && Viewers.Count > 0 && SessionRecorder.RemoteControlEnabled)
                     StartWorkerLocked(createCapture, enableNvenc);
                 else
                 {
@@ -519,7 +540,7 @@ internal static class CloudSessionVideo
         }
     }
 
-    private static string CaptureLabel(IScreenCapture capture) => capture is BitBltCapture ? "BitBlt" : "WGC";
+    private static string CaptureLabel(IScreenCapture capture) => capture.Name;
 
     internal static bool IsRepeatedFrame(byte[] pixels, ref byte[]? previous, BitBltCapture? gdi, bool previousShared = false)
     {
@@ -534,6 +555,10 @@ internal static class CloudSessionVideo
 
     private static IScreenCapture CreateCapture()
     {
+        int mode = SessionRecorder.RequestedCaptureMode;
+        if (mode == 3) return new BitBltCapture(reuseBgraBuffer: true);
+        if (mode == 1) return new DxgiDdaCapture(stayOnCurrentDesktop: true);
+        // Auto keeps the cloud worker's existing WGC-first order.
 #if WGC
         try { return SessionRecorder.CreateWgcCapture(reuseUnchangedBgra: true); }
         catch (Exception error) { RelayAgent.LogQuiet("[cloud-video] WGC: " + error.Message); }

@@ -74,7 +74,7 @@
                                     <Button x:Name="PauseButton" Content="暂停自动更新" Style="{StaticResource GhostButton}"
                                             Margin="0,0,8,6" Click="Pause_Click" IsEnabled="False" />
                                 </WrapPanel>
-                                <TextBlock Text="订阅后，作者发布的新版本将自动安装到所选会话。暂停后保留当前脚本。"
+                                <TextBlock Text="仓库显示脚本名称，安装时保留原目录名。已订阅的脚本会自动更新，暂停后保留当前脚本。"
                                            Style="{StaticResource Caption}" TextWrapping="Wrap" />
 
                                 <TextBlock x:Name="VersionLabel" Text="历史版本" Style="{StaticResource Label}" Margin="0,12,0,4" />
@@ -97,7 +97,7 @@
                     <TextBlock x:Name="UploadDestinationLabel" Text="上传到" VerticalAlignment="Center" Margin="0,0,8,4" />
                     <ComboBox x:Name="UploadDestinationList" Width="176" Margin="0,0,8,4" DisplayMemberPath="Name"
                               AutomationProperties.LabeledBy="{Binding ElementName=UploadDestinationLabel}" />
-                    <Button Content="上传 ZIP / 7z" ToolTip="支持未加密的单个 ZIP 或 7z，最大 64 MB。7z 将在本机转换成 ZIP。" Style="{StaticResource GhostButton}" Margin="0,0,8,4" Click="UploadArchive_Click" />
+                    <Button Content="上传 ZIP / 7z" ToolTip="支持未加密的单个 ZIP 或 7z，最大 64 MB。7z 将在本机转换成 ZIP。请保留脚本原目录，若文件直接放在压缩包根目录，将使用压缩包文件名（不含扩展名）作为目录名。" Style="{StaticResource GhostButton}" Margin="0,0,8,4" Click="UploadArchive_Click" />
                     <Button Content="上传文件夹" Style="{StaticResource GhostButton}" Margin="0,0,0,4" Click="UploadFolder_Click" />
                 </WrapPanel>
             </Border>

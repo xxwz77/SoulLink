@@ -126,7 +126,8 @@ public partial class ConsolePage
             if(credential==Guid.Empty)return null;
             return new NativeEnrollmentSelection(exact,owner,credential,requested,OwnedCredential)
             {
-                DisplayName = account.DisplayName
+                DisplayName = account.DisplayName,
+                ClipboardEnabled = () => account.RdpRedirectClipboard && account.RdpBackend == RdpClientBackend.SoulLink
             };
 
             bool SameRow()=>_rows.Contains(row) && ReferenceEquals(row.Account,account) &&

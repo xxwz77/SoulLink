@@ -63,7 +63,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
     internal NativeDeferredFrameConnection(ContentControl mount,NativePeerProof proof,DevRdpRasterSize raster,
         IDevEnduranceSession native,EnduranceFrame first,NativeTabConnectTiming? connectTiming=null,bool readOnlyGfx=false,
         bool cpuGfx=false,TimeSpan pollTimeout=default,TimeSpan paintWarning=default,Func<ValueTask>? retireWorker=null,
-        RdpSessionOperation.Session? expectedWindowsLogin=null,TimeSpan manualPollTimeout=default)
+        RdpSessionOperation.Session? expectedWindowsLogin=null,TimeSpan manualPollTimeout=default,Action<bool>? clipboardAccess=null)
     {
         mount.Dispatcher.VerifyAccess();
         if(!first.IsBounded || first.Width!=raster.Width || first.Height!=raster.Height || first.Attempt!=native.Attempt)
@@ -144,7 +144,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         {
             _manual=manual;
             _controller=new(first.Attempt.Id,timing:_timing,visualTiming:_visualTiming,wakeReader:_wakeReader,
-                manualPollTimeout:manualPollTimeout);
+                manualPollTimeout:manualPollTimeout) { ClipboardAccess = clipboardAccess };
             _interaction=new(image,_controller,()=>
                 CanUseConfirmedWindowsLogin() && Volatile.Read(ref _manualBlockedForVisual)==0 &&
                 _presenter.ReadManualPresented(_view) is {} mark

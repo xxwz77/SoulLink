@@ -16,6 +16,8 @@ namespace SoulLink.Views;
 public partial class MainWindow
 {
     private const string TrustPageKey = "module/" + BgiTrust.ModuleId;
+    private const string MoreToolsSlot = "sidebar.more-tools";
+    private const string GroupPageKey = "module-group";
     private IDesktopSidebarModule? _trustModule;
     private sealed record ModuleButton(DesktopModuleEntrance Entry, Panel Panel, Button Button);
 
@@ -31,7 +33,7 @@ public partial class MainWindow
         }
 
         var placed = DesktopPlugins.ModuleEntrances().Where(module => module.Id != DesktopPlugins.RouteUploadId)
-            .ToLookup(module => module.Slot, StringComparer.Ordinal);
+            .ToLookup(module => DesktopModuleEntries.IsMoreToolsModule(module.Id) ? MoreToolsSlot : module.Slot, StringComparer.Ordinal);
         var running = DesktopPlugins.Snapshot().Where(module => module.Running).ToDictionary(module => module.Id, StringComparer.Ordinal);
         var overview = ModuleLayoutSettings.PinnedIds()
             .Where(id => id != DesktopPlugins.RouteUploadId && running.ContainsKey(id))
@@ -41,12 +43,25 @@ public partial class MainWindow
         RenderModuleRegion(ModuleUiSlots.SidebarBeforeOverview, RailIcons, NavOverview, placed[ModuleUiSlots.SidebarBeforeOverview]);
         RenderModuleRegion(ModuleUiSlots.SidebarBeforeRemote, RailIcons, NavConsole, placed[ModuleUiSlots.SidebarBeforeRemote]);
         RenderModuleRegion(ModuleUiSlots.SidebarBeforeUpdate, RailIcons, NavUpdate, placed[ModuleUiSlots.SidebarBeforeUpdate]);
-        RenderModuleRegion(ModuleUiSlots.SidebarBeforeCommand, RailIcons, NavCli, placed[ModuleUiSlots.SidebarBeforeCommand]);
+        RenderModuleRegion(ModuleUiSlots.SidebarBeforeCommand, RailIcons, NavMoreTools, placed[ModuleUiSlots.SidebarBeforeCommand]);
+        RenderModuleRegion(MoreToolsSlot, RailTools, NavProcs, placed[MoreToolsSlot]);
+        if (_activePage == "tools") MoreToolsView.Refresh(RailTools);
         RenderModuleRegion(ModuleUiSlots.OverviewActions, OverviewView.ModuleActionPanel, null, overview);
         RenderModuleRegion(ModuleUiSlots.BgiUpdateActions, UpdateView.ModuleActionPanel, null, placed[ModuleUiSlots.BgiUpdateActions]);
         RenderModuleRegion(ModuleUiSlots.SettingsActions, SettingsView.ModuleActionPanel, null, placed[ModuleUiSlots.SettingsActions]);
         OverviewView.ModuleActionCard.Visibility = OverviewView.ModuleActionPanel.Children.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
         RefreshTrustModulePage();
+        if (_activePage == GroupPageKey && GroupPage.GroupId is { } id)
+        {
+            if (DesktopPlugins.GroupFor(id) is { } group)
+            {
+                GroupPage.ShowGroup(group);
+                UpdateRailHighlight();
+            }
+            else if (DesktopPlugins.IsReplacingModule(id))
+                GroupPage.ShowReplacing();
+            else SetActivePage("overview");
+        }
     }
 
     private void RenderModuleRegion(string slot, Panel panel, Button? anchor, IEnumerable<DesktopModuleEntrance> modules)
@@ -106,7 +121,7 @@ public partial class MainWindow
         AutomationProperties.SetName(button, module.Name);
         if (sidebar) button.Style = (Style)FindResource("DesktopNavButton");
         else button.SetResourceReference(StyleProperty, "GhostButton");
-        button.Content = sidebar ? SidebarModuleContent(module.Name) : new TextBlock
+        button.Content = sidebar ? SidebarModuleContent(module) : new TextBlock
         {
             Text = module.Name, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 240,
         };
@@ -119,19 +134,25 @@ public partial class MainWindow
         return button;
     }
 
-    private Grid SidebarModuleContent(string name)
+    private Grid SidebarModuleContent(DesktopModuleEntrance module)
     {
         var content = new Grid();
         content.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(36) });
         content.ColumnDefinitions.Add(new ColumnDefinition());
         content.Children.Add(new System.Windows.Shapes.Path
         {
-            Style = (Style)FindResource("ShellNavIcon"),
-            Data = (Geometry)FindResource("ShellModuleIcon"),
+            Style = (Style)FindResource("RailIcon"),
+            Data = (Geometry)FindResource(module.Id switch
+            {
+                DesktopPlugins.GameArchiveId => "ArchiveNavIcon",
+                "game-automation" => "ExecutorNavIcon",
+                "route-studio" => "RouteStudioNavIcon",
+                _ => "ShellModuleIcon"
+            }),
         });
         var label = new TextBlock
         {
-            Text = name, FontSize = 14, VerticalAlignment = VerticalAlignment.Center,
+            Text = module.Name, FontSize = 14, VerticalAlignment = VerticalAlignment.Center,
             TextTrimming = TextTrimming.CharacterEllipsis,
         };
         label.SetBinding(VisibilityProperty, new Binding(nameof(Visibility)) { Source = NavTextCli });
@@ -154,7 +175,13 @@ public partial class MainWindow
         bool opened;
         try
         {
-            opened = DesktopModuleEntries.Destination(id) switch
+            if (DesktopPlugins.GroupFor(id) is { } group)
+            {
+                GroupPage.ShowGroup(group, id);
+                opened = ShowModulePage(GroupPageKey);
+                UpdateRailHighlight();
+            }
+            else opened = DesktopModuleEntries.Destination(id) switch
             {
                 DesktopModuleDestination.BetterGiTrust => NavigateToTrustSettings(),
                 DesktopModuleDestination.Messages => ShowModulePage("messages") && MessageCenterView.Select(id),

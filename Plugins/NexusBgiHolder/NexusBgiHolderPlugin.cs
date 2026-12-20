@@ -6,6 +6,7 @@ using System.Windows.Automation;
 using System.Windows.Controls;
 using System.Windows.Threading;
 using MultiplayerHoeingAssistant.Services;
+using SoulLink.Services;
 
 namespace SoulLink.Plugins.NexusBgiHolder;
 
@@ -76,13 +77,20 @@ public sealed class NexusBgiHolderPlugin : IDesktopSidebarModule, IDesktopLocalS
 
     private async Task<HostedLaunchResult> ConnectAsync(HostedLaunchTarget target, Func<bool> authorized, CancellationToken ct)
     {
-        var result = await _host!.ConnectAsync(target.Id, target.Revision, authorized, ct).ConfigureAwait(false);
+        DesktopLocalSessionResult result;
+        try { result = await _host!.ConnectAsync(target.Id, target.Revision, authorized, ct).ConfigureAwait(false); }
+        catch (Exception error) when (!ct.IsCancellationRequested)
+        {
+            ApplicationLog.Write(Id, $"operation=connect result=failed reason={error.GetType().Name}", target.Id);
+            throw;
+        }
         var outcome = result.Outcome switch
         {
             DesktopLocalSessionOutcome.Connected => HostedLaunchOutcome.Connected,
             DesktopLocalSessionOutcome.NotStarted => HostedLaunchOutcome.NotStarted,
             _ => HostedLaunchOutcome.Unknown,
         };
+        ApplicationLog.Write(Id, $"operation=connect result={outcome}", target.Id);
         return new(outcome, result.Message);
     }
 
@@ -305,6 +313,7 @@ public sealed class NexusBgiHolderPlugin : IDesktopSidebarModule, IDesktopLocalS
             Token.ThrowIfCancellationRequested();
             RequireAgent().SaveAction(new(current?.Id ?? Guid.NewGuid().ToString("N"), name, "", "", false,
                 close ? "session" : null, uid, [pair.DeviceId], HostedTarget: new(target.Id, target.Revision)));
+            ApplicationLog.Write(_plugin.Id, "operation=save-action result=ok", target.Id);
             Refresh();
             SetStatus("已保存本机动作。回助手房间绑定该动作即可使用。");
         }
@@ -371,6 +380,7 @@ public sealed class NexusBgiHolderPlugin : IDesktopSidebarModule, IDesktopLocalS
             catch (OperationCanceledException) { SetStatus("操作已取消。"); }
             catch (Exception error) when (error is InvalidOperationException or InvalidDataException or IOException or UnauthorizedAccessException or HttpRequestException or FormatException or System.Text.Json.JsonException)
             {
+                ApplicationLog.Write(_plugin.Id, $"operation={action.Method.Name} result=failed reason={error.GetType().Name}");
                 SetStatus(error is HttpRequestException or FormatException or System.Text.Json.JsonException
                     ? "无法确认协调服务响应，请核对地址和网络，不要重复提交。" : error.Message);
             }

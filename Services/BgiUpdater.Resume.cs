@@ -86,7 +86,7 @@ public static partial class BgiUpdater
         if (process == null || !BgiProcessProbe.TryRead(process, BgiProcessProbe.ReadStartedTicks, out long started))
         {
             log(prefix + (resume ? "BGI 已停止运行，更新后无需恢复原任务" : "BGI 未运行，跳过关闭"));
-            await CloseUpdateAssistantAsync(target, RequireTarget, text => log(prefix + text), ct).ConfigureAwait(false);
+            await CloseUpdateAssistantAsync(update, installation, log, settle: true, ct).ConfigureAwait(false);
             return task;
         }
 
@@ -100,9 +100,7 @@ public static partial class BgiUpdater
             }
         }
 
-        await CloseUpdateAssistantAsync(target, RequireTarget, text => log(prefix + text), ct).ConfigureAwait(false);
-        RequireTarget();
-        EnsureUpdateAssistantClosed(target);
+        await CloseUpdateAssistantAsync(update, installation, log, settle: false, ct).ConfigureAwait(false);
         bool stillOwnsSelectedBgi()
         {
             RequireTarget();
@@ -138,10 +136,10 @@ public static partial class BgiUpdater
             {
                 if (pid != process.Id || !stillOwnsSelectedBgi())
                     return (false, "none", "记录的 BGI 进程已退出");
+                await CloseUpdateAssistantAsync(update, installation, log, settle: false, token).ConfigureAwait(false);
                 await RecheckTaskAsync(token).ConfigureAwait(false);
                 if (!stillOwnsSelectedBgi())
                     return (false, "none", "记录的 BGI 进程已退出");
-                EnsureUpdateAssistantClosed(target);
                 var result = await BgiTaskPreparer.SendStopHotkeyAsync(session, pid, key, token,
                     stillOwnsSelectedBgi).ConfigureAwait(false);
                 stopSent = result.Sent;
@@ -150,9 +148,9 @@ public static partial class BgiUpdater
             CloseProcesses = async (_, _, token) =>
             {
                 token.ThrowIfCancellationRequested();
+                await CloseUpdateAssistantAsync(update, installation, log, settle: false, token).ConfigureAwait(false);
                 if (!stopSent) await RecheckTaskAsync(token).ConfigureAwait(false);
                 if (!stillOwnsSelectedBgi()) return true;
-                EnsureUpdateAssistantClosed(target);
                 try { process.Kill(); }
                 catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) && BgiProcessProbe.HasExited(process)) { return true; }
                 closedByUpdate = true;
@@ -174,6 +172,7 @@ public static partial class BgiUpdater
         ct.ThrowIfCancellationRequested();
         log(prefix + (!guard.Ok || closedByUpdate || stopSent ? guard.Message : "BGI 已退出，跳过关闭"));
         if (!guard.Ok) throw new InvalidOperationException(guard.Message);
+        await CloseUpdateAssistantAsync(update, installation, log, settle: true, ct).ConfigureAwait(false);
         if (task is { Specified: false } && !closedByUpdate && !stopSent)
         {
             log(prefix + "记录的 BGI 在关闭前已退出，更新后跳过任务恢复");

@@ -481,8 +481,11 @@ namespace SoulLink.Relay
         internal static Response ExecuteWeb(Request req)
         {
             if (!SessionRecorder.RemoteControlEnabled) return Fail("网页远控已关闭");
-            Volatile.Write(ref _lastWebActivity, Environment.TickCount64);
             string cmd = (req.Cmd ?? "").ToLowerInvariant();
+            if (cmd is not ("move" or "moverel" or "wheel" or "down" or "up" or "click" or "noop" or
+                "releaseall" or "key" or "keydown" or "keyup" or "text" or "keystate" or "keysync"))
+                return Fail("网页输入不支持该操作");
+            Volatile.Write(ref _lastWebActivity, Environment.TickCount64);
             var response = ApplyWebInput(req, cmd);
             if (response.Ok && cmd is ("move" or "moverel" or "wheel" or "down" or "up" or "click" or
                 "releaseall" or "key" or "keydown" or "keyup" or "text"))
@@ -714,6 +717,11 @@ namespace SoulLink.Relay
         {
             public string Cmd { get; set; } = "";
             public Guid RecordingId { get; set; }
+            public Guid RecordingKey { get; set; }
+            public string RecordingOwner { get; set; } = "";
+            public string RecordingAccount { get; set; } = "";
+            public string RecordingSid { get; set; } = "";
+            public long RecordingLogon { get; set; }
             public bool ExportRecording { get; set; }
             public int X { get; set; }
             public int Y { get; set; }
@@ -786,6 +794,14 @@ namespace SoulLink.Relay
         {
             [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
             public bool RecordingJobs { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public bool RecordingV2 { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public bool RecordingNotOwned { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+            public Guid RecordingKey { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+            public RecordingSnapshot? Recording { get; set; }
             [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
             public Guid RecordingId { get; set; }
             [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -1038,6 +1054,7 @@ namespace SoulLink.Relay
                             : line.Contains("\"sessionExplorerPath\"", StringComparison.Ordinal) ? SessionExplorer.Command
                             : line.Contains("\"" + SessionStillCapture.Command + "\"", StringComparison.Ordinal) ? SessionStillCapture.Command
                             : line.Contains("\"save", StringComparison.OrdinalIgnoreCase) ? "save"
+                            : line.Contains("\"recording", StringComparison.OrdinalIgnoreCase) ? "recording"
                             : (line.Length > 120 ? line.Substring(0, 120) : line))
                         + " 握手后=" + _traceRelaySw.ElapsedMilliseconds + "ms");
                 }
@@ -1050,7 +1067,13 @@ namespace SoulLink.Relay
                     var req = JsonSerializer.Deserialize<Request>(line, Json);
                     if (req == null) resp = Fail("空指令");
                     else if (req.WebInput) resp = ExecuteWeb(req);
-                    else if (req.Cmd is "saveStartV1" or "saveStatusV1" or "saveCancelV1")
+                    else if (req.Cmd == "ping" && !req.NoReply)
+                    {
+                        resp = Execute(req);
+                        recordings.Negotiate(req, resp, hostPid);
+                    }
+                    else if (req.Cmd is "saveStartV1" or "saveStatusV1" or "saveCancelV1"
+                        or "continuousStartV2" or "continuousStatusV2" or "continuousStopV2")
                         resp = recordings.Handle(req);
                     else if (req.Cmd is SessionExplorer.BgiCommand or SessionExplorer.PreviousBgiCommand &&
                         req.RoleBgi is { } roleBgi && !req.NoReply)
@@ -1186,13 +1209,124 @@ namespace SoulLink.Relay
                 internal Task<SessionRecorder.RecordingResult> Result = null!;
             }
             private readonly Dictionary<Guid, Job> _jobs = new();
+            private readonly Queue<(long At, RecordingSnapshot Result)> _recent = new();
+            private bool _handshakeSeen;
+            private Guid _key;
+            private long _login;
+            private string _account = "";
+            private Guid _current;
+            private string _owner = "";
+            private int _session;
+
+            // Bind only the first handshake on this command pipe. A generic SendAsync("ping")
+            // later on must never disclose the recording key or replace its account binding.
+            internal void Negotiate(Request request, Response pong, uint hostPid)
+            {
+                pong.RecordingV2 = true;
+                if (_handshakeSeen) return;
+                _handshakeSeen = true;
+                if (hostPid == 0 || string.IsNullOrWhiteSpace(request.RecordingAccount) ||
+                    request.RecordingLogon <= 0 || string.IsNullOrEmpty(request.RecordingSid)) return;
+                if (_deploymentNonce != null)
+                {
+                    if (!SessionStillCapture.IsLaunchHost(hostPid) ||
+                        request.RecordingAccount != Environment.GetEnvironmentVariable(SessionStillCapture.AccountEnvironment))
+                        return;
+                }
+                else if (!Volatile.Read(ref _verifiedLogReceiver)) return;
+                using var identity = System.Security.Principal.WindowsIdentity.GetCurrent();
+                if (identity.User?.Value != request.RecordingSid || pong.SessionId <= 0 ||
+                    WtsSessionQuery.ReadIdentity(pong.SessionId)?.LogonTime != request.RecordingLogon) return;
+                _session = pong.SessionId;
+                _login = request.RecordingLogon;
+                _account = request.RecordingAccount;
+                pong.RecordingKey = _key = Guid.NewGuid();
+            }
+
+            private Response Continuous(Request request, int sid)
+            {
+                if (request.NoReply || request.WebInput || lifetime.IsCancellationRequested ||
+                    _key == Guid.Empty || request.RecordingKey != _key || request.RecordingAccount != _account ||
+                    sid != _session || WtsSessionQuery.ReadIdentity(sid)?.LogonTime != _login)
+                    return Fail("持续录制授权或登录会话已变更");
+                return HandleAuthorizedContinuous(request, sid);
+            }
+
+            // Only called by this pipe's serial reader after validating its login and key.
+            private Response HandleAuthorizedContinuous(Request request, int sid)
+            {
+                Guid id = request.RecordingId;
+                string owner = request.RecordingOwner;
+                if (request.Cmd != "continuousStatusV2" && (id == Guid.Empty || string.IsNullOrWhiteSpace(owner)))
+                    return Fail("缺少持续录制任务编号或归属");
+                long now = Environment.TickCount64;
+                while (_recent.TryPeek(out var first) && now - first.At >= 120000) _recent.Dequeue();
+
+                Response Receipt(RecordingSnapshot snapshot) => new() { Ok = snapshot.Ok,
+                    Message = snapshot.Message, SessionId = sid, RecordingId = snapshot.RecordingId, Recording = snapshot };
+                Response NotOwned() => new() { Message = "录制任务已变更或不属于当前操作",
+                    SessionId = sid, RecordingId = id, RecordingNotOwned = true };
+
+                RecordingSnapshot state;
+                if (request.Cmd == "continuousStartV2")
+                {
+                    if (request.X is < 0 or > 600 || request.Delta is < 1 or > 86400)
+                        return Fail("持续录制时长超出范围");
+                    var previous = SessionRecorder.RecordingStatus(sid);
+                    if (previous.RecordingId == id || _recent.Any(entry => entry.Result.RecordingId == id))
+                        return Fail("该录制任务编号已使用");
+                    // If A is still finalizing, do not let it finish between this snapshot
+                    // and StartContinuous(B) and thereby lose its final result.
+                    if (previous.Active) return Fail("已有持续录制任务，请先停止并等待保存完成");
+                    state = SessionRecorder.StartContinuous(id, owner, request.Button, request.Hotkey,
+                        request.X, request.Delta, sid);
+                    if (!state.Ok) return Fail(state.Message);
+                    if (_current != Guid.Empty && previous.RecordingId == _current && previous.Owner == _owner &&
+                        previous.State is "completed" or "failed")
+                    {
+                        if (_recent.Count >= 16) _recent.Dequeue();
+                        _recent.Enqueue((now, previous));
+                    }
+                    _current = id;
+                    _owner = owner;
+                }
+                else if (request.Cmd == "continuousStopV2")
+                {
+                    if (id != _current || owner != _owner) return NotOwned();
+                    if (request.Delta is < 0 or > 600) return Fail("延迟停止时长超出范围");
+                    state = SessionRecorder.StopContinuous(id, owner, request.Delta, sid);
+                }
+                else if (request.Cmd == "continuousStatusV2")
+                {
+                    if (id != Guid.Empty && (id != _current || owner != _owner))
+                    {
+                        foreach (var entry in _recent)
+                            if (entry.Result.RecordingId == id && entry.Result.Owner == owner) return Receipt(entry.Result);
+                        return NotOwned();
+                    }
+                    state = SessionRecorder.RecordingStatus(sid);
+                    // A guard can outlive its previous command pipe. Never return another
+                    // attachment's directory, label, owner or terminal receipt to the new host.
+                    if (state.RecordingId != Guid.Empty && _current == Guid.Empty)
+                        state = new() { Ok = true, BufferEnabled = state.BufferEnabled,
+                            BufferedSeconds = state.BufferedSeconds, KeepSeconds = state.KeepSeconds };
+                }
+                else return Fail("未知的持续录制请求");
+                if (state.RecordingId != _current || (_current != Guid.Empty && state.Owner != _owner))
+                    return Fail("录制任务回执与当前连接不符");
+                return Receipt(state);
+            }
 
             internal Response Handle(Request request)
             {
                 using var process = Process.GetCurrentProcess();
                 int sid = process.SessionId;
+                if (request.Cmd is "continuousStartV2" or "continuousStatusV2" or "continuousStopV2")
+                    return Continuous(request, sid);
                 Guid id = request.RecordingId;
-                if (id == Guid.Empty || request.NoReply) return Fail("录像请求无效");
+                if (id == Guid.Empty || request.NoReply || request.WebInput || lifetime.IsCancellationRequested ||
+                    request.Cmd is not ("saveStartV1" or "saveStatusV1" or "saveCancelV1"))
+                    return Fail("录像请求无效");
                 if (request.Cmd == "saveStartV1")
                 {
                     foreach (var entry in _jobs.Where(x => x.Value.Result.IsCompleted &&
@@ -1228,6 +1362,8 @@ namespace SoulLink.Relay
                     job.Deadline.Dispose();
                 }
                 _jobs.Clear();
+                _recent.Clear();
+                if (_current != Guid.Empty) SessionRecorder.EndContinuousOnDisconnect(_session);
             }
         }
 

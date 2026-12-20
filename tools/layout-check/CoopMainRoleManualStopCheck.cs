@@ -34,6 +34,30 @@ try
     timed.Now = day.AddHours(12);
     await timedAccess.Scan();
     Check(timedAccess.Writes.SequenceEqual([LocalRole.Alternate, LocalRole.Main]), "confirmed guest can still switch to host");
+    // Exercise the same leave operation used by scheduled role changes and targeted automation.
+    var leaveSeat = gatedSeat with { Seat = Guid.NewGuid() };
+    var leaveClock = new TestClock(day.AddHours(6));
+    var leaveRules = new TestRules { Window = timedRules.Window };
+    var leave = new CoopPresenceAccess(temporary, leaveClock, leaveSeat, leaveRules);
+    await leave.Scan();
+    var leaveCommand = Guid.NewGuid();
+    Check(leave.Writes.SequenceEqual([LocalRole.Alternate]) &&
+        await leave.OfflineWaitingAsync(leaveSeat, leaveCommand, () => true, default) &&
+        leave.StoppedUntilNextStart(leaveSeat) == leaveRules.Window!.Start,
+        "targeted exit of a standby lease stops the configured main role");
+    Check(await leave.OfflineWaitingAsync(leaveSeat, leaveCommand, () => true, default) && leave.IdleLeaves == 1,
+        "replaying a confirmed waiting exit does not issue another write");
+    leaveClock.Now = day.AddHours(13);
+    await leave.Scan();
+    Check(leave.Writes.Count == 1, "targeted standby exit suppresses the same cycle's host phase");
+    var reopened = new CoopPresenceAccess(temporary, leaveClock, leaveSeat, leaveRules);
+    await reopened.Scan();
+    Check(reopened.Writes.Count == 0 && reopened.StoppedUntilNextStart(leaveSeat) == leaveRules.Window.Start,
+        "targeted exit survives restart in the same cycle");
+    leaveClock.Now = day.AddDays(1).AddHours(4);
+    await reopened.Scan();
+    Check(reopened.Writes.SequenceEqual([LocalRole.Alternate]), "targeted exit expires on the next cycle");
+    Console.WriteLine("PASS targeted standby exit, receipt replay, same-cycle hold, restart and next cycle.");
     var missed = new CoopPresenceAccess(temporary, timed, gatedSeat with { Seat = Guid.NewGuid() },
         new TestRules { Window = timedRules.Window, CheckSolo = true });
     await missed.Scan();
@@ -259,7 +283,7 @@ namespace SoulLink.Views
     internal sealed partial class CoopPresenceAccess : ICoopScheduledSessionRules
     {
         private sealed record Profile(Guid Seat, string LocalAccountId, bool Main, string GroupName, string StandbyGroupName);
-        private sealed record Online(CoopWriteOutcome Status, Guid CommandId, Guid Lease);
+        private sealed record Online(CoopWriteOutcome Status, Guid CommandId, Guid Lease, bool RecheckRequired = false);
         private sealed record Release(bool Closed);
         private sealed record Slot(CoopSelection Selection, Online Online, bool Canceled = false, Release? GuestRelease = null,
             CoopPresenceRide? PresenceRide = null)
@@ -349,14 +373,25 @@ namespace SoulLink.Views
         private SemaphoreSlim WriteGate(CoopSelection _) => _writeGate;
         private static bool HasUniqueSessionBinding(CoopSelection _) => true;
         private static bool HasRoleImage(CoopSelection _) => true;
+        private bool HasHostedAssignment(CoopSelection selection) =>
+            _pushedAssignments.TryGetValue(selection.Seat, out var assignment) && assignment.LeaseId == ReadLease(selection);
+        private static bool RecordAlternateWaitingStop(CoopSelection selection, Profile profile) =>
+            throw new InvalidOperationException("A main role in standby must not stop an alternate schedule.");
+        internal int IdleLeaves { get; private set; }
         private static bool HasLaunchProfile(Profile _, LocalRole role) => true;
         private static bool HasCompletedHostedRide(CoopSelection _, Guid command) => false;
 
         private Task<HttpResponseMessage> SendAsync(Profile profile, string action, Guid command, Guid? lease, CancellationToken ct,
             LocalRole effectiveRole = LocalRole.Main)
         {
-            if (action != "idle-offline") throw new InvalidOperationException("Unexpected HTTP request");
-            DropLease();
+            ct.ThrowIfCancellationRequested();
+            if (action != "idle-offline" || command == Guid.Empty || profile != _profile ||
+                _slot is not { Canceled: false, Online.Status: CoopWriteOutcome.Confirmed } slot ||
+                slot.Selection.Role != effectiveRole || slot.Online.Lease != lease)
+                throw new InvalidOperationException("Expected a request for the current idle lease and effective role.");
+            // Keep the original online command available for the production receipt check.
+            _slot = slot with { Online = slot.Online with { Status = CoopWriteOutcome.Rejected } };
+            IdleLeaves++;
             return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.OK));
         }
 

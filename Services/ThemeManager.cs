@@ -16,6 +16,7 @@ namespace SoulLink.Services
         internal static DesktopPalette Palette { get; private set; } = DesktopPalette.DarkThemes[0];
         internal static event Action? AppearanceChanged;
         internal static bool AnimationsDisabled =>
+            App.Config?.Settings.DesktopLightweight == true ||
             App.Config?.Settings.EffectTier >= Models.AppSettings.EffectTierLevel.Low ||
             Environment.GetEnvironmentVariable("SOULLINK_NOANIM") == "1" || !SystemParameters.ClientAreaAnimation;
 
@@ -51,12 +52,21 @@ namespace SoulLink.Services
             catch { }
         }
 
-        public static void Apply()
+        public static void Apply() => ApplyPalette(null);
+
+        // Preview changes resources only. ConfigStore must never persist a temporary selection.
+        internal static void PreviewPalette(DesktopPalette preview, bool? cards = null) => ApplyPalette(preview, cards);
+
+        private static void ApplyPalette(DesktopPalette? preview, bool? cards = null)
         {
             var settings = App.Config?.Settings;
             int mode = settings?.ThemeMode ?? 0;
-            IsDark = mode == 2 || (mode == 0 && !SystemUsesLightTheme());
-            Palette = DesktopCustomArtwork.Resolve(settings, IsDark, IsDark ? settings?.DarkThemeId : settings?.LightThemeId);
+            IsDark = preview?.Dark ?? (mode == 2 || (mode == 0 && !SystemUsesLightTheme()));
+            Palette = preview ?? DesktopPalette.Resolve(IsDark, IsDark ? settings?.DarkThemeId : settings?.LightThemeId);
+            if (settings?.DesktopLightweight == true)
+                Palette = Palette with { IsPlain = true };
+            else if ((cards ?? settings?.DesktopThemeCards) != false && Palette.Trim is { } trim)
+                Palette = Palette with { CornerArt = DesktopThemeArt.Still(trim + "-corner") };
             var palette = Palette;
             Color Accent(byte alpha) => DesktopPalette.WithAlpha(palette.Accent, alpha);
             Color Surface(byte alpha) => DesktopPalette.WithAlpha(palette.Surface, alpha);
@@ -113,7 +123,8 @@ namespace SoulLink.Services
                     (DesktopPalette.WithAlpha(Colors.White, IsDark ? (byte)36 : (byte)102), .83), (Accent(52), 1));
             var motif = Geometry.Parse(palette.Id switch
             {
-                "P1" or "D3" or "L4" => "M2,22 L15,9 M5,19 L5,11 L13,3 A6,6 0 0 1 21,11 L17,15 L12,15 M16,16 L13,19 Z",
+                "P1" => "M12,2 V4 M5,16 C8,11 4,5 12,5 C20,5 16,11 19,16 Q12,19 5,16 Z M10,19 Q12,23 14,19 M7,13 H17",
+                "D3" or "L4" => "M2,22 L15,9 M5,19 L5,11 L13,3 A6,6 0 0 1 21,11 L17,15 L12,15 M16,16 L13,19 Z",
                 "sea" or "P3" or "D4" or "L5" => "M1,7 Q4,3 8,7 T16,7 Q20,3 23,7 M1,13 Q4,9 8,13 T16,13 Q20,9 23,13 M1,19 Q4,15 8,19 T16,19 Q20,15 23,19",
                 "berry" or "P2" or "L1" or "P5" => "M12,21 L3,12 C-3,4 6,-1 12,6 C18,-1 27,4 21,12 Z",
                 "P4" or "L2" or "L6" or "D7" => "M12,12 C-1,8 7,-3 12,7 C17,-3 25,8 12,12 C25,16 17,27 12,17 C7,27 -1,16 12,12 Z",
@@ -160,9 +171,8 @@ namespace SoulLink.Services
             styles["DesktopPopupAnimation"] = AnimationsDisabled ? PopupAnimation.None : PopupAnimation.Fade;
             SetBrush(styles, "PanelBackground", Surface(130));
             SetBrush(styles, "FieldBackground", Surface(palette.IsPlain ? (byte)225 : (byte)112));
-            bool hasCustomArtwork = palette.Id == DesktopCustomArtwork.Id;
-            SetBrush(styles, "ModuleSettingsSurface", hasCustomArtwork ? palette.Surface : Surface(160));
-            SetBrush(styles, "ModuleSettingsHeaderSurface", hasCustomArtwork ? palette.Surface : Colors.Transparent);
+            SetBrush(styles, "ModuleSettingsSurface", Surface(160));
+            SetBrush(styles, "ModuleSettingsHeaderSurface", Colors.Transparent);
             SetBrush(styles, "WindowBackground", palette.Base);
             SetBrush(styles, "ThemeGalleryFill", Surface(221));
             styles["DialogUnderlay"] = palette.IsPlain ? Ink(palette.Base) : Gradient(new Point(0, 0), new Point(1, 1),
@@ -176,8 +186,7 @@ namespace SoulLink.Services
             SetBrush(styles, "ButtonBorder", Accent(43));
             SetBrush(styles, "DisabledFill", DesktopPalette.WithAlpha(palette.Secondary, 55));
             SetBrush(styles, "DisabledStroke", DesktopPalette.WithAlpha(palette.Secondary, 85));
-            SetBrush(styles, "ControlAccentText", palette.Id == DesktopCustomArtwork.Id
-                ? DesktopCustomArtwork.TextOnAccent(palette.Accent) : IsDark ? palette.Base : Colors.White);
+            SetBrush(styles, "ControlAccentText", IsDark ? palette.Base : Colors.White);
             SetBrush(styles, "SubtleSurface", Accent(18));
             SetBrush(styles, "ScrollThumb", DesktopPalette.WithAlpha(palette.Secondary, 105));
             SetBrush(styles, "InputBg", palette.IsPlain ? palette.Surface : Surface(213));
@@ -226,6 +235,8 @@ namespace SoulLink.Services
                 };
             styles["AccentGradient"] = palette.IsPlain ? Ink(palette.Accent) : Gradient(new Point(0, 0), new Point(1, 1),
                 (palette.Accent, 0), (palette.Accent, .68), (palette.Motif, 1));
+            DesktopDecoration.Apply(styles, palette, settings?.DesktopCompact == true,
+                settings?.DesktopLightweight == true || (cards ?? settings?.DesktopThemeCards) == false);
             if (Application.Current.MainWindow is SoulLink.Views.MainWindow mainWindow)
             {
                 mainWindow.ApplyMainPageCardTheme();

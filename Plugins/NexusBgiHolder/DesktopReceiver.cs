@@ -9,8 +9,26 @@ internal sealed partial class HostLaunchAgent
 {
     private readonly Dictionary<string, string> _networkStatus = new();
 
-    private static void Record(LocalHostPair pair, string message) =>
-        ApplicationLog.Write("nexus-bgi-holder", message);
+    // The external receiver also calls this hook with UID, request and room
+    // details. Only fixed state transitions can be copied to the shared log.
+    private static void Record(LocalHostPair pair, string message)
+    {
+        var state = message switch
+        {
+            "已配对" => "paired",
+            "解除配对" => "unpaired",
+            "在线" => "online",
+            "暂停接令" or "暂停全部接令" => "paused",
+            "恢复接令" or "恢复全部接令" => "resumed",
+            "无法保存本机状态，请检查写入权限，正在重试。" => "save-failed",
+            "连接中断，正在重连。" => "reconnecting",
+            "未获授权，请在房间重新配对。" => "unauthorized",
+            _ when message.EndsWith("房间与配对不符，已拒绝接令。", StringComparison.Ordinal) => "pair-mismatch",
+            "本机已确认退出，清除启动记录" => "exit-confirmed",
+            _ => null
+        };
+        if (state != null) ApplicationLog.Write("nexus-bgi-holder", $"operation=receiver state={state}");
+    }
 
     private void Network(LocalHostPair pair, string message)
     {

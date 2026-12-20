@@ -2500,6 +2500,7 @@ public static partial class WebServer
 				}).ConfigureAwait(continueOnCapturedContext: false);
 				return;
 			}
+			var oldBuffer = (appSettings.RecordFps, appSettings.RecordQuality, appSettings.RecordKeepSeconds);
 			if (settingsDto.fps > 0)
 			{
 				appSettings.RecordFps = Math.Clamp(settingsDto.fps, 1, 30);
@@ -2556,22 +2557,14 @@ public static partial class WebServer
 			int num = 0;
 			try
 			{
-				foreach (Account item in AccountScope.Accounts(App.Config))
+				if (oldBuffer != (appSettings.RecordFps, appSettings.RecordQuality, appSettings.RecordKeepSeconds))
 				{
-					if (item == null || !(appSettings.RecordAccountIds?.Contains(item.Id) ?? false))
-					{
-						continue;
-					}
-					int num2 = AccountStateCenter.Get(item.Id)?.SessionId ?? 0;
-					if (num2 > 0)
-					{
-						RelayClient relayClient = RelayClient.FindBySession(num2);
-						if (relayClient != null && relayClient.IsConnected)
-						{
-							relayClient.RecordStartAsync(appSettings.RecordFps, appSettings.RecordQuality, appSettings.RecordKeepSeconds);
-							num++;
-						}
-					}
+					// Mirror the desktop settings path, including per-account login and opt-in checks.
+					// The response counts queued updates, as before. The console resolves each login again.
+					num = AccountScope.Accounts(App.Config).Count(item =>
+						appSettings.RecordAccountIds?.Contains(item.Id) == true &&
+						RelayClient.FindBySession(AccountStateCenter.Get(item.Id)?.SessionId ?? 0)?.AccountId == item.Id);
+					SoulLink.Views.ConsolePage.NotifyRecordingSettingsChanged();
 				}
 			}
 			catch

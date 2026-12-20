@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Plugins/CoopPots/PotSyncPlan.cs" Link="PotSyncPlan.cs" />
+    <Compile Include="../../Plugins/GameAutomation/Protocol.cs" Link="Protocol.cs" />
+    <Compile Include="../../Plugins/CoopDogfood/CoopRoomSettingsApi.Pots.cs" Link="Matching.cs" />
+    <Compile Include="../../Plugins/CoopDogfood/CoopRoomSettingsApi.History.cs" Link="History.cs" />
+    <None Include="../coop-seat-worker/Navigation/Routes/*.slroute.json" Link="%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

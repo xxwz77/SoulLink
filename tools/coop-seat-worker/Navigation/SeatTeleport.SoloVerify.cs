@@ -181,12 +181,16 @@ internal sealed partial class SeatTeleport
         {
             var replay = new SoloMapReplay(mapCanvas, mapCanvas, details, nextDetails);
             using var worker = new SeatTeleport(root, replay, vision, limit.Token);
+            bool direct = false;
+            worker.Diagnostic = stage => direct |= stage == "map-confirm-isolated";
             var watch = Stopwatch.StartNew();
             await worker.SelectFromMapAsync(point, null, new(SeatMapDrag.Position(measured)), measuredSlider, measured);
             var expected = measured.ToScreen(SeatMapFeatures.ImagePoint(point.Marker, 256));
-            if (replay.Clicks != 1 || replay.Confirmations != 1 || replay.PanelFrames is < 2 or > 4 ||
+            if (replay.Clicks != 1 || replay.Confirmations != 1 || replay.PanelFrames > 4 ||
+                replay.PanelFrames < (direct ? 1 : 2) ||
+                direct && !worker.Destinations.Isolated(point, measured, new Marker(replay.Clicked, false)) ||
                 replay.Clicked.DistanceTo(expected) > 3)
-                throw new InvalidDataException($"{route:00} 线 {replay.Clicks}/{replay.Confirmations}/{replay.PanelFrames} {replay.Clicked} 对 {expected} 未能在同一缩放核对两帧目标详情并确认传送。");
+                throw new InvalidDataException($"{route:00} 线 {replay.Clicks}/{replay.Confirmations}/{replay.PanelFrames} {replay.Clicked} 对 {expected} 未能在同一缩放确认传送。");
             Console.WriteLine($"{route:00} 地图缩放 {measuredSlider} · 详情通过 {replay.PanelFrames} 帧 · 点选 {replay.Clicks} 次 · 点击传送 {replay.Confirmations} 次 · {watch.ElapsedMilliseconds} 毫秒");
         }
 
@@ -214,7 +218,8 @@ internal sealed partial class SeatTeleport
         public Point Clicked { get; private set; }
         public bool Closed { get; private set; }
 
-        public Mat Capture() => Clicks == 0 || Closed
+        public Mat Capture() => Confirmations > 0 ? new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(33)) :
+            Clicks == 0 || Closed
             ? (++CanvasFrames == 1 ? canvas : nextCanvas).Clone()
             : (++PanelFrames == 1 ? panel : nextPanel).Clone();
 
@@ -234,7 +239,7 @@ internal sealed partial class SeatTeleport
             }
             if (Clicks != 0)
             {
-                if (Closed || Confirmations != 0 || PanelFrames < 2 || x is < 1650 or > 1720 || y is < 988 or > 1024)
+                if (Closed || Confirmations != 0 || PanelFrames < 1 || x is < 1650 or > 1720 || y is < 988 or > 1024)
                     throw UnexpectedInput();
                 Confirmations++;
                 return;
@@ -243,7 +248,11 @@ internal sealed partial class SeatTeleport
             Clicked = new(x, y);
         }
 
-        public void Press(string key) => throw UnexpectedInput();
+        public void Press(string key)
+        {
+            if (key != "F" || Closed || Confirmations != 0 || PanelFrames < 1 || Clicks != 1) throw UnexpectedInput();
+            Confirmations++;
+        }
 
         public void KeyDown(string key) => throw UnexpectedInput();
         public void KeyUp(string key) => throw UnexpectedInput();

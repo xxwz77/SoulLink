@@ -72,7 +72,7 @@ internal static class LanAgent
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (HttpRequestException ex) when (LanAgentStatus.IsAuthenticationFailure(ex))
         {
-            new LanAgentStatus(config.StateDirectory, "连接状态.txt").Set("A 端未接受本配对，手动代理已退出。请在 A 端核对或重新导出配对文件。");
+            new LanAgentStatus(config.StateDirectory, "连接状态.txt").Set("控制端未接受本配对，手动代理已退出。请在控制端核对或重新导出配对文件。");
         }
         finally
         {
@@ -98,7 +98,7 @@ internal sealed class LanAgentCommands(LanAgentConfiguration config, LanAgentCon
     private sealed record Receipt(string Id, bool? Ok, string Message)
     {
         internal LanAgentResult ToResult() => new(Id, Ok ?? false, Ok == null
-            ? "B 端上次执行时中断，结果未知，代理未重复执行该指令。" : Message);
+            ? "被控端上次执行时中断，结果未知，代理未重复执行该指令。" : Message);
     }
 
     private readonly LanAgentPrograms _programs = new(config);
@@ -126,12 +126,12 @@ internal sealed class LanAgentCommands(LanAgentConfiguration config, LanAgentCon
 
                 var command = await connection.PollAsync(ct, supportsSelfLogoff: LanAgentRdpLogoff.CanAdvertise(config)).ConfigureAwait(false);
                 if (!HasPairing()) return;
-                _status.Set("已连接 A 端，正在等待快捷动作。");
+                _status.Set("已连接控制端，正在等待快捷动作。");
                 delay = 1;
                 if (command != null)
                 {
                     if (!Guid.TryParse(command.Id, out Guid id) || id == Guid.Empty)
-                        throw new InvalidDataException("A 端返回了无效的快捷动作编号。");
+                        throw new InvalidDataException("控制端返回了无效的快捷动作编号。");
 
                     string path = ReceiptPath(id);
                     var receipt = LanAgentState.Read<Receipt>(path);
@@ -231,12 +231,12 @@ internal sealed class LanAgentStatus(string directory, string filename)
 
     internal static string Detail(Exception ex) => ex switch
     {
-        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } => "A 端未接受本配对，请核对账号和配对文件。",
-        HttpRequestException { StatusCode: HttpStatusCode status } => $"A 端返回 HTTP {(int)status}。",
-        HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => "TLS 校验失败，请核对 A 端证书指纹、地址和系统时间。",
-        HttpRequestException => "无法连接 A 端，请核对网络、地址和端口。",
-        OperationCanceledException => "A 端未在限时内响应。",
-        JsonException => "A 端响应或本地状态文件的格式无效。",
+        HttpRequestException { StatusCode: HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden } => "控制端未接受本配对，请核对账号和配对文件。",
+        HttpRequestException { StatusCode: HttpStatusCode status } => $"控制端返回 HTTP {(int)status}。",
+        HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError } => "TLS 校验失败，请核对控制端证书指纹、地址和系统时间。",
+        HttpRequestException => "无法连接控制端，请核对网络、地址和端口。",
+        OperationCanceledException => "控制端未在限时内响应。",
+        JsonException => "控制端响应或本地状态文件的格式无效。",
         _ => ex.Message
     };
 }

@@ -12,6 +12,7 @@ internal static class AccountHistoryDeletion
     [
         ("run-db/run.db", ["run", "state_span", "day_span", "raw_event", "bgi_native_task_index", "bgi_ingest_progress", "run_mora_revision"]),
         ("run-db/ingest.db", ["ingest_cursor"]),
+        ("game-archive.sqlite", ["archive_roles", "archive_snapshots", "archive_preferences"]),
         ("bgi-inventory.sqlite", ["inventory_scans", "inventory_protected_counts", "inventory_changes", "inventory_retention",
             "inventory_archive_state", "inventory_archive_imports", "inventory_clear_watermarks"]),
         ("miyoushe/miyoushe.db", ["my_role", "my_sign_log", "my_ledger_day", "my_ledger_month", "my_pull_log", "my_sign_task", "my_sign_batch",

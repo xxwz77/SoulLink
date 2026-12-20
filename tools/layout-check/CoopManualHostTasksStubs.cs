@@ -165,7 +165,15 @@ namespace SoulLink.Views
         private sealed record Profile(bool Main, string LocalAccountId, string Uid);
         private sealed record Notice(Guid LeaseId);
         private sealed record PresenceError(string? Error);
-        private readonly Profile _profile = new(true, "local", "123456789");
+        private readonly Profile _profile = new(configured.Role == LocalRole.Main, "local", "123456789");
+        private readonly SemaphoreSlim _write = new(1, 1);
+        private SemaphoreSlim WriteGate(CoopSelection selection) => _write;
+        internal CoopSelection? Standby { get; set; }
+        internal CoopSelection CurrentLeaseRole(CoopSelection selection) => Standby ?? selection;
+        internal Func<Guid, Guid, LocalRole, HttpStatusCode>? IdleRequest { get; set; }
+        internal bool AlternateStopped { get; private set; }
+        private bool RecordMainRoleManualStop(Profile profile) => StoppedWindow = true;
+        private bool RecordAlternateWaitingStop(CoopSelection selection, Profile profile) => AlternateStopped = true;
         private readonly TimeProvider _clock = TimeProvider.System;
         private readonly SemaphoreSlim _role = new(1, 1);
         private readonly ConcurrentDictionary<Guid, Notice> _pushedAssignments = new();
@@ -193,6 +201,8 @@ namespace SoulLink.Views
         private Task<HttpResponseMessage> SendAsync(Profile profile, string action, Guid command, Guid? lease,
             CancellationToken ct, LocalRole effectiveRole)
         {
+            if (action == "idle-offline" && IdleRequest != null)
+                return Task.FromResult(new HttpResponseMessage(IdleRequest(command, lease!.Value, effectiveRole)));
             if (AssignOnWaitingRead && lease.HasValue)
             {
                 PushAssignment(lease.Value);
@@ -204,7 +214,7 @@ namespace SoulLink.Views
         }
 
         internal Seat[] AuthorizedSeats() => [new(configured)];
-        internal bool IsAuthorized(CoopSelection selection) => Eligible && selection == configured;
+        internal bool IsAuthorized(CoopSelection selection) => Eligible && (selection == configured || selection == Standby);
         internal bool HasUniqueSessionBinding(CoopSelection selection) => IsAuthorized(selection);
         internal LocalRoleSettings? ReadRoleSettings(CoopSelection selection) => IsAuthorized(selection) ? new(true, "local") : null;
         internal RoleStatus? ReadRoleStatus(CoopSelection selection) => ReadRoleSettings(selection) is { } settings

@@ -5,17 +5,20 @@ namespace SoulLink.CoopSeat;
 internal sealed partial class SeatTeleport
 {
     private SeatTeleportCatalog? _neighbors;
+    // Keep selection and isolation on the same signed route catalog.
+    private SeatTeleportCatalog Destinations => _neighbors ??= catalog?.Invoke() ?? new SeatTeleportCatalog(bgiRoot);
 
     private IEnumerable<Point> NeighborPixels(SeatTeleportPoint target, MapTransform map)
     {
-        _neighbors ??= new SeatTeleportCatalog(bgiRoot);
-        foreach (var point in _neighbors.Nearby(target))
+        foreach (var point in Destinations.Nearby(target))
             yield return map.ToScreen(SeatMapFeatures.ImagePoint(point, 256));
     }
 
     // Separate the icons before clicking. Reacquire the map after zooming.
     private bool Crowded(SeatTeleportPoint target, MapTransform map, Point at) =>
-        NeighborPixels(target, map).Any(p => p.DistanceTo(at) < 38);
+        Destinations.Points.Any(p => p != target && p.Type == target.Type &&
+            p.Marker.DistanceTo(target.Marker) * .25 / map.Scale <= 39 &&
+            map.ToScreen(SeatMapFeatures.ImagePoint(p.Marker, 256)).DistanceTo(at) < 38);
 
     // Limit corrections to a small translation of an already verified terrain fit.
     // Two independent icons must agree. A player arrow alone never enables F.
@@ -46,7 +49,7 @@ internal sealed partial class SeatTeleport
         if (hit is { Locked: false } known && known.Center.DistanceTo(projected) < 9) return known;
         var center = FromNeighbors(frame, target, map, projected);
         if (center is not { } p) return hit is { } h && h.Center.DistanceTo(projected) < 9 ? h : null;
-        if (vision.WaypointBesidePlayer(frame, p) is { } beside) return new(beside, false);
+        if (vision.WaypointBesidePlayer(frame, p) is { } beside) return new(beside, false, Inferred: true);
         // Search only the inferred icon, excluding the nearby second waypoint.
         var area = new Rect(p.X - 22, p.Y - 29, 44, 58);
         if (vision.MapMarker(frame, area, false, false) is { } icon && icon.DistanceTo(p) <= 7 &&
@@ -57,7 +60,7 @@ internal sealed partial class SeatTeleport
         using var crop = new Mat(frame, new Rect(p.X - 16, p.Y - 16, 32, 32));
         using var arrow = new Mat();
         Cv2.InRange(crop, new Scalar(190, 168, 0), new Scalar(255, 255, 75), arrow);
-        return Cv2.CountNonZero(arrow) >= 150 ? new Marker(p, false) : null;
+        return Cv2.CountNonZero(arrow) >= 150 ? new Marker(p, false, Inferred: true) : null;
     }
 
     // A pin hidden behind the player distorts the contour used by the

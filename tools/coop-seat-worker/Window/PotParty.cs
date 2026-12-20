@@ -12,7 +12,6 @@ internal sealed partial class PotParty : IDisposable
     private static readonly TimeSpan PartyJoinWait = TimeSpan.FromMinutes(3);
     private static readonly Rect UidInputArea = new(90, 70, 1320, 102);
     private static readonly Rect SearchArea = new(1450, 75, 350, 114);
-    private static readonly Rect ApplyArea = new(1320, 178, 445, 735);
     private static readonly Rect FIconArea = new(1090, 325, 67, 430);
     private static readonly Rect WorldCountArea = new(560, 40, 800, 129);
     private static readonly Rect ProfileArea = new(32, 52, 840, 685);
@@ -97,7 +96,8 @@ internal sealed partial class PotParty : IDisposable
         throw new NavigationFailure(sawWorld ? "队伍标识不稳定或有冲突" : "未稳定识别原神主界面");
     }
 
-    public async Task AssembleAsync(string selfUid, string hostUid, string[] memberUids, CancellationToken ct)
+    public async Task AssembleAsync(string selfUid, string hostUid, string[] memberUids, CancellationToken ct,
+        IReadOnlyDictionary<string, byte[]>? roleImages = null)
     {
         ObjectDisposedException.ThrowIf(_disposed, this);
         var expected = memberUids.ToHashSet(StringComparer.Ordinal);
@@ -126,18 +126,20 @@ internal sealed partial class PotParty : IDisposable
         _round = round;
         using var join = CancellationTokenSource.CreateLinkedTokenSource(ct);
         join.CancelAfter(PartyJoinWait);
-        try { await AssembleRosterAsync(round, isHost, join.Token).ConfigureAwait(false); }
+        try { await AssembleRosterAsync(round, isHost, roleImages, join.Token).ConfigureAwait(false); }
         catch (OperationCanceledException) when (!ct.IsCancellationRequested && join.IsCancellationRequested)
         {
             throw new TimeoutException(isHost ? "等待并核验指定成员的联机队伍超时。" : "等待加入指定房主或核实完整队伍超时。");
         }
     }
 
-    private async Task AssembleRosterAsync(PartyRound round, bool isHost, CancellationToken ct)
+    private async Task AssembleRosterAsync(PartyRound round, bool isHost, IReadOnlyDictionary<string, byte[]>? roleImages,
+        CancellationToken ct)
     {
         var expected = round.Members;
         var present = new HashSet<string>(StringComparer.Ordinal) { round.Self };
         var accepted = new Dictionary<string, long>(StringComparer.Ordinal);
+        bool requested = false;
         var started = Stopwatch.GetTimestamp();
         long lastProbe = 0;
         long lastRequest = 0;
@@ -165,11 +167,17 @@ internal sealed partial class PotParty : IDisposable
                         && (!accepted.TryGetValue(applicant.Uid, out var acceptedAt)
                             || Stopwatch.GetElapsedTime(acceptedAt) >= TimeSpan.FromSeconds(35)))
                     {
-                        using var current = GameVision.CaptureIfAvailable(_game);
-                        if (current is not null && SameJoinRequest(frame, current, request) && (applicant.FromCard
-                            ? JoinCardUid(current) == applicant.Uid
-                            : JoinSeconds(current) is { } seconds && seconds >= 1 && seconds <= applicant.Seconds))
+                        using var current = GameVision.CaptureIfAvailable(_game, fresh: true);
+                        if (current is not null && SameJoinRequest(frame, current, request) &&
+                            ConfirmApplicant(current, applicant))
                         {
+                            if (roleImages?.TryGetValue(applicant.Uid, out var image) == true)
+                            {
+                                using var firstName = new Mat(frame, ApplicantNameArea);
+                                using var currentName = new Mat(current, ApplicantNameArea);
+                                RequireRoleName(firstName, image, host: false);
+                                RequireRoleName(currentName, image, host: false);
+                            }
                             ct.ThrowIfCancellationRequested();
                             _game.Click(request.X, request.Y);
                             accepted[applicant.Uid] = Stopwatch.GetTimestamp();
@@ -199,27 +207,39 @@ internal sealed partial class PotParty : IDisposable
                 && (lastProbe == 0 || Stopwatch.GetElapsedTime(lastProbe) >= TimeSpan.FromSeconds(4)))
             {
                 lastProbe = Stopwatch.GetTimestamp();
-                var roster = await ReadRosterAsync(round, player.Value, requireFull: !isHost, panelOpen: false, ct)
+                // Verify even a partially filled room now. Only the exact roster can start the route.
+                var roster = await ReadRosterAsync(round, player.Value, panelOpen: false, ct)
                     .ConfigureAwait(false);
                 if (roster is not null)
                 {
+                    // UID validation is mandatory for every peer. A manual join must not
+                    // bypass a configured nickname check by skipping the request screen.
+                    if (roleImages != null && roleImages.Keys.Any(uid => roster.Contains(uid) &&
+                        !(isHost ? accepted.ContainsKey(uid) : requested)))
+                        throw RosterMismatch("未能在申请时核实本轮成员的昵称截图。");
                     if (roster.SetEquals(expected)) return;
+                    foreach (var left in present.Except(roster)) accepted.Remove(left);
                     present = roster;
                 }
             }
             else if (player is 0 && !isHost
                 && (lastRequest == 0 || Stopwatch.GetElapsedTime(lastRequest) >= TimeSpan.FromSeconds(20)))
             {
-                await RequestHostAsync(round.Host, ct).ConfigureAwait(false);
+                requested = await RequestHostAsync(round.Host, roleImages?.GetValueOrDefault(round.Host), ct)
+                    .ConfigureAwait(false);
                 lastRequest = Stopwatch.GetTimestamp();
                 previousPlayer = null;
             }
             else if (player is > 0 && (isHost ? player != 1 : player == 1))
-                throw new InvalidOperationException("当前原神联机身份与本次房主配置不一致。");
+                throw RosterMismatch("当前原神联机身份与本次房主配置不一致。");
             else if (isHost && (player is 0 or 1)
                 && (lastRequest == 0 || Stopwatch.GetElapsedTime(lastRequest) >= TimeSpan.FromSeconds(2)))
             {
-                if (player == 0) present.IntersectWith([round.Self]);
+                if (player == 0 && present.Count > 1)
+                {
+                    present.IntersectWith([round.Self]);
+                    accepted.Clear();
+                }
                 lastRequest = Stopwatch.GetTimestamp();
                 ct.ThrowIfCancellationRequested();
                 _game.Press("Y");
@@ -233,50 +253,55 @@ internal sealed partial class PotParty : IDisposable
             : "未能加入指定房主，或未能在联机队伍内核实完整名单。");
     }
 
-    private async Task RequestHostAsync(string hostUid, CancellationToken ct)
+    private async Task<bool> RequestHostAsync(string hostUid, byte[]? hostImage, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        using var screens = new GameScreens();
         _game.Press("F2");
-        var input = await WaitForCoopUiAsync(FindHostSearchInput, PartyUiWait, ct).ConfigureAwait(false);
-        if (input is null)
+        var input = await WaitForCoopUiAsync<(bool Enter, Point Field)>(frame =>
+            FindHostSearchInput(frame) is { } hit ? (true, hit) :
+            screens.MatchesQuery(_game, frame, hostUid) ? (false, default) : null, PartyUiWait, ct).ConfigureAwait(false);
+        if (input is (true, var field))
         {
-            await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
-            return;
+            ct.ThrowIfCancellationRequested();
+            _game.Click(field.X, field.Y);
+            _game.KeyDown("Ctrl");
+            try { _game.Press("A"); }
+            finally { _game.KeyUp("Ctrl"); }
+            _game.InputText(hostUid);
         }
 
-        ct.ThrowIfCancellationRequested();
-        _game.Click(input.Value.X, input.Value.Y);
-        _game.KeyDown("Ctrl");
-        try { _game.Press("A"); }
-        finally { _game.KeyUp("Ctrl"); }
-        _game.InputText(hostUid);
-        Point? search = await WaitForCoopUiAsync<Point>(frame => FindHostSearchInput(frame) != null &&
-            ReadDigits(frame, UidInputArea).SetEquals([hostUid])
+        // The placeholder vanishes once the UID has been entered.
+        Point? search = input is null ? null : await WaitForCoopUiAsync<Point>(frame => screens.MatchesQuery(_game, frame, hostUid)
             ? GameVision.Match(frame, _templates["search"], SearchArea, UiThreshold) : null, PartyUiWait, ct)
             .ConfigureAwait(false);
         if (search is null)
         {
             await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
-            return;
+            return false;
         }
 
         ct.ThrowIfCancellationRequested();
         _game.Click(search.Value.X, search.Value.Y);
-        var apply = await WaitForCoopUiAsync(FindMatchingResult, PartyUiWait, ct).ConfigureAwait(false);
+        bool submitted = false;
+        using var identity = new Mat();
+        var apply = await WaitForCoopUiAsync(RememberResult, PartyUiWait, ct).ConfigureAwait(false);
         if (apply is { } button)
         {
+            if (hostImage != null) RequireRoleName(identity, hostImage, host: true);
             var verified = await ReadProfileUidAsync(new Point(350, button.Y), ct).ConfigureAwait(false);
             if (verified != hostUid)
             {
                 await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
-                if (verified is not null) throw new InvalidOperationException("搜索结果的原神资料与指定房主 UID 不符。");
-                return;
+                if (verified is not null) throw RosterMismatch("搜索结果的原神资料与指定房主 UID 不符。");
+                return false;
             }
-            var returned = await WaitForCoopUiAsync(FindMatchingResult, PartyUiWait, ct).ConfigureAwait(false);
+            var returned = await WaitForCoopUiAsync(RecheckResult, PartyUiWait, ct).ConfigureAwait(false);
             if (returned is { } position && SameUiPoint(position, button))
             {
                 ct.ThrowIfCancellationRequested();
                 _game.Click(position.X, position.Y);
+                submitted = true;
                 // The host can accept while the search panel is closing. Give the request
                 // time to leave its actionable state before sending any more input.
                 await WaitForCoopUiAsync<bool>(frame => FindMatchingResult(frame) is null ? true : null,
@@ -286,18 +311,28 @@ internal sealed partial class PotParty : IDisposable
 
         // Closing the search screen leaves the submitted join request active while the game loads.
         if (await WaitForCoopUiAsync<bool>(frame => IsMain(frame) ? false :
-            FindHostSearchInput(frame) is not null ? true : null, PartyUiWait, ct).ConfigureAwait(false) == true)
+            screens.IsSearchPanel(_game, frame) ? true : null, PartyUiWait, ct).ConfigureAwait(false) == true)
             await _game.ReturnMainAsync(ct, PartyUiWait).ConfigureAwait(false);
+        return submitted;
 
-        Point? FindMatchingResult(Mat frame)
+        Point? RememberResult(Mat frame)
         {
-            if (FindHostSearchInput(frame) is null) return null;
-            var result = GameVision.Match(frame, _templates["requestEnter"], ApplyArea, UiThreshold);
-            var otherRows = new Rect(ApplyArea.X, 310, ApplyArea.Width, ApplyArea.Bottom - 310);
-            return result is { Y: < 310 } &&
-                GameVision.Match(frame, _templates["requestEnter"], otherRows, UiThreshold) is null &&
-                ReadDigits(frame, UidInputArea).SetEquals([hostUid]) ? result : null;
+            if (FindMatchingResult(frame) is not { } result) return null;
+            using var name = new Mat(frame, SearchNameArea);
+            name.CopyTo(identity);
+            return result;
         }
+
+        Point? RecheckResult(Mat frame)
+        {
+            if (FindMatchingResult(frame) is not { } result) return null;
+            using var name = new Mat(frame, SearchNameArea);
+            if (hostImage != null) RequireRoleName(name, hostImage, host: true);
+            if (!SameIdentity(identity, name)) throw RosterMismatch("查看资料后搜索结果发生变化，未申请加入。");
+            return result;
+        }
+
+        Point? FindMatchingResult(Mat frame) => FindHostResult(frame, screens, hostUid);
     }
 
     private Point? FindHostSearchInput(Mat frame) =>
@@ -314,7 +349,7 @@ internal sealed partial class PotParty : IDisposable
             int wait = partyEditor ? (clock.ElapsedMilliseconds < 3000 ? 90 : 250) :
                 (clock.ElapsedMilliseconds < 3000 ? 300 : 600);
             await Task.Delay(wait, ct).ConfigureAwait(false);
-            using var frame = GameVision.CaptureIfAvailable(_game, fresh: partyEditor);
+            using var frame = GameVision.CaptureIfAvailable(_game, fresh: true);
             ct.ThrowIfCancellationRequested();
             if (clock.Elapsed >= budget) break;
             var current = frame is null ? null : observe(frame);
@@ -337,7 +372,7 @@ internal sealed partial class PotParty : IDisposable
         ? Math.Abs(a.X - b.X) <= 4 && Math.Abs(a.Y - b.Y) <= 4 : first == second;
 
     private async Task<HashSet<string>?> ReadRosterAsync(PartyRound round, int selfIndex,
-        bool requireFull, bool panelOpen, CancellationToken ct, Stopwatch? recheckWatch = null)
+        bool panelOpen, CancellationToken ct, Stopwatch? recheckWatch = null)
     {
         bool isHost = round.Self == round.Host;
         ct.ThrowIfCancellationRequested();
@@ -351,8 +386,8 @@ internal sealed partial class PotParty : IDisposable
         int? count = await ObserveRosterCountAsync(isHost, phase, limit, ct, opening: recheckWatch is null)
             .ConfigureAwait(false);
         if (count > round.Members.Count)
-            throw new InvalidOperationException("当前原神队伍人数超出联机授权名单。");
-        if (count is null || (requireFull && count != round.Members.Count) || selfIndex > count)
+            throw RosterMismatch("当前原神队伍人数超出联机授权名单。");
+        if (count is null || selfIndex > count)
         {
             await CloseRosterAsync(ct).ConfigureAwait(false);
             return null;
@@ -372,7 +407,7 @@ internal sealed partial class PotParty : IDisposable
                 return null;
             }
             if ((i == 1 && uid != round.Host) || !round.Members.Contains(uid) || !players.Add(uid))
-                throw new InvalidOperationException("当前原神队伍与联机授权名单不一致。");
+                throw RosterMismatch("当前原神队伍与联机授权名单不一致。");
 
             if (recheckWatch is null) phase.Restart();
             if (await ObserveRosterCountAsync(isHost, phase, limit, ct).ConfigureAwait(false) != memberCount)
@@ -516,9 +551,6 @@ internal sealed partial class PotParty : IDisposable
 
     private HashSet<string> ReadUids(Mat frame, Rect area) => ReadNumbers(frame, area,
         @"(?<![A-Za-z0-9])U\s*I\s*D\s*[:：]?\s*(?<uid>[0-9](?:\s*[0-9]){8,9})(?!\s*[0-9])");
-
-    private HashSet<string> ReadDigits(Mat frame, Rect area) => ReadNumbers(frame, area,
-        @"(?<![A-Za-z0-9])(?<uid>[0-9](?:\s*[0-9]){8,9})(?!\s*[0-9])");
 
     private HashSet<string> ReadNumbers(Mat frame, Rect area, string pattern)
     {

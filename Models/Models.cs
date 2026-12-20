@@ -1003,6 +1003,7 @@ namespace SoulLink.Models
 
         public string LightThemeId { get; set; } = "sea";
         public string DarkThemeId { get; set; } = "D8";
+        // 旧版原图配置仅随设置保留。主题选择和绘制不再读取用户图片。
         public CustomDesktopArtwork? LightCustomArtwork { get; set; }
         public CustomDesktopArtwork? DarkCustomArtwork { get; set; }
         public List<string> DesktopPinnedModuleIds { get; set; } = [];
@@ -1028,6 +1029,9 @@ namespace SoulLink.Models
 
         public bool DesktopClickParticles { get; set; } = true;
         public bool DesktopGlassMotion { get; set; } = true;
+        public bool DesktopThemeCards { get; set; } = true;
+        public bool DesktopLightweight { get; set; }
+        public bool DesktopCompact { get; set; }
 
         /// <summary>true=点击 RDP 画面才接收键鼠，移出画面立即释放</summary>
         public bool RdpCaptureOnClick { get; set; } = false;

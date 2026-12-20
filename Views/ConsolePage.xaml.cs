@@ -28,10 +28,11 @@ namespace SoulLink.Views
         private sealed class UserRow
         {
             public Account Account = new Account();
+            public CaptureControls? Capture;
             public RdpConsole? Console;
             public Button? Chip;
             public TextBlock? ChipText;
-            public TextBlock? ChipDot;
+            public TextBlock? ChipDot, ChipAlias;
             public CheckBox? OpenCheckBox;
         }
 
@@ -46,6 +47,7 @@ namespace SoulLink.Views
             {
                 if (ReferenceEquals(field, value)) return;
                 field = value;
+                if (_captureTick != null) RefreshCaptureToolbar();
                 if (IsLoaded) RefreshRawSideInput();
             }
         }
@@ -127,7 +129,9 @@ namespace SoulLink.Views
 
             // ★ 录制设置变更：勾上的账号立刻开始录，取消的停
             RecordingSettingsChanged -= OnRecordingSettingsChanged;
+            _bufferRequests = ReadBufferRequests();
             RecordingSettingsChanged += OnRecordingSettingsChanged;
+            ViewOps.IsVisibleChanged += (_, _) => RefreshCaptureToolbar();
 
             // ★ 3.2.8：保存请求看门狗（独立定时器，不依赖会话监控是否在跑）
             EnsureSaveRequestWatch();
@@ -187,6 +191,7 @@ namespace SoulLink.Views
             Unloaded += (_, __) =>
             {
                 StopRawSideInput();
+                StopCaptureWatch();
                 StopViewportAspectWatch();
                 DetachRdpWindowState();
                 EnsureFullScreenMenuWatch(false);
@@ -301,6 +306,7 @@ namespace SoulLink.Views
         private void OnRdpWindowStateChanged(object? sender, EventArgs e)
         {
             if (_changingFullScreenLayout || _rdpStateOwner == null) return;
+            RefreshCaptureToolbar();
             if (_rdpStateOwner.WindowState == WindowState.Minimized)
             {
                 CancelRdpEscape();
@@ -430,97 +436,63 @@ namespace SoulLink.Views
         //
         //   RDP 画面看不见的时候，保护层检查毫无意义，直接停掉即可。
 
-        /// <summary>
-        /// 按设置决定是否给这个账号开始录制。
-        ///
-        /// ★ 3.2.8：录制**由用户在 RDP 通用设置里按账号勾选**开启，
-        ///   这里只是把勾选结果翻译成一条 record 命令发给目标会话的代理。
-        ///   未勾选的账号完全不录。
-        /// </summary>
-        private async Task TryStartRecordingAsync(Account account)
+        private sealed record BufferRequest(ModuleMessaging.RdpTarget Address, int Fps, int Quality, int KeepSeconds);
+        private Dictionary<string, BufferRequest> _bufferRequests = new(StringComparer.Ordinal);
+
+        private static Dictionary<string, BufferRequest> ReadBufferRequests()
         {
-            try
-            {
-                if (account == null || !RdpConsole.UsesLocalSession(account)) return;
-                var s = App.Config.Settings;
-                // ★ 临时诊断：把判定过程写进日志，确认到底卡在哪一步
-                LogBus.Info("录屏判定", account.Caption + " id=" + account.Id
-                    + " 配置列表=[" + string.Join(",", s.RecordAccountIds ?? new System.Collections.Generic.List<string>()) + "]"
-                    + " 命中=" + (s.RecordAccountIds != null && s.RecordAccountIds.Contains(account.Id)));
-                if (s.RecordAccountIds == null || !s.RecordAccountIds.Contains(account.Id)) return;
-
-                int sid = AccountStateCenter.Get(account.Id)?.SessionId ?? 0;
-                if (sid <= 0)
-                {
-                    LogBus.Warn("录屏跳过", account.Caption + " 没有会话号");
-                    return;
-                }
-
-                var relay = SoulLink.Services.RelayClient.FindBySession(sid);
-                if (relay == null || !relay.IsConnected)
-                {
-                    LogBus.Warn("录屏跳过", account.Caption + " 注入通道未就绪（会话 " + sid + "）");
-                    return;
-                }
-
-                var r = await relay.RecordStartAsync(
-                    Math.Max(1, s.RecordFps),
-                    Math.Max(30, s.RecordQuality),
-                    Math.Max(5, s.RecordKeepSeconds)).ConfigureAwait(false);
-
-                // ★ 用 LogBus：Debug() 会被日志过滤器丢掉（不含失败/异常等关键词），
-                //   排查时看不到任何痕迹（实测踩过）。
-                if (r?.Ok == true)
-                    LogBus.Ok("录屏已开始", account.Caption + " · " + (r.Message ?? ""));
-                else
-                    LogBus.Error("录屏启动失败", account.Caption + " · " + (r?.Message ?? "无响应"));
-            }
-            catch (Exception ex) { LogBus.Error("录屏启动异常", ex.Message); }
+            var settings = App.Config.Settings;
+            var requests = new Dictionary<string, BufferRequest>(StringComparer.Ordinal);
+            foreach (string id in settings.RecordAccountIds ?? [])
+                if (WebServer.MessagingScreenshotAccount(id) is { } account)
+                    requests[id] = new(ModuleMessaging.RdpTarget.From(account),
+                        settings.RecordFps, settings.RecordQuality, settings.RecordKeepSeconds);
+            return requests;
         }
 
-        /// <summary>设置里改了录制选项后，把所有已投送的账号同步一遍。</summary>
         public static void NotifyRecordingSettingsChanged() => RecordingSettingsChanged?.Invoke();
         private static event Action? RecordingSettingsChanged;
 
         private void OnRecordingSettingsChanged()
         {
-            try
+            if (!Dispatcher.CheckAccess())
             {
-                var ids = App.Config.Settings.RecordAccountIds;
-                foreach (var t in _tiles)
-                {
-                    var acc = t.Row?.Account;
-                    if (acc == null) continue;
-
-                    bool wanted = ids != null && ids.Contains(acc.Id);
-                    if (wanted)
-                    {
-                        _ = TryStartRecordingAsync(acc);   // 勾上 → 开始/更新参数
-                    }
-                    else
-                    {
-                        // 取消勾选 → 停止录制（释放内存缓冲）
-                        _ = StopRecordingAsync(acc);
-                    }
-                }
+                _ = Dispatcher.InvokeAsync(OnRecordingSettingsChanged);
+                return;
             }
-            catch { }
+
+            // 常规 RDP 设置的保存也会通知这里。只处理发生变化的缓存，不触及长录制。
+            var previous = _bufferRequests;
+            _bufferRequests = ReadBufferRequests();
+            foreach (string id in previous.Keys.Union(_bufferRequests.Keys))
+            {
+                previous.TryGetValue(id, out var before);
+                _bufferRequests.TryGetValue(id, out var now);
+                if (before == now || WebServer.MessagingScreenshotAccount(id) is not { } account ||
+                    ModuleMessaging.RdpTarget.From(account) != (now ?? before)!.Address) continue;
+                _ = ChangeRecordingBufferAsync(account, now != null);
+            }
+            RefreshCaptureToolbar();
         }
 
-        /// <summary>停止某账号的录制。</summary>
-        private async Task StopRecordingAsync(Account account)
+        private Task TryStartRecordingAsync(Account account) => ChangeRecordingBufferAsync(account, true);
+
+        private async Task ChangeRecordingBufferAsync(Account account, bool enabled)
         {
             try
             {
-                if (!RdpConsole.UsesLocalSession(account)) return;
-                int sid = AccountStateCenter.Get(account.Id)?.SessionId ?? 0;
-                if (sid <= 0) return;
-                var relay = SoulLink.Services.RelayClient.FindBySession(sid);
-                if (relay == null || !relay.IsConnected) return;
-                var r = await relay.RecordStopAsync().ConfigureAwait(false);
-                if (r?.Ok == true) LogBus.Info("录屏已停止", account.Caption);
+                if (!Dispatcher.CheckAccess())
+                {
+                    await Dispatcher.InvokeAsync(() => ChangeRecordingBufferAsync(account, enabled)).Task.Unwrap();
+                    return;
+                }
+                if (!ReferenceEquals(WebServer.MessagingScreenshotAccount(account.Id), account) ||
+                    (App.Config.Settings.RecordAccountIds?.Contains(account.Id) == true) != enabled) return;
+                var result = await DesktopRecording.SetBufferAsync(account, enabled, RdpSessionOperation.DesktopExitToken);
+                if (!result.Ok) LogBus.Warn("录屏缓存更新失败", account.Caption + " · " + result.Message);
+                else LogBus.Info(enabled ? "录屏缓存已启用" : "录屏缓存已关闭", account.Caption);
             }
-            catch (Exception ex) { LogBus.Error("录屏停止异常", ex.Message); }
+            catch (Exception ex) { LogBus.Error("录屏缓存更新异常", ex.Message); }
         }
 
         /// <summary>
@@ -529,7 +501,7 @@ namespace SoulLink.Views
         ///
         /// ★ 为什么需要它：保存操作必须经由 RelayClient（进程内注册表），
         ///   外部进程拿不到那个静态表，所以只能让主程序自己执行。
-        ///   现在没有 UI 的"保存"按钮，先用这个文件触发来验证录制内容。
+        ///   控制台按钮只保存当前会话，此调试入口保留批量保存行为。
         /// </summary>
         private void PollSaveRequest()
         {
@@ -564,21 +536,9 @@ namespace SoulLink.Views
         {
             try
             {
-                if (!RdpConsole.UsesLocalSession(account)) return;
-                int sid = AccountStateCenter.Get(account.Id)?.SessionId ?? 0;
-                if (sid <= 0) { LogBus.Warn("保存失败", account.Caption + " 无会话"); return; }
-                var relay = SoulLink.Services.RelayClient.FindBySession(sid);
-                if (relay == null || !relay.IsConnected) { LogBus.Warn("保存失败", account.Caption + " 通道未就绪"); return; }
-
-                // 目录：录制回放\<用户名-昵称>\<时间-手动>
-                string tag = string.IsNullOrWhiteSpace(account.DisplayName)
-                    ? account.UserName
-                    : account.UserName + "-" + account.DisplayName;
-                var r = await relay.SaveRecordingAsync(tag, "手动", 30, 0).ConfigureAwait(false);
-                if (r?.Ok == true)
-                    LogBus.Ok("缓冲已保存", account.Caption + " · " + r.Message);
-                else
-                    LogBus.Error("保存失败", account.Caption + " · " + (r?.Message ?? "无响应"));
+                var result = await DesktopRecording.SaveReplayAsync(account, RdpSessionOperation.DesktopExitToken);
+                if (result.Ok) LogBus.Ok("缓冲已保存", account.Caption + " · " + result.Directory);
+                else LogBus.Error("保存失败", account.Caption + " · " + result.Message);
             }
             catch (Exception ex) { LogBus.Error("保存异常", ex.Message); }
         }
@@ -624,6 +584,7 @@ namespace SoulLink.Views
             ConsoleTrustEntries.SetActive(true);
             RefreshRemoteViewportMask();
             StartViewportAspectWatch();
+            StartCaptureWatch();
             try
             {
                 EnsureShieldWatch();
@@ -642,6 +603,7 @@ namespace SoulLink.Views
         public void OnPageDeactivated()
         {
             ConsoleTrustEntries.SetActive(false);
+            StopCaptureWatch();
             StopViewportAspectWatch();
             try
             {
@@ -1708,14 +1670,23 @@ namespace SoulLink.Views
                     ? row.Account.UserName : row.Account.Caption;
                 var chip = row.Chip ??= MakeChip(caption, row);
                 row.ChipText!.Text = caption;
-                chip.ToolTip = row.Account.Caption;
-                AutomationProperties.SetName(chip, caption);
-                row.ChipDot!.Visibility = _generalSettingsInSidebar && !_openedIds.Contains(row.Account.Id)
-                    ? Visibility.Collapsed : Visibility.Visible;
-                if(!RefreshNativePictureHeader(row))
-                    row.ChipDot!.Foreground = row.Console?.IsConnected == true
-                        ? UiBrush.Get("MintBrush")
-                        : UiBrush.Get("TextSecondary");
+                string alias = row.Account.Caption;
+                if (row.ChipAlias is { } subtitle)
+                {
+                    subtitle.Text = alias;
+                    subtitle.Visibility = string.IsNullOrWhiteSpace(alias) || string.Equals(caption, alias, StringComparison.OrdinalIgnoreCase)
+                        ? Visibility.Collapsed : Visibility.Visible;
+                }
+                bool unopened = _generalSettingsInSidebar && !_openedIds.Contains(row.Account.Id);
+                string identity = row.ChipAlias?.Visibility == Visibility.Visible ? $"{caption} · {alias}" : caption;
+                chip.ToolTip = unopened ? $"{identity} · 未打开" : identity;
+                AutomationProperties.SetName(chip, (string)chip.ToolTip);
+                var dot = row.ChipDot!;
+                dot.Text = unopened ? "+" : "\u25CF";
+                dot.FontSize = unopened ? 15 : 7;
+                if (!RefreshNativePictureHeader(row))
+                    dot.SetResourceReference(TextBlock.ForegroundProperty,
+                        row.Console?.IsConnected == true ? "MintBrush" : "TextSecondary");
                 chips.Add(chip);
                 if (ReferenceEquals(_viewing ?? _idleTarget, row)) selectedChip = chip;
             }
@@ -1798,9 +1769,11 @@ namespace SoulLink.Views
         {
             if (_generalSettingsInSidebar)
             {
-                chip.Background = selected ? UiBrush.Get("DesktopAccent") : Brushes.Transparent;
+                if (selected) chip.SetResourceReference(BackgroundProperty, "DesktopSelection");
+                else chip.Background = Brushes.Transparent;
+                chip.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
                 chip.BorderBrush = Brushes.Transparent;
-                chip.Foreground = UiBrush.Get(selected ? "ControlAccentText" : "TextPrimary");
+                chip.SetResourceReference(ForegroundProperty, selected ? "DesktopAccent" : "TextSecondary");
                 AutomationProperties.SetItemStatus(chip, selected ? "当前页签" : string.Empty);
                 return;
             }
@@ -1824,7 +1797,9 @@ namespace SoulLink.Views
             if (_generalSettingsInSidebar)
             {
                 chip.Style = (Style)FindResource("DesktopButton");
-                chip.Padding = new Thickness(9, 7, 9, 7);
+                chip.Padding = new Thickness(9, 4, 9, 4);
+                chip.Height = 32;
+                chip.BorderThickness = new Thickness(0);
                 chip.Margin = new Thickness(0, 0, 3, 0);
                 if (row == null)
                     sp.Children.Add(new TextBlock { FontFamily = new FontFamily("Segoe MDL2 Assets"),
@@ -1849,7 +1824,19 @@ namespace SoulLink.Views
                 FontSize = _generalSettingsInSidebar ? 12.5 : 11.5,
                 VerticalAlignment = VerticalAlignment.Center
             };
+            if (_generalSettingsInSidebar)
+            {
+                label.FontWeight = FontWeights.SemiBold;
+                label.MaxWidth = 120;
+                label.TextTrimming = TextTrimming.CharacterEllipsis;
+            }
             sp.Children.Add(label);
+            if (_generalSettingsInSidebar && row != null)
+            {
+                row.ChipAlias = new TextBlock { Margin = new Thickness(7, 0, 0, 0), FontSize = 13,
+                    MaxWidth = 110, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
+                sp.Children.Add(row.ChipAlias);
+            }
             chip.Content = sp;
 
             chip.Click += (_, __) =>
@@ -2494,6 +2481,8 @@ namespace SoulLink.Views
         {
             if (GeneralSettingsPanel.Parent is Panel panel) panel.Children.Remove(GeneralSettingsPanel);
             _generalSettingsInSidebar = true;
+            // The desktop title bar owns navigation, batch selection and layout in this host.
+            ConfigChipHost.Visibility = BtnLayout.Visibility = IdleLayout.Visibility = Visibility.Collapsed;
             GeneralSettingsPanel.Visibility = Visibility.Visible;
             return GeneralSettingsPanel;
         }
@@ -2526,9 +2515,9 @@ namespace SoulLink.Views
             if (!idle || _idleTarget is not { } row) return;
             bool opened = _openedIds.Contains(row.Account.Id);
             IdleCaption.Text = (string.IsNullOrWhiteSpace(row.Account.UserName) ? row.Account.Caption : row.Account.UserName) + "   ·   RDP";
-            IdleTitle.Text = opened ? "画面已打开" : "未连接";
-            IdleHint.Text = opened ? "可返回已打开的会话" : "暂无实时画面";
-            IdleOpenLabel.Text = opened ? "返回画面" : "重连画面";
+            IdleTitle.Text = opened ? "画面已打开" : _openedIds.Count == 0 ? "还没有打开的画面" : "当前账号尚未打开画面";
+            IdleHint.Text = opened ? "可返回已打开的会话" : "在上方选择账号，再打开桌面。断开画面后 Windows 仍保持登录。";
+            IdleOpenLabel.Text = opened ? "返回画面" : $"打开 {row.Account.Caption} 画面";
             IdleDisconnect.IsEnabled = opened;
             IdleAspect.IsChecked = ViewportAspectRequested;
         }
@@ -2555,7 +2544,9 @@ namespace SoulLink.Views
             RenderTabs();
         }
 
-        private void ShowConnections_Click(object sender, RoutedEventArgs e)
+        private void ShowConnections_Click(object sender, RoutedEventArgs e) => ChooseConnections();
+
+        internal void ChooseConnections()
         {
             _choosingConnections = true;
             ShowConfigPage();
@@ -3901,6 +3892,8 @@ namespace SoulLink.Views
 
         public void DisposeConsoles()
         {
+            RecordingSettingsChanged -= OnRecordingSettingsChanged;
+            StopCaptureWatch();
             CloseAllNativeTabs();
             DetachRdpWindowState();
             foreach (var r in _rows) { try { r.Console?.Dispose(); } catch { } }

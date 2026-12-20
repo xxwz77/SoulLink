@@ -67,7 +67,9 @@ public sealed partial class GameAutomation
             phase = code;
             phaseDescription = description;
             Connected |= code == "worker";
-            if (code.StartsWith("solo-retry-", StringComparison.Ordinal) || emitted.Add(code)) Write(code, description);
+            if (code is "pot-move-retry" or "pot-face-retry" or "pot-replay" ||
+                code.StartsWith("solo-retry-", StringComparison.Ordinal) || emitted.Add(code))
+                Write(code, description);
         }
 
         internal void WorkerDiagnostic(string value)

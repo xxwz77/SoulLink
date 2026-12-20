@@ -36,6 +36,17 @@ Require(first.UsingCharacter == "2" && CoopGuestLaunchConfiguration.ReadOrCreate
 CoopRideMember[] members = Enumerable.Range(1, 4)
     .Select(i => new CoopRideMember(Guid.NewGuid(), $"11111111{i}", $"队友{i}", i)).Reverse().ToArray();
 string independentGroup = CoopRideRules.IndependentGuestGroup;
+static bool NoBgiLookup(string group) => throw new Exception($"Unexpected BetterGI group lookup: {group}");
+Require(CoopRideRules.IsStandbyGroupAvailable(independentGroup, true, NoBgiLookup) &&
+    CoopRideRules.IsStandbyGroupAvailable("legacy-group", true, NoBgiLookup),
+    "Scheduled standby accepts both lightweight bindings without requiring a BetterGI group.");
+Require(!CoopRideRules.IsStandbyGroupAvailable(independentGroup, false, NoBgiLookup) &&
+    !CoopRideRules.IsStandbyGroupAvailable("", true, NoBgiLookup) &&
+    !CoopRideRules.IsStandbyGroupAvailable(independentGroup + "/other", true, NoBgiLookup),
+    "A disabled lightweight executor, absent binding or unrelated path cannot enable scheduled standby.");
+Require(CoopRideRules.IsStandbyGroupAvailable("existing-group", false, group => group == "existing-group") &&
+    !CoopRideRules.IsStandbyGroupAvailable("missing-group", false, group => group == "existing-group"),
+    "Scheduled BetterGI standby still requires the selected group on the current account.");
 Require(CoopRideRules.SelectRideExecutor(independentGroup, true, members[0].Seat, members) == CoopRideRules.RideExecutor.IndependentGuest &&
     CoopRideRules.SelectRideExecutor("legacy-group", true, members[0].Seat, members) == CoopRideRules.RideExecutor.IndependentGuest &&
     CoopRideRules.SelectRideExecutor("legacy-group", true, members[^1].Seat, members) == CoopRideRules.RideExecutor.BetterGi &&
@@ -129,4 +140,11 @@ static void Require(bool condition, string description)
 namespace SoulLink.Services
 {
     internal sealed record CoopRideMember(Guid Seat, string Uid, string Name, int Position, byte[]? NameImageBase64 = null);
+
+    internal static class CoopRideLaunch
+    {
+        // Like the desktop filename check, reject the slash in the lightweight executor's logical ID.
+        internal static bool ValidGroupName(string value) =>
+            !string.IsNullOrWhiteSpace(value) && value.IndexOfAny(Path.GetInvalidFileNameChars()) < 0;
+    }
 }

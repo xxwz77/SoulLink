@@ -30,10 +30,30 @@ internal sealed class PreflightMap : IDisposable
     public void Dispose() => Take()?.Dispose();
 }
 
+// All search coordinates are hints. Only the fitted geometry of this frame
+// may be returned to the input code. Scale refers to the 480 x 270 query.
+internal readonly record struct OverviewSearch(int Slider, WorldPoint? Center, WorldPoint? Alternate, bool AllowGlobal)
+{
+    internal static bool InAtlas(WorldPoint at)
+    {
+        var p = SeatMapFeatures.ImagePoint(at, 256);
+        return p.X is > 0 and < 5632 && p.Y is > 0 and < 4864;
+    }
+
+    internal bool Valid => Slider is >= 464 and <= 616 &&
+        (Center is not { } a || InAtlas(a)) && (Alternate is not { } b || InAtlas(b));
+
+    internal static bool Accept(MapTransform map, int slider) =>
+        slider is >= 464 and <= 616 && Math.Abs(map.Rotation) <= 1.25 &&
+        SeatMapDrag.ScaleMatches(map, slider) && InAtlas(SeatMapDrag.Position(map));
+}
+
 internal interface IMapFeatures : IDisposable
 {
     bool ContainsFeatures(WorldPoint at);
     MapTransform? Locate(Mat gray, Mat? mask, WorldPoint? prior);
+    MapTransform? LocateOverview(Mat gray, Mat mask, OverviewSearch search) =>
+        search.AllowGlobal ? Locate(gray, mask, null) : null;
 }
 
 // The active route only sees indexed blocks covered by its signed plan. Fall
@@ -153,13 +173,10 @@ internal sealed class SeatMapFeatures : IMapFeatures
             if (!float.IsFinite(point.X) || !float.IsFinite(point.Y) || point.X < 0 || point.Y < 0 || point.X >= width || point.Y >= height)
                 throw new InvalidDataException("地图特征点坐标损坏。");
             _points[i] = point;
-            if (layer == 2048)
-            {
-                var key = CellAt(point);
-                if (!_cells.TryGetValue(key, out var list))
-                    _cells.Add(key, list = []);
-                list.Add(i);
-            }
+            var key = CellAt(point);
+            if (!_cells.TryGetValue(key, out var list))
+                _cells.Add(key, list = []);
+            list.Add(i);
         }
         _bytes = ReadDescriptors(map + ".mat.png");
         try
@@ -217,7 +234,21 @@ internal sealed class SeatMapFeatures : IMapFeatures
         return false;
     }
 
-    public MapTransform? Locate(Mat gray, Mat? mask, WorldPoint? prior)
+    public MapTransform? Locate(Mat gray, Mat? mask, WorldPoint? prior) =>
+        LocateCore(gray, mask, prior, null);
+
+    public MapTransform? LocateOverview(Mat gray, Mat mask, OverviewSearch search) =>
+        _layer == 256 && search.Valid ? LocateCore(gray, mask, null, search) : null;
+
+    internal MapTransform? LocateOverviewWindow(Window window, Mat gray, Mat mask, OverviewSearch search)
+    {
+        var own = local;
+        local = window;
+        try { return LocateOverview(gray, mask, search); }
+        finally { local = own; }
+    }
+
+    private MapTransform? LocateCore(Mat gray, Mat? mask, WorldPoint? prior, OverviewSearch? search)
     {
         using var descriptors = new Mat();
         using var inputMask = mask is null ? null : InputArray.Create(mask);
@@ -225,13 +256,11 @@ internal sealed class SeatMapFeatures : IMapFeatures
         if (descriptors.Empty() || keypoints.Length < 8)
             return null;
 
-        Point2f[] trainPoints;
-        IEnumerable<DMatch> candidates;
-        if (_layer == 2048)
+        // Extract once even when a stale prior misses and a global retry is allowed.
+        MapTransform? Local(WorldPoint expected)
         {
-            if (prior is not { } expected)
-                throw new InvalidOperationException("局部小地图匹配需要可验证的参考位置。");
             EnsureLocal(ImagePoint(expected, _layer));
+            IEnumerable<DMatch> candidates;
             if (local.Descriptors is null || local.Points.Length < 8)
                 return null;
             if (local.Descriptors.Type() == MatType.CV_32FC1)
@@ -241,17 +270,27 @@ internal sealed class SeatMapFeatures : IMapFeatures
                     .Where(pair => pair.Length == 2 && pair[0].Distance < .77 * pair[1].Distance).Select(pair => pair[0]);
             }
             else candidates = LocalMatches(descriptors, local.Descriptors);
-            trainPoints = local.Points;
-        }
-        else
-        {
-            EnsureGlobal();
-            candidates = _global!.KnnMatch(descriptors, 2)
-                .Where(pair => pair.Length == 2 && pair[0].Distance < .77 * pair[1].Distance)
-                .Select(pair => pair[0]);
-            trainPoints = _points;
+            return Fit(gray, keypoints, candidates, local.Points, expected, search);
         }
 
+        if (_layer == 2048)
+            return Local(prior ?? throw new InvalidOperationException("局部小地图匹配需要可验证的参考位置。"));
+        if (search is { } query)
+        {
+            if (query.Center is { } center && Local(center) is { } primary) return primary;
+            if (query.Alternate is { } alternate && Local(alternate) is { } secondary) return secondary;
+            if (!query.AllowGlobal) return null;
+        }
+        EnsureGlobal();
+        var global = _global!.KnnMatch(descriptors, 2)
+            .Where(pair => pair.Length == 2 && pair[0].Distance < .77 * pair[1].Distance)
+            .Select(pair => pair[0]);
+        return Fit(gray, keypoints, global, _points, prior, search);
+    }
+
+    private MapTransform? Fit(Mat gray, KeyPoint[] keypoints, IEnumerable<DMatch> candidates,
+        Point2f[] trainPoints, WorldPoint? prior, OverviewSearch? search)
+    {
         var matches = candidates.OrderBy(match => match.Distance).DistinctBy(match => match.TrainIdx).ToArray();
         if (matches.Length < 8)
             return null;
@@ -275,8 +314,13 @@ internal sealed class SeatMapFeatures : IMapFeatures
         if (!double.IsFinite(transform.Scale) || transform.Scale is < 0.20 or > 6 ||
             (_layer == 256 && Math.Abs(transform.Rotation) > 2.5))
             return null;
-        if (prior is { } anchor && WorldPosition(transform.ToMap(gray.Width / 2.0, gray.Height / 2.0), _layer).DistanceTo(anchor) > 90)
+        if (search is { } query &&
+            !OverviewSearch.Accept(transform with { A = transform.A / 4, B = transform.B / 4 }, query.Slider))
             return null;
+        // The 7 x 7 overview window is at least 288 atlas pixels from its
+        // search seed to each edge. Leave room for independent inliers.
+        if (prior is { } anchor && !(WorldPosition(transform.ToMap(gray.Width / 2.0, gray.Height / 2.0), _layer)
+            .DistanceTo(anchor) <= (search.HasValue ? 880 : 90))) return null;
         return transform;
     }
 
@@ -370,7 +414,30 @@ internal sealed class SeatMapFeatures : IMapFeatures
         _global = new FlannBasedMatcher();
         _global.Add([_floatDescriptors]);
         _global.Train();
-        _bytes.Dispose();
+        // Keep the byte atlas for subsequent local windows after a full search.
+    }
+
+    internal int? CountViewport(WorldPoint center, int slider)
+    {
+        if (_layer != 256 || slider is < 464 or > 616 || !OverviewSearch.InAtlas(center)) return null;
+        var p = ImagePoint(center, 256);
+        var unit = .25 / SeatMapDrag.PixelsPerUnit(slider);
+        double left = p.X - 960 * unit, right = p.X + 960 * unit;
+        double top = p.Y - 540 * unit, bottom = p.Y + 540 * unit;
+        int count = 0;
+        for (int y = Math.Max(0, (int)top / Cell); y <= (int)bottom / Cell; y++)
+        for (int x = Math.Max(0, (int)left / Cell); x <= (int)right / Cell; x++)
+        {
+            if (!_cells.TryGetValue((x, y), out var bucket)) continue;
+            if (x * Cell >= left && (x + 1) * Cell <= right && y * Cell >= top && (y + 1) * Cell <= bottom)
+                count += bucket.Count;
+            else foreach (var i in bucket)
+            {
+                var at = _points[i];
+                if (at.X >= left && at.X <= right && at.Y >= top && at.Y <= bottom) count++;
+            }
+        }
+        return count;
     }
 
     private IEnumerable<List<int>> Neighborhood((int X, int Y) cell)

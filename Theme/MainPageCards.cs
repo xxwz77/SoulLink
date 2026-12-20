@@ -23,13 +23,18 @@ internal sealed class MainPageCards : DependencyObject
             Brush background = themeBrush.CloneCurrentValue();
 
             var palette = Services.ThemeManager.Palette;
-            if (!palette.IsPlain && palette.Id != DesktopCustomArtwork.Id)
+            if (!palette.IsPlain)
             {
+                // The opacity binding is the sole transparency control. Preserve the theme's
+                // pigments without multiplying its alpha into the user's slider a second time.
                 var tint = palette.Dark ? Color.FromRgb(12,15,34) : Colors.White;
-                if (background is SolidColorBrush solid) solid.Color = tint;
+                Color Opaque(Color color) => palette.IsDefault || palette.IsEdition || palette.CornerArt != null
+                    ? Color.FromRgb(color.R, color.G, color.B)
+                    : DesktopPalette.Mix(tint, color, .12);
+                if (background is SolidColorBrush solid) solid.Color = palette.IsDefault || palette.IsEdition || palette.CornerArt != null ? Opaque(solid.Color) : tint;
                 else if (background is GradientBrush gradient)
                     foreach (GradientStop stop in gradient.GradientStops)
-                        stop.Color = DesktopPalette.Mix(tint, stop.Color, .12);
+                        stop.Color = Opaque(stop.Color);
             }
 
             BindingOperations.SetBinding(background, Brush.OpacityProperty, new Binding

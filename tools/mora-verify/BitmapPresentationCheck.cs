@@ -805,9 +805,11 @@ internal static class BitmapPresentationCheck
             var attempt = new EnduranceAttempt(EnduranceSlot.A2, Guid.NewGuid());
             var scope = new NativeManualScope(attempt.Id, 1, 1, 1, Width, Height, 1, 1);
             var desk = new QuietDesktop();
-            var gate = new NativeManualInputController(attempt.Id, manualPollTimeout: TimeSpan.FromMilliseconds(timeout));
+            bool clipboard = false;
+            var gate = new NativeManualInputController(attempt.Id, manualPollTimeout: TimeSpan.FromMilliseconds(timeout))
+                { ClipboardAccess = active => clipboard = active };
             Check(gate.Pump(() => scope, desk) && gate.PollWaitMs(true) == 100 && gate.Unlock(scope) &&
-                  gate.Pump(() => scope, desk), "manual probe and takeover");
+                  !clipboard && gate.Pump(() => scope, desk) && clipboard, "clipboard only after acknowledged manual takeover");
             uint budget = timeout == 20 ? 20u : 100u;
             Check(gate.PollWaitMs(false) == 100 && gate.PollWaitMs(true) == budget, "hidden or unsupported wait");
             if (timeout is 0 or 20)
@@ -835,7 +837,7 @@ internal static class BitmapPresentationCheck
             }
             desk.Sent.Clear();
             Check(gate.Enqueue(scope, new(NativeManualAction.ButtonDown, 1)) &&
-                gate.Pump(() => null, desk) && gate.PollWaitMs(true) == 100 &&
+                gate.Pump(() => null, desk) && !clipboard && gate.PollWaitMs(true) == 100 &&
                 desk.Sent.SequenceEqual(new[] { NativeManualAction.Relock }), "input survived loss of focus");
         }
     }

@@ -57,6 +57,22 @@ public static partial class ModuleMessaging
 
         internal string Stamp() => Convert.ToHexString(HMACSHA256.HashData(RdpStampKey, JsonSerializer.SerializeToUtf8Bytes(this)));
     }
+    // Only the document entry point crosses the boundary. The active
+    // editor owns format checks, unsaved changes and its window lifetime.
+    public static void OpenModuleDocument(string moduleId, string? path, Action<string> saved)
+    {
+        Application.Current.Dispatcher.VerifyAccess();
+        if (DesktopPlugins.GetActive(moduleId) is not IServiceProvider provider ||
+            provider.GetService(typeof(Action<string, Action<string>>)) is not Action<string?, Action<string>> open)
+        {
+            var shell = Application.Current.Windows.OfType<SoulLink.Views.MainWindow>().FirstOrDefault(w => w.IsVisible);
+            if (shell == null) throw new NotSupportedException("请在模块仓库下载、启用或更新所需的编辑器。");
+            shell.ReturnToModuleRepository(moduleId);
+            return;
+        }
+        open(path, saved);
+    }
+
     public static MessagingTarget[] Targets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingTargets);
     public static MessagingTarget[] ScreenshotTargets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingScreenshotTargets);
     public static MessagingAction[] Actions() => Application.Current.Dispatcher.Invoke(WebServer.MessagingActions);
@@ -179,6 +195,20 @@ public static partial class ModuleMessaging
         return frame.Jpeg;
     }
 
+    internal static async Task<string> SaveConsoleScreenshotAsync(string id, RdpSessionOperation.Session login,
+        string userTag, Func<bool> authorized, CancellationToken ct)
+    {
+        // Keep the console on the sub-session path. Only automation can capture the primary desktop here.
+        if (id == PrimarySessionRemote.AccountId || login.Id <= 0 || login.Id == SessionService.CurrentSessionId ||
+            login is not { Protocol: 2, State: "Active", LogonTime: > 0 })
+            throw new InvalidOperationException("请选择已连接的本机 RDP 子会话。");
+        string path = "";
+        await CaptureSessionAsync(id, authorized, waitForRelay: false, expectedSession: login.Id,
+            forAutomation: false, userTag, "手动截图-" + Guid.NewGuid().ToString("N")[..8],
+            ct, login, saved => path = saved).ConfigureAwait(false);
+        return path;
+    }
+
     internal static async Task SaveAutomationScreenshotAsync(string id, int sessionId, string userTag,
         string trigger, Func<bool> authorized, CancellationToken ct)
         => await CaptureSessionAsync(id, authorized, waitForRelay: false, expectedSession: sessionId,
@@ -187,7 +217,8 @@ public static partial class ModuleMessaging
     private sealed record ScreenshotIdentity(RdpTarget Target, int Session, long LogonTime, string OwnerSid);
 
     private static async Task<SessionStillCapture.Frame> CaptureSessionAsync(string id, Func<bool> grants,
-        bool waitForRelay, int? expectedSession, bool forAutomation, string userTag, string trigger, CancellationToken ct)
+        bool waitForRelay, int? expectedSession, bool forAutomation, string userTag, string trigger, CancellationToken ct,
+        RdpSessionOperation.Session? consoleLogin = null, Action<string>? onSaved = null)
     {
         ArgumentNullException.ThrowIfNull(grants);
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -213,6 +244,8 @@ public static partial class ModuleMessaging
             if (sid == null || !QuickActionPlan.MatchesSessionOwner(session.Value, sid)
                 || WtsSessionQuery.ReadIdentity(session.Value) is not { LogonTime: > 0 } identity)
                 return null;
+            if (consoleLogin != null && (identity.LogonTime != consoleLogin.LogonTime || sid != consoleLogin.OwnerSid ||
+                identity is not { State: "Active", Protocol: 2 })) return null;
             return new(target, session.Value, identity.LogonTime, sid);
         }
 
@@ -268,8 +301,12 @@ public static partial class ModuleMessaging
         }
         if (!Allowed()) throw new OperationCanceledException("会话或截图授权已变更。");
         if (!SessionStillCapture.IsJpeg(frame.Jpeg)) throw new InvalidOperationException("目标未返回可用的 JPEG 截图。");
-        if (forAutomation && !SessionRecorder.SaveStillFrame(frame, userTag, trigger, session.Session, out _, out string error))
-            throw new InvalidOperationException("无法保存截图：" + error);
+        if (forAutomation || consoleLogin != null)
+        {
+            if (!SessionRecorder.SaveStillFrame(frame, userTag, trigger, session.Session, out string path, out string error))
+                throw new InvalidOperationException("无法保存截图：" + error);
+            onSaved?.Invoke(path);
+        }
         return frame;
     }
 }

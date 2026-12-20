@@ -8,6 +8,22 @@ using SoulLink.Views;
 var selection = new CoopSelection(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), LocalRole.Main,
     false, "Test main seat", LobbyRoomCategory.Main, Guid.NewGuid());
 Require(CoopMainOnlineKey.TryFrom(selection, out var key), "main seat is eligible");
+var offlineNode = new FlowNode { Type = FlowNodeType.ActCoopWaitRoomOffline };
+bool MatchesOffline(bool main) => CoopMainOnlineKey.MatchesRole(offlineNode, selection, main);
+Require(!MatchesOffline(true) && MatchesOffline(false), "legacy node without role only accepts alternate");
+offlineNode.Set("role", "");
+Require(!MatchesOffline(true) && MatchesOffline(false), "legacy blank role cannot take a main account offline");
+FlowNodeCatalog.Get(offlineNode.Type)!.Apply(offlineNode);
+Require(offlineNode.Get("role") == "auto" && offlineNode.Params.ContainsKey("user") &&
+    MatchesOffline(true) && MatchesOffline(false), "new session node can leave either configured role");
+offlineNode.Set("role", "main");
+Require(MatchesOffline(true) && !MatchesOffline(false), "main filter");
+offlineNode.Set("role", "alternate");
+Require(!MatchesOffline(true) && MatchesOffline(false), "alternate filter");
+offlineNode.Set("role", CoopMainOnlineKey.RoleReference(selection.Seat, selection.EntitlementGeneration));
+Require(MatchesOffline(true) && !CoopMainOnlineKey.MatchesRole(offlineNode, selection with { Seat = Guid.NewGuid() }, true) &&
+    !CoopMainOnlineKey.MatchesRole(offlineNode, selection with { EntitlementGeneration = Guid.NewGuid() }, true),
+    "a saved seat cannot follow a changed binding");
 Require(!CoopMainOnlineKey.TryFrom(selection with { Role = LocalRole.Alternate }, out _), "alternate excluded from main plan");
 Require(CoopMainOnlineSettings.Default is { Enabled: false, StepSeconds: 0, ResetDays: 0 }, "disabled zero-delay default");
 DateTime day = new(2026, 12, 1);
@@ -489,6 +505,39 @@ Require(midnight.Writes.Count(task => task == CoopMainOnlinePlan.Solo) == 2 &&
 var data = Directory.CreateTempSubdirectory("SoulLink-coop-main-fixture-");
 try
 {
+    foreach (var mode in new[] { "main", "alternate", "standby", "assigned", "ride", "racing", "revoked", "pending" })
+    {
+        var alt = selection with { Role = LocalRole.Alternate, AlternateEnabled = true, RoomCategory = LobbyRoomCategory.Alternate };
+        var configuredSeat = mode == "alternate" ? alt : selection;
+        var activeSeat = mode == "standby" ? alt : configuredSeat;
+        var lobby = new TestPresence(activeSeat) { LoseOnlineReply = mode == "pending" };
+        var journal = SqliteCoopJournal.CreateNew(Path.Combine(data.FullName, $"offline-{mode}.sqlite"), Guid.NewGuid());
+        var engine = new NativeCoopHost(journal, lobby, lobby, TimeProvider.System);
+        var client = new CoopPresenceAccess(engine, configuredSeat, journal, lobby) { Standby = activeSeat };
+        var command = Guid.NewGuid();
+        var accepted = await engine.SetOnlineAsync(activeSeat, Guid.NewGuid(), () => true);
+        Require(accepted == (mode == "pending" ? CoopWriteOutcome.Unknown : CoopWriteOutcome.Confirmed), "seed " + mode);
+        if (mode == "assigned") client.PushAssignment(lobby.CurrentLease);
+        if (mode == "ride") Require(engine.GameSeats.ReservePresenceRide(activeSeat, Guid.NewGuid(), lobby.CurrentLease,
+            "local", "联机", () => true) != null, "live ride before leaving");
+        int calls = 0;
+        client.IdleRequest = (sent, leaseId, role) =>
+        {
+            calls++;
+            Require(sent == command && leaseId == lobby.CurrentLease && role == activeSeat.Role, "exact lease " + mode);
+            if (mode == "racing") return System.Net.HttpStatusCode.Conflict;
+            lobby.ExpiredLease = leaseId;
+            return System.Net.HttpStatusCode.OK;
+        };
+        bool left = await client.OfflineWaitingAsync(configuredSeat, command, () => mode != "revoked", default);
+        bool expected = mode is "main" or "alternate" or "standby" or "pending";
+        Require(left == expected && calls == (expected || mode == "racing" ? 1 : 0) &&
+            client.StoppedWindow == (expected && mode != "alternate") && client.AlternateStopped == (mode == "alternate") &&
+            engine.Read(activeSeat).Online == (expected ? CoopWriteOutcome.Rejected : CoopWriteOutcome.Confirmed), "leave " + mode);
+        if (left) Require(await client.OfflineWaitingAsync(configuredSeat, command, () => true, default) && calls == 1,
+            "already offline is idempotent " + mode);
+    }
+    Console.WriteLine("PASS  session waiting exit, legacy binding, role windows, assignment and dispatch races");
     const string script = "BetterGenshinImpact.Service.ScriptService";
     const int pid = 4200;
     string exe = Path.Combine(data.FullName, "BetterGI.exe");

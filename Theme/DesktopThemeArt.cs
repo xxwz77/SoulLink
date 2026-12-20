@@ -10,13 +10,22 @@ internal static class DesktopThemeArt
 {
     private static readonly Dictionary<string, BitmapSource?> Previews = new(StringComparer.Ordinal);
 
+    // WPF callers run on the UI dispatcher. Only successful, fixed-size embedded resources
+    // are keyed here. A theme switch can release its full-resolution images immediately.
+    private static readonly Dictionary<string, WeakReference<BitmapSource>> Originals = new(StringComparer.Ordinal);
+
     internal static BitmapSource? Portrait(string id, int decodeWidth = 0)
         => Still(id, decodeWidth);
 
     internal static BitmapSource? Still(string id, int decodeWidth = 0)
     {
+        if (decodeWidth == 0 && Originals.TryGetValue(id, out var weak) && weak.TryGetTarget(out var current))
+            return current;
         using Stream? stream = Open(id);
-        return stream == null ? null : Decode(stream, decodeWidth);
+        if (stream == null) return null;
+        var bitmap = Decode(stream, decodeWidth);
+        if (decodeWidth == 0) Originals[id] = new(bitmap);
+        return bitmap;
     }
 
     internal static BitmapSource? Preview(DesktopPalette palette)

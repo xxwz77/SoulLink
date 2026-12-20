@@ -4,11 +4,13 @@
     <UseWPF>true</UseWPF>
     <ImplicitUsings>enable</ImplicitUsings>
     <Nullable>enable</Nullable>
-    <Version>1.0.0</Version>
+    <Version>1.0.3</Version>
   </PropertyGroup>
   <ItemGroup>
     <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
     <Compile Include="../ExecutorShared/ExecutorFiles.cs" Link="ExecutorFiles.cs" />
+    <Compile Include="../../Services/CoopRoleImage.cs" Link="CoopRoleImage.cs" />
+    <Compile Include="../../Services/CoopRoleImageStore.cs" Link="CoopRoleImageStore.cs" />
     <EmbeddedResource Include="$(SeatAssetRoot)/Assets/routes/*.json" LogicalName="Route/%(Filename)%(Extension)" />
     <Compile Include="../GameAutomation/Protocol.cs" Link="Protocol.cs" />
     <Compile Include="../GameAutomation/GameSettings.cs" Link="GameSettings.cs" />

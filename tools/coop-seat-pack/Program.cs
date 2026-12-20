@@ -32,7 +32,6 @@ foreach (var name in new[] { "bag_food_unchecked", "bag_material_unchecked", "ba
     ScreenTemplate("Common/Element", name);
 string tp = "GameTask/AutoTrackPath/Assets/tp.json";
 Directory.CreateDirectory(Path.GetDirectoryName(Path.Combine(output, tp))!);
-var anchors = new List<(double X, double Y)> { (2297.3, -823.8) };
 const string quick = "GameTask/QuickTeleport/Assets/1920x1080/";
 const string common = "GameTask/Common/Element/Assets/1920x1080/";
 void CopyTemplate(string path)
@@ -45,7 +44,7 @@ foreach (var name in new[]{"MapScaleButtonFastDrag","MapScaleButton","MapCloseBu
     "MapUndergroundSwitchButton", "MapUndergroundSwitchButtonFastDrag",
     "MapUndergroundToGroundButton", "MapUndergroundToGroundButtonFastDrag"})
     CopyTemplate(quick + name);
-foreach (var region in new[]{"liyue","daozhi","xumi","nata","nuodekalai","zhidong"})
+foreach (var region in new[]{"mengde","liyue","daozhi","xumi","fengdan","nata","nuodekalai","zhidong"})
     foreach (var suffix in new[]{"","b"}) CopyTemplate(quick + "switch/" + region + suffix);
 foreach (var name in new[]{"paimon_menu","key_space","key_x"}) CopyTemplate(common + name);
 
@@ -65,7 +64,6 @@ void IncludeRoute(string path)
         var x = point.GetProperty("x").GetDouble();
         var y = point.GetProperty("y").GetDouble();
         Include(x, y);
-        if (point.GetProperty("type").GetString() == "teleport") anchors.Add((x,y));
         nodes++;
     }
 }
@@ -94,19 +92,19 @@ if (nodes != 73 + 18) throw new InvalidDataException("占位与盗罐路线节�
 // Preflight / recovery statue of the original guest script.
 Include(2297.3, -823.8);
 Include(-256.0605, 628.7695);
-anchors.Add((-256.0605, 628.7695));
-// Keep the two closest candidates for each request, preserving ambiguity detection.
+// The offline validator must see the same neighbouring pins as the live
+// map module. A route-only list can hide a third pin, a domain or a statue.
+// The module build omits this file from the distributed executor as before.
 using (var index = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(source, tp))))
 {
     var points = index.RootElement.GetProperty("data").EnumerateArray()
         .Single(scene => scene.GetProperty("mapName").GetString() == "Teyvat")
-        .GetProperty("points").EnumerateArray().ToArray();
-    var required = anchors.SelectMany(a => points.OrderBy(p =>
-        double.Hypot(p.GetProperty("position")[2].GetDouble()-a.X, p.GetProperty("position")[0].GetDouble()-a.Y))
-        .Take(2)).Distinct().ToArray();
+        .GetProperty("points");
+    if (points.GetArrayLength() is 0 or > 100000)
+        throw new InvalidDataException("提瓦特传送点目录无效。");
     File.WriteAllBytes(Path.Combine(output, tp), JsonSerializer.SerializeToUtf8Bytes(
-        new { data = new[] { new { mapName = "Teyvat", points = required } } }));
-    Console.WriteLine($"传送点目录保留 {required.Length}/{points.Length} 条。");
+        new { data = new[] { new { mapName = "Teyvat", points } } }));
+    Console.WriteLine($"离线回放载入提瓦特完整传送点目录 {points.GetArrayLength()} 条。");
 }
 string maps = Path.Combine(source, "Assets/Map/Teyvat");
 foreach (var ext in new[]{".kp.bin",".mat.png"})

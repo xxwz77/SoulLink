@@ -113,15 +113,23 @@ internal sealed partial class GameWindow : IGameWindow
         lock (_inputGate)
         {
             MoveTo(x, y);
+            MouseDownAt(x, y);
+            try { _ct.WaitHandle.WaitOne(36); }
+            finally { MouseUp("left"); }
+            RequireForeground();
+        }
+    }
+
+    internal void MouseDownAt(int x, int y)
+    {
+        lock (_inputGate)
+        {
             using var dpi = new DpiScope();
             var target = ToScreen(x, y);
             if (!GetCursorPos(out var point) || point.X != target.X || point.Y != target.Y)
                 throw new NavigationFailure("点击前鼠标位置发生变化");
             RequirePointInBoundWindow(point);
             MouseDown("left");
-            try { _ct.WaitHandle.WaitOne(36); }
-            finally { MouseUp("left"); }
-            RequireForeground();
         }
     }
 
@@ -153,13 +161,23 @@ internal sealed partial class GameWindow : IGameWindow
         }
     }
 
-    public void Wheel(int delta)
+    public void Wheel(int delta) => SendWheel(delta, null);
+
+    internal void WheelAt(int x, int y, int delta) => SendWheel(delta, (x, y));
+
+    private void SendWheel(int delta, (int X, int Y)? expected)
     {
         lock (_inputGate)
         {
             RequireForeground();
             using var dpi = new DpiScope();
             if (!GetCursorPos(out var point)) ThrowInputError();
+            if (expected is { } at)
+            {
+                var target = ToScreen(at.X, at.Y);
+                if (point.X != target.X || point.Y != target.Y)
+                    throw new NavigationFailure("缩放前鼠标位置发生变化");
+            }
             RequirePointInBoundWindow(point);
             RequireForeground();
             SendRequired(Mouse(0x0800, value: unchecked((uint)delta)));

@@ -25,7 +25,7 @@
 
         <!-- ═══ 顶部标签卡：配置页 + 各用户画面 ═══
              ★ 全屏时整条隐藏（代码里切 Visibility），把空间全部让给画面。 -->
-        <Border x:Name="TopBar" Grid.Row="0" Background="{DynamicResource DesktopPanel}" BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="0,1,0,1" Padding="9,5" MinHeight="46">
+        <Border x:Name="TopBar" Grid.Row="0" Background="{DynamicResource DesktopPanel}" BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="0,0,0,1" Padding="10,3" MinHeight="44">
             <ctl:ConsoleToolbarPanel>
                 <ContentControl x:Name="ConfigChipHost" Focusable="False" VerticalAlignment="Center" />
                 <ScrollViewer x:Name="TabScroll" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
@@ -39,8 +39,8 @@
                 <ctl:ConsoleToolbarActions x:Name="ViewOps" VerticalAlignment="Center" Visibility="Collapsed">
                     <WrapPanel VerticalAlignment="Center">
                     <!-- 画面排列：点开菜单选择，不再循环切换（循环点击容易点错） -->
-                    <Button x:Name="BtnLayout" Style="{StaticResource GhostButton}" Padding="12,5"
-                            Click="BtnLayout_Click" Margin="0,2,8,2"
+                    <Button x:Name="BtnLayout" Style="{StaticResource GhostButton}" Padding="5,5"
+                            Click="BtnLayout_Click" Margin="0,2,4,2"
                             ToolTip="画面排列方式">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock x:Name="LayoutGlyph" Text="&#xE8A9;" FontFamily="Segoe MDL2 Assets"
@@ -67,23 +67,52 @@
                     </Button>
 
                     <ToggleButton x:Name="BtnLockViewportAspect" Style="{StaticResource ChipToggle}"
-                                  Padding="8,5" Margin="0,2,6,2" FontSize="11" Content="固定比例"
+                                  Padding="8,5" Margin="0,2,4,2" FontSize="11" Content="固定比例"
                                   Visibility="Collapsed" Checked="BtnLockViewportAspect_Changed"
                                   Unchecked="BtnLockViewportAspect_Changed"
                                   AutomationProperties.AutomationId="RdpLockViewportAspect"
                                   AutomationProperties.Name="固定比例" ToolTipService.ShowOnDisabled="True" />
-                    <Button x:Name="BtnNativeScale" Style="{StaticResource GhostButton}" Padding="8,5" Margin="0,2,6,2"
+                    <Button x:Name="BtnNativeScale" Style="{StaticResource GhostButton}" Padding="5,5" Margin="0,2,4,2"
                             Visibility="Collapsed" Click="NativeScaleMenu_Click" ToolTip="切换当前画面的缩放方式" />
 
                     <Button x:Name="BtnRemoteViewportMask" Style="{StaticResource GhostButton}"
-                            Content="关闭远端遮罩" Padding="8,5" Margin="0,2,6,2" Visibility="Collapsed"
+                            Content="关闭远端遮罩" Padding="5,5" Margin="0,2,4,2" Visibility="Collapsed"
                             AutomationProperties.AutomationId="RdpRemoteViewportMask"
                             Click="ToggleRemoteViewportMask_Click" />
+
+                    <!-- 录制状态和回执共用固定宽度，计时或保存时不挤动画面。完整回执仍可悬停或点击查看。 -->
+                    <Grid VerticalAlignment="Center">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="48" />
+                            <ColumnDefinition Width="61" />
+                            <ColumnDefinition Width="129" />
+                            <ColumnDefinition Width="Auto" />
+                        </Grid.ColumnDefinitions>
+                        <Button x:Name="BtnConsoleScreenshot" Content="截图" Style="{StaticResource GhostButton}"
+                                Padding="3" Margin="0,1,3,1" FontSize="11" IsEnabled="False"
+                                AutomationProperties.AutomationId="RdpScreenshot" ToolTipService.ShowOnDisabled="True"
+                                Click="ConsoleCapture_Click" />
+                        <Button x:Name="BtnConsoleReplay" Grid.Column="1" Content="保存回放" Style="{StaticResource GhostButton}"
+                                Padding="3" Margin="0,1,3,1" FontSize="11" IsEnabled="False"
+                                AutomationProperties.AutomationId="RdpSaveReplay" ToolTipService.ShowOnDisabled="True"
+                                Click="ConsoleCapture_Click" />
+                        <Button x:Name="BtnConsoleRecord" Grid.Column="2" Content="开始录制" Style="{StaticResource GhostButton}"
+                                Padding="3" Margin="0,1,3,1" FontSize="11" IsEnabled="False"
+                                AutomationProperties.AutomationId="RdpManualRecording" ToolTipService.ShowOnDisabled="True"
+                                Click="ConsoleCapture_Click" />
+                        <Button x:Name="BtnConsoleReceipt" Grid.Column="3" Style="{StaticResource DesktopLink}"
+                                Padding="3" Margin="0,1,3,1" Width="61" Visibility="Collapsed"
+                                ToolTipService.ShowsToolTipOnKeyboardFocus="True" Click="ConsoleReceipt_Click"
+                                AutomationProperties.AutomationId="RdpCaptureReceipt">
+                            <TextBlock x:Name="ConsoleReceiptLabel" FontSize="11" TextTrimming="CharacterEllipsis"
+                                       AutomationProperties.LiveSetting="Polite" />
+                        </Button>
+                    </Grid>
 
                     <!-- 自由视角状态指示；快捷键仍可随时退出。 -->
                     <Border x:Name="ModeIndicator" Background="{DynamicResource HoverFill}"
                             BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
-                            Padding="10,5" Margin="0,2,6,2" VerticalAlignment="Center"
+                            Padding="10,5" Margin="0,2,4,2" VerticalAlignment="Center"
                             ToolTip="当前输入模式（只作提示，切换请用热键）">
                         <StackPanel Orientation="Horizontal">
                             <Ellipse x:Name="ModeDot" Width="7" Height="7" VerticalAlignment="Center"
@@ -93,24 +122,19 @@
                         </StackPanel>
                     </Border>
                     <!-- 全屏：只显示当前 RDP 画面，鼠标移到屏幕顶部呼出菜单 -->
-                            <Button x:Name="BtnDisconnect" Style="{StaticResource DesktopLink}" Padding="8,5" Foreground="{DynamicResource TextPrimary}"
-                                    Margin="0,2,8,2" Click="BtnDisconnect_Click" ToolTip="只断开画面，会话继续挂机"
+                            <Button x:Name="BtnDisconnect" Style="{StaticResource DesktopLink}" Padding="9,6" Foreground="{DynamicResource RoseBrush}"
+                                    Margin="0,2,4,2" Click="BtnDisconnect_Click" ToolTip="只断开画面，会话继续挂机"
                                     AutomationProperties.Name="断开画面">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE711;" FontFamily="Segoe MDL2 Assets" FontSize="11.5"
-                                               VerticalAlignment="Center" Margin="0,0,5,0" />
-                                    <TextBlock Text="断开" FontSize="12" VerticalAlignment="Center" />
+                                    <TextBlock Text="&#xE7E8;" FontFamily="Segoe MDL2 Assets" FontSize="14" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
-                    <Button Style="{StaticResource DesktopLink}" Margin="0,2,6,2" Padding="10,5"
-                            Foreground="{DynamicResource TextPrimary}" Click="OpenRdpEditor_Click" AutomationProperties.Name="RDP 设置">
-                        <StackPanel Orientation="Horizontal">
-                            <Path Style="{StaticResource ShellOfflineGlyph}" Data="M2,6 H6 M12,6 H22 M2,18 H12 M18,18 H22 M6,6 A3,3 0 1 0 12,6 A3,3 0 1 0 6,6 M12,18 A3,3 0 1 0 18,18 A3,3 0 1 0 12,18" />
-                            <TextBlock Text="RDP 设置" />
-                        </StackPanel>
+                    <Button Style="{StaticResource DesktopLink}" Margin="0,2,4,2" Padding="5,5"
+                            Foreground="{DynamicResource TextPrimary}" Click="OpenRdpEditor_Click" ToolTip="RDP 设置" AutomationProperties.Name="RDP 设置">
+                        <TextBlock FontFamily="Segoe MDL2 Assets" FontSize="15" Text="&#xE713;" />
                     </Button>
-                    <Button x:Name="BtnFullScreen" Style="{StaticResource DesktopButton}" Padding="9,5"
-                            Margin="0,2,6,2" Click="BtnFullScreen_Click" AutomationProperties.Name="全屏"
+                    <Button x:Name="BtnFullScreen" Style="{StaticResource DesktopLink}" Padding="9,6"
+                            Margin="0,2,4,2" Click="BtnFullScreen_Click" AutomationProperties.Name="全屏"
                             ToolTip="切换全屏，鼠标移到屏幕顶部呼出菜单">
                         <StackPanel Orientation="Horizontal">
                             <Path Style="{StaticResource ShellOfflineGlyph}" Data="M3,9 V3 H9 M15,3 H21 V9 M21,15 V21 H15 M3,15 V21 H9" />
@@ -120,7 +144,7 @@
                     <!-- 键鼠状态：固定指示器（只显示当前状态，不承载一次性消息） -->
                     <Border x:Name="InputIndicator" Background="{DynamicResource HoverFill}"
                             BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1" CornerRadius="9"
-                            Padding="10,5" Margin="0,2,8,2" VerticalAlignment="Center"
+                            Padding="10,5" Margin="0,2,4,2" VerticalAlignment="Center"
                             ToolTip="当前键鼠接管状态">
                         <StackPanel Orientation="Horizontal">
                             <Ellipse x:Name="InputDot" Width="7" Height="7" VerticalAlignment="Center"
@@ -132,7 +156,7 @@
                     </Border>
 
                     <Button x:Name="BtnNativeViewMode" Style="{StaticResource GhostButton}" Visibility="Collapsed"
-                            Padding="8,5" Margin="0,2,6,2" Click="BtnNativeViewMode_Click"
+                            Padding="5,5" Margin="0,2,4,2" Click="BtnNativeViewMode_Click"
                             ContextMenuOpening="BtnNativeViewMode_ContextMenuOpening">
                         <StackPanel Orientation="Horizontal">
                             <TextBlock x:Name="NativeViewModeLabel" Text="画面：正常" FontSize="11" VerticalAlignment="Center" />
@@ -248,7 +272,7 @@
                     </Button>
                 </ctl:ConsoleToolbarActions>
                 <WrapPanel x:Name="IdleTools" Visibility="Collapsed" VerticalAlignment="Center">
-                    <Button Style="{StaticResource DesktopLink}" Foreground="{DynamicResource TextPrimary}"
+                    <Button x:Name="IdleLayout" Style="{StaticResource DesktopLink}" Foreground="{DynamicResource TextPrimary}"
                             Padding="10,6" Click="BtnLayout_Click" ToolTip="选择画面排列或批量打开会话">
                         <StackPanel Orientation="Horizontal">
                             <Path Style="{StaticResource ShellOfflineGlyph}" Data="M3,3 H10 V10 H3 Z M14,3 H21 V10 H14 Z M3,14 H10 V21 H3 Z M14,14 H21 V21 H14 Z" />
@@ -709,7 +733,8 @@
                                                     <WrapPanel Margin="0,4,0,0">
                                                         <CheckBox x:Name="AudioCaptureCheck" Style="{StaticResource GlassCheckBox}" Margin="0,0,14,6"
                                                                   Content="录音重定向（把本机麦克风送到远端）" />
-                                                        <CheckBox x:Name="ClipboardCheck" Style="{StaticResource GlassCheckBox}" Content="剪贴板" Margin="0,0,14,6" />
+                                                        <CheckBox x:Name="ClipboardCheck" Style="{StaticResource GlassCheckBox}" Content="剪贴板" Margin="0,0,14,6"
+                                                                  ToolTip="重新连接后生效。SoulLink RDP 支持双向复制文字和图片，仅在前台接管该会话时同步。" />
                                                         <CheckBox x:Name="PrintersCheck" Style="{StaticResource GlassCheckBox}" Content="打印机" Margin="0,0,14,6" />
                                                         <CheckBox x:Name="SmartCardsCheck" Style="{StaticResource GlassCheckBox}" Content="智能卡" Margin="0,0,14,6" />
                                                         <CheckBox x:Name="PortsCheck" Style="{StaticResource GlassCheckBox}" Content="COM 端口" Margin="0,0,14,6" />
@@ -743,17 +768,17 @@
                     </Grid>
                 </Border>
                 <Grid x:Name="IdleScreen" Grid.ColumnSpan="2" Background="{DynamicResource WindowBackground}" Visibility="Collapsed">
-                    <TextBlock x:Name="IdleCaption" Foreground="{DynamicResource TextSecondary}" Margin="14,12" FontSize="12" />
+                    <TextBlock x:Name="IdleCaption" Foreground="{DynamicResource TextSecondary}" Margin="14,12" FontSize="12" TextTrimming="CharacterEllipsis" />
                     <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                        <Path Data="M2,3 H22 V17 H2 Z M12,17 V21 M7,21 H17" Stroke="{DynamicResource TextPrimary}" StrokeThickness="1.5"
-                              StrokeLineJoin="Round" Width="16" Height="15" Stretch="Uniform" Margin="0,0,0,10" />
-                        <TextBlock x:Name="IdleTitle" HorizontalAlignment="Center" FontSize="17" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
-                        <TextBlock x:Name="IdleHint" HorizontalAlignment="Center" Margin="0,6,0,9" FontSize="12" Foreground="{DynamicResource TextSecondary}" />
-                        <Button x:Name="IdleOpen" Style="{StaticResource DesktopButton}"
-                                HorizontalAlignment="Center" Padding="12,7" Click="IdleOpen_Click">
+                        <Path Data="M2,3 H22 V17 H2 Z M12,17 V21 M7,21 H17" Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.6"
+                              StrokeLineJoin="Round" Width="35" Height="35" Stretch="Uniform" Margin="0,0,0,12" />
+                        <TextBlock x:Name="IdleTitle" HorizontalAlignment="Center" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
+                        <TextBlock x:Name="IdleHint" HorizontalAlignment="Center" Margin="16,12" TextAlignment="Center" TextWrapping="Wrap" FontSize="13" Foreground="{DynamicResource TextSecondary}" />
+                        <Button x:Name="IdleOpen" Style="{StaticResource PrimaryButton}"
+                                HorizontalAlignment="Center" Padding="16,9" Click="IdleOpen_Click">
                             <StackPanel Orientation="Horizontal">
-                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72C;" VerticalAlignment="Center" Margin="0,0,6,0" />
-                                <TextBlock x:Name="IdleOpenLabel" />
+                                <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE710;" VerticalAlignment="Center" Margin="0,0,6,0" />
+                                <TextBlock x:Name="IdleOpenLabel" MaxWidth="320" FontSize="13" TextTrimming="CharacterEllipsis" />
                             </StackPanel>
                         </Button>
                     </StackPanel>

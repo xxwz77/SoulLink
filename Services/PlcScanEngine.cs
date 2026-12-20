@@ -57,7 +57,7 @@ namespace SoulLink.Services
             CausalOutputWriter write, bool trackCauses, bool manual = false, DateTime? now = null,
             Func<FlowActionResult, Task>? checkpoint = null, bool allowDisabledManual = false,
             Func<DateTime, IReadOnlyList<FlowTimedLogSnapshot>>? snapshotAtTrigger = null, PlcExecutionGraph? graph = null,
-            Func<DateTime>? delayClock = null)
+            Func<DateTime>? delayClock = null, Func<HashSet<string>, bool, Task>? pathFinished = null)
         {
             var r = new FlowRunner.RunResult();
             var time = now ?? DateTime.Now;
@@ -71,17 +71,28 @@ namespace SoulLink.Services
             if (flow.ToggleTodayRequested.HasValue || flow.RunResetRequested)
             {
                 bool wantRun = flow.ToggleTodayRequested ?? true;
+                // Capture active rounds before clearing them. A reset can start a new round in this same scan.
+                HashSet<string>[]? resetPaths = null;
                 if (flow.EndNode is { } end)
                 {
+                    var path = paths[end.Id];
+                    if (pathFinished != null && HasActiveRound(flow, path)) resetPaths = [path];
                     PlcLogic.SetEndToday(flow, end, time, wantRun);
-                    FlowRunLifecycle.ClearPath(flow, paths[end.Id]);
-                    if (wantRun) reopenedPath = paths[end.Id];
+                    FlowRunLifecycle.ClearPath(flow, path);
+                    if (wantRun) reopenedPath = path;
                 }
-                else if (flow.RunResetRequested) FlowRunLifecycle.StartRun(flow, time);
+                else if (flow.RunResetRequested)
+                {
+                    if (pathFinished != null)
+                        resetPaths = paths.Values.Distinct().Where(path => HasActiveRound(flow, path)).ToArray();
+                    FlowRunLifecycle.StartRun(flow, time);
+                }
                 flow.ToggleTodayRequested = null;
                 flow.RunResetRequested = false;
                 if (checkpoint != null)
                     await checkpoint(new FlowActionResult { Ok = true, Message = wantRun ? "已设置为今日运行" : "已设置为今日不运行" }).ConfigureAwait(false);
+                if (pathFinished != null && resetPaths != null)
+                    foreach (var path in resetPaths) await pathFinished(path, false).ConfigureAwait(false);
             }
 
             if (!flow.Enabled && !(manual && allowDisabledManual)) { r.Message = "流程未启用"; return r; }
@@ -218,6 +229,8 @@ namespace SoulLink.Services
                         if (checkpoint != null)
                             await checkpoint(new FlowActionResult { Ok = !hasPending, OutcomeUnknown = hasPending,
                                 Message = hasPending ? "已暂停至日界，动作结果待确认" : "已到达「当天完成」" }).ConfigureAwait(false);
+                        if (pathFinished != null && !hasPending && !failedPaths.Contains(endPath))
+                            await pathFinished(endPath, false).ConfigureAwait(false);
                     }
                     continue;
                 }
@@ -415,6 +428,10 @@ namespace SoulLink.Services
                 r.Steps.Add(r.Message);
                 if (checkpoint != null && completedPaths.Count > 0)
                     await checkpoint(new FlowActionResult { Ok = true, Message = r.Message }).ConfigureAwait(false);
+                // Failure takes precedence over a successful sibling in the same connected path.
+                if (pathFinished != null)
+                    foreach (var path in completedPaths)
+                        if (!failedPaths.Contains(path)) await pathFinished(path, false).ConfigureAwait(false);
             }
             else if (r.Triggered)
             {
@@ -436,6 +453,7 @@ namespace SoulLink.Services
                         flow.TriggerChoices.Remove(id);
                     }
                 }
+                if (pathFinished != null) await pathFinished(path, true).ConfigureAwait(false);
             }
             if (unconfirmedMessage != null)
             {
@@ -457,6 +475,18 @@ namespace SoulLink.Services
             flow.RuntimeStates = states;
             flow.Disarm();
             return r;
+        }
+
+        private static bool HasActiveRound(AutomationFlow flow, HashSet<string> path)
+        {
+            bool active = false;
+            foreach (string id in path)
+            {
+                if (flow.RunningActions.TryGetValue(id, out var pending) && pending.IsUnconfirmed) return false;
+                if (flow.ActionResults.TryGetValue(id, out var result) && !result.Ok) return false;
+                active |= result != null || flow.SatisfiedContacts.Contains(id) || flow.DelayUntil.ContainsKey(id);
+            }
+            return active;
         }
 
         private static async Task<Dictionary<string, PlcSignal>> ReadContacts(AutomationFlow flow, PlcExecutionGraph graph,

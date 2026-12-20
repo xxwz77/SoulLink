@@ -174,7 +174,7 @@ public sealed class DesktopArtwork : FrameworkElement
         _lastInput = Environment.TickCount64;
         int frames = 0;
         if (Region == "Base" && PageActive && !_remoteViewVisible && IsLoaded && IsVisible &&
-            (Palette.IsPortrait || Palette.IsFeatured) && !Palette.IsPoster &&
+            (Palette.IsPortrait || Palette.IsFeatured) && !Palette.IsPoster && !Palette.IsPlain &&
             App.Config?.Settings.DesktopGlassMotion != false &&
             DesktopPageRefresh.For(_window) == DesktopDisplay.Focused &&
             !_onBatteryOrSaver && !ThemeManager.AnimationsDisabled)
@@ -207,11 +207,6 @@ public sealed class DesktopArtwork : FrameworkElement
         if (Region is not ("Base" or "Preview") || RenderSize.Width < 1 || RenderSize.Height < 1) return;
         var bounds = new Rect(RenderSize);
         DesktopPalette palette = Palette;
-        if (palette.Id == DesktopCustomArtwork.Id)
-        {
-            DesktopCustomArtwork.DrawCurrent(drawing, bounds, palette, Region == "Preview" || PageActive);
-            return;
-        }
         drawing.PushClip(new RectangleGeometry(bounds));
         drawing.DrawRectangle(DesktopPortraitArt.Ink(palette.Base), null, bounds);
 
@@ -222,7 +217,7 @@ public sealed class DesktopArtwork : FrameworkElement
                 DrawPoster(drawing, bounds, preview, palette.Id);
             else if (preview != null)
                 drawing.DrawImage(preview, Cover(bounds, (double)preview.PixelWidth / preview.PixelHeight,
-                    palette.IsPortrait ? .5 : .66));
+                    palette.IsPortrait ? .5 : palette.IsBanner ? .81 : .66));
         }
         else if (PageActive && !palette.IsPlain)
         {
@@ -232,7 +227,7 @@ public sealed class DesktopArtwork : FrameworkElement
                 if (_portrait != null) DrawPoster(drawing, bounds, _portrait, palette.Id);
             }
             else if (palette.IsPortrait) DrawPortrait(drawing, palette, bounds);
-            else DrawStill(drawing, palette, bounds);
+            else if (!palette.IsBanner) DrawStill(drawing, palette, bounds);
         }
         drawing.Pop();
     }

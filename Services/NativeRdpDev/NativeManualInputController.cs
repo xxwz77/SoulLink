@@ -73,6 +73,8 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
         lock(_gate)wakeReader=signal;
     }
 
+    internal Action<bool>? ClipboardAccess { get; set; }
+
     internal uint PollWaitMs(bool visible)
     {
         if(!visible || _manualPollMs==NormalPollMs)return NormalPollMs;
@@ -135,6 +137,7 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
 
     private void RevokeLocked()
     {
+        if (_requested != null) ClipboardAccess?.Invoke(false);
         _requested=null;
         _queue.Clear();_keys.Clear();_buttons.Clear();
     }
@@ -192,6 +195,8 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
                 else if(_unsupported || now is not {} scope || !Owned(scope))return true;
                 else if(_sent is {} active && _requested?.Id==active.Id)
                 {
+                    // Recheck the account setting during takeover using the existing poll.
+                    ClipboardAccess?.Invoke(true);
                     use=scope;id=active.Id;
                     if(active.ToggleFlags is ushort toggleFlags)
                     {
@@ -249,7 +254,12 @@ internal sealed class NativeManualInputController(Guid exactAttempt,TimeProvider
                         if(status==Unsupported)_unsupported=true;
                         break;
                     case NativeManualAction.Unlock:
-                        if(status==Applied)_sent=new(use,id,_requested?.Id==id?_requested.ToggleFlags:null); // cleanup an old grant even if focus changed during write
+                        if(status==Applied)
+                        {
+                            _sent=new(use,id,_requested?.Id==id?_requested.ToggleFlags:null);
+                            // Focus can be lost while the unlock is in flight.
+                            if (_requested?.Id == id) ClipboardAccess?.Invoke(true);
+                        }
                         else {RevokeLocked();_probed=null;}
                         break;
                     case NativeManualAction.Relock:

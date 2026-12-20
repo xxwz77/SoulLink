@@ -30,6 +30,8 @@ internal sealed record DesktopPluginInfo(string Id, string Name, string? Version
 
 internal sealed record DesktopPluginImportResult(DesktopPluginInfo Plugin, string Version);
 
+internal sealed record DesktopGroupPage(string Id, string Name, ISoulLinkDesktopPlugin Plugin);
+internal sealed record DesktopModuleGroup(string Id, string Name, DesktopGroupPage[] Pages);
 internal sealed record DesktopModuleEntrance(string Id, string Name, string Slot, int Order);
 
 internal static partial class DesktopPlugins
@@ -41,6 +43,7 @@ internal static partial class DesktopPlugins
     internal const string RouteUpdateId = "route-update";
     internal const string RouteUploadId = "route-upload";
     internal const string BgiJsRepositoryId = "bgi-js-repository";
+    internal const string GameArchiveId = "game-archive";
     internal const string BgiTaskEditId = "bgi-task-edit";
 
     private sealed record Definition(string Id, string Name, string? EntryPoint = null);
@@ -90,6 +93,10 @@ internal static partial class DesktopPlugins
     private sealed record Bundle(Offer Offer, PluginLoadContext? Context, ISoulLinkDesktopPlugin Instance,
         Func<bool>? Suspend, Action? Resume, string? PackageDirectory = null, IDisposable? PackageProof = null)
     {
+        // 加载时读取一次。声明异常由模块加载流程处理，避免刷新侧栏时执行模块代码。
+        internal string[]? PageModuleIds { get; } = Instance is IDesktopSidebarGroup group
+            ? group.PageModuleIds.Distinct(StringComparer.Ordinal).ToArray() : null;
+
         internal void Unload()
         {
             Context?.Unload();
@@ -190,11 +197,37 @@ internal static partial class DesktopPlugins
     internal static DesktopPluginInfo? GetModuleInfo(string id) => FindSlot(id)?.Snapshot(CurrentCatalog?.Offers.GetValueOrDefault(id));
     internal static bool HasInstalledCoopClientModule => App.IsCoopClient && FindIntegratedSlot(CoopDogfoodId)!.HasInstalledModule;
 
-    internal static DesktopModuleEntrance[] ModuleEntrances() => OrderedInstalledModules
-        .Select(slot => slot.CurrentPlugin?.Bundle)
-        .Where(bundle => bundle?.Instance is IDesktopSidebarModule)
-        .Select(bundle => Entrance(bundle!))
-        .OrderBy(entry => entry.Order).ThenBy(entry => entry.Id, StringComparer.Ordinal).ToArray();
+    private static IEnumerable<DesktopModuleGroup> SidebarGroups()
+    {
+        foreach (var slot in OrderedInstalledModules)
+        {
+            if (slot.CurrentPlugin?.Bundle is not { PageModuleIds: { } ids, Offer: var owner } ||
+                owner.AuthorFingerprint == null) continue;
+            var pages = new List<DesktopGroupPage>();
+            foreach (string id in ids)
+            {
+                if (string.IsNullOrEmpty(id) || !InstalledModules.TryGetValue(id, out var child) ||
+                    child.CurrentPlugin?.Bundle is not { Offer: var offer, Instance: var plugin } ||
+                    plugin is IDesktopSidebarGroup || offer.Category != owner.Category ||
+                    offer.AuthorFingerprint != owner.AuthorFingerprint) continue;
+                pages.Add(new(id, offer.Name, plugin));
+            }
+            yield return new(owner.Id, owner.Name, pages.ToArray());
+        }
+    }
+
+    internal static DesktopModuleGroup? GroupFor(string id) =>
+        SidebarGroups().FirstOrDefault(group => group.Id == id || group.Pages.Any(page => page.Id == id));
+
+    internal static DesktopModuleEntrance[] ModuleEntrances()
+    {
+        // 已更新的分组也能承载仍声明旧侧栏入口的子模块。
+        var grouped = SidebarGroups().SelectMany(group => group.Pages).Select(page => page.Id).ToHashSet();
+        return OrderedInstalledModules.Select(slot => slot.CurrentPlugin?.Bundle)
+            .Where(bundle => bundle?.Instance is IDesktopSidebarModule && !grouped.Contains(bundle.Offer.Id))
+            .Select(bundle => Entrance(bundle!))
+            .OrderBy(entry => entry.Order).ThenBy(entry => entry.Id, StringComparer.Ordinal).ToArray();
+    }
 
     internal static (string Id, string Name)[] SidebarModules() => ModuleEntrances()
         .Where(entry => entry.Slot.StartsWith("sidebar.", StringComparison.Ordinal))
@@ -1653,10 +1686,15 @@ internal static partial class DesktopPlugins
         }
         bool declaresAuthor = item.Author != null || item.AuthorFingerprint != null || item.AuthorBindingSignature != null;
         bool requiresOfficialAuthor = item.IsOfficial && item.Id is ExperimentalModule.FreeRdpId or SoulLinkRdpModule.Id
-            or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or CoopDogfoodId or "game-automation" or "gathering" or "executor-maps" or "coop-pots"
-            or DesktopLocalSessions.HolderModuleId;
+            or "bgi-anomaly" or BgiJsRepositoryId or BgiTaskEditId or GameArchiveId or CoopDogfoodId or "game-automation" or "gathering" or "executor-maps" or "coop-pots"
+            or "map-tracking" or "route-studio" or DesktopLocalSessions.HolderModuleId;
+        if ((item.Id == "map-tracking" && (!item.IsOfficial || item.Category != "executor")) ||
+            (item.Id == "route-studio" && (!item.IsOfficial || item.Category != "soullink")))
+            throw new InvalidDataException("地图追踪和迹线需要相应类别的官方签名模块。");
         if (item.Id == DesktopLocalSessions.HolderModuleId && (!item.IsOfficial || item.Category != "bgi"))
             throw new InvalidDataException("本机启动器需要带展示签名的官方 BGI 功能拓展。");
+        if (item.Id == GameArchiveId && (!item.IsOfficial || item.Category != "soullink"))
+            throw new InvalidDataException("游戏档案需要带展示签名的官方 SoulLink 拓展。");
         if (item.Id == BgiTaskEditId && (!item.IsOfficial || item.Category != "bgi"))
             throw new InvalidDataException("BGI 任务编辑需要带展示签名的官方 BGI 功能拓展。");
         if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink"))

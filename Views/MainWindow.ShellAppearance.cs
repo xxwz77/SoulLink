@@ -11,12 +11,31 @@ public partial class MainWindow
 {
     private DesktopPalette? _shellPalette;
 
+    private void RefreshSceneBanner()
+    {
+        if (_chromeFullscreen) return;
+        bool viewport = IsRdpViewportVisible;
+        bool banner = !viewport && ThemeManager.Palette is { IsBanner: true, IsPlain: false };
+        SceneBanner.Visibility = banner ? Visibility.Visible : Visibility.Collapsed;
+        SceneBanner.Height = ThemeManager.Palette.IsDefault ? 165 : _activePage == "overview" ? 135 : 138;
+        PageHost.Margin = viewport ? new Thickness(0) : new Thickness(17, 0, 17, 16);
+        ScenePattern.Visibility = viewport ? Visibility.Collapsed : Visibility.Visible;
+    }
+
+    private void UpdateSidebarFoot()
+    {
+        // The menu keeps all available space when the module list grows or the window shrinks.
+        SidebarFoot.Visibility = !_navCollapsed
+            && SidebarViewport.ActualHeight - RailIcons.ActualHeight >= 94
+            ? Visibility.Visible : Visibility.Collapsed;
+    }
+
     internal void UpdateNavSurfaceShape(bool collapsed)
     {
         // NavRail owns the original layout slot and HWND bounds. The inset surface only paints the rail.
+        UpdateSidebarFoot();
         NavRail.Background = Brushes.Transparent;
         NavRail.ClearValue(Border.BorderBrushProperty);
-        NavRailSurface.CornerRadius = new CornerRadius(collapsed ? 14 : 17);
         if (HamburgerGlyph != null)
             HamburgerGlyph.Data = (Geometry)FindResource(collapsed ? "ShellMenuIcon" : "ShellMenuCollapseIcon");
 
@@ -25,17 +44,8 @@ public partial class MainWindow
         _shellPalette = palette;
         var glass = DesktopPalette.Mix(palette.Base, palette.Surface, .48);
         var sheen = DesktopPalette.Mix(glass, Colors.White, palette.Dark ? .10 : .44);
-        var accent = DesktopPalette.Mix(glass, palette.Motif, .18);
         Color Alpha(Color color, byte opacity) => DesktopPalette.WithAlpha(color, opacity);
 
-        NavRailSurface.Background = palette.IsPlain
-            ? new SolidColorBrush(glass)
-            : ShellGradient(new Point(0, 0), new Point(.8, 1),
-                (Alpha(sheen, 206), 0), (Alpha(glass, palette.Dark ? (byte)193 : (byte)219), .38),
-                (Alpha(accent, palette.Dark ? (byte)172 : (byte)208), 1));
-        NavRailSurface.BorderBrush = ShellGradient(new Point(0, 0), new Point(1, 1),
-            (Alpha(palette.Highlight, palette.Dark ? (byte)97 : (byte)176), 0),
-            (Alpha(palette.Accent, 35), .68), (Alpha(palette.Highlight, 79), 1));
         ShellTitleWash.Background = ShellGradient(new Point(0, 0), new Point(1, 1),
             (Alpha(sheen, palette.Dark ? (byte)111 : (byte)128), 0),
             (Alpha(glass, 34), .52), (Alpha(glass, 65), 1));

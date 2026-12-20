@@ -91,6 +91,12 @@ internal static class RdpReconnectSession
 
         if (inspected.Any(session => session == null))
             return stage == Stage.Automatic ? new Review { UnverifiedCandidate = true } : default;
+        // Enumerate skips a row if WTSUserName is temporarily unavailable during a
+        // transport change. Only wait for an already pinned login, never a new one.
+        if (stage is Stage.Capture or Stage.Disconnected or Stage.Active &&
+            expected is { Id: > 0, LogonTime: > 0 } && expected.Id == pinnedId &&
+            !string.IsNullOrEmpty(ownerSid) && expected.OwnerSid == ownerSid)
+            return default;
         if (stage == Stage.Automatic && expected == null && pinnedId <= 0) return new(null, NoLogin: true);
         return new(null, "原 Windows 登录已不存在，已停止重连。");
     }

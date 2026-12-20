@@ -28,6 +28,7 @@ internal sealed partial class CoopWaitRoomControl
         panel.SetMaintenance(_roomSettings.MaintenanceActive);
         if (!guest)
         {
+            panel.OpenConfiguration = () => _potSections.SelectedIndex = (int)RoutePanel.Page.Configuration;
             panel.Rooms = (payload, ct) => LightEngine != null
                 ? _roomSettingsApi.RoomsAsync(payload, ct) : throw new InvalidOperationException();
             panel.SavePlan = SavePotJobs;
@@ -121,7 +122,12 @@ internal sealed partial class CoopWaitRoomControl
         };
         _potTitle.FontSize = 17;
         _potTitle.FontWeight = FontWeights.SemiBold;
-        return Section(_potTitle, _potInfo, _potGamePicker, _potContent);
+        return new ScrollViewer
+        {
+            Content = SectionContent(_potTitle, _potInfo, _potGamePicker, _potContent),
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
     }
 
     private void RenderGuestMenu(bool eligible, bool main)
@@ -157,6 +163,8 @@ internal sealed partial class CoopWaitRoomControl
                 log ? _workspaces[LogPage] : _potWorkspace;
             ShowWorkspace(content);
             _potTitle.Text = _potSections.SelectedItem as string ?? "";
+            _potTitle.Visibility = _potSections.SelectedIndex == (int)RoutePanel.Page.Match && ready && account != null
+                ? Visibility.Collapsed : Visibility.Visible;
         }
         _potGamePicker.SetAccount(configure && ready ? account : null);
         _scheduleGamePicker.SetAccount(guest && ready ? account : null);
@@ -184,6 +192,8 @@ internal sealed partial class CoopWaitRoomControl
             panel.SetScreenshotSupport(SupportsCapability(engine, Job.DebugScreenshots),
                 SupportsCapability(engine, Job.DebugScreenshotPaths));
             if (!panel.Busy) panel.SetRole(ReadRouteRole(account!));
+            if (configure && !panel.Busy && _getAccess() is CoopPresenceAccess access)
+                panel.BindPotImages(ModuleMessaging.ProfileKey, uid => CoopDogfoodPlugin.ReadPotNickname(access, uid));
             if (showsRooms) TrackVisiblePotRooms(panel);
         }
         catch (Exception error)
@@ -307,11 +317,29 @@ internal sealed partial class CoopWaitRoomControl
             throw new InvalidOperationException();
         }
         using var group = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        // Match traffic never contains nickname images. Resolve the peers anew
+        // after each assignment, including a host rotation or regroup.
+        Task ExecuteRound(string id, string payload, Action<string> report, Func<CancellationToken, Task<IDisposable>> dispatch,
+            Func<bool> authorized, Func<string, CancellationToken, Task> meet, CancellationToken token)
+        {
+            if (!authorized() || !Current()) throw new OperationCanceledException();
+            var round = JsonSerializer.Deserialize<Job>(payload) ?? throw new InvalidOperationException();
+            if (!jobs.TryGetValue(id, out var mine) || round.Self != mine.Self) throw new InvalidOperationException();
+            var images = new PotRoleImages(profile, uid => CoopDogfoodPlugin.ReadPotNickname(access, uid));
+            var prepared = images.Attach(round);
+            if (prepared.PotRoleImages != null && !SupportsCapability(engine, PotRoutes.RoleImagesV1))
+            {
+                var error = new NotSupportedException();
+                error.Data["SoulLink.GameAutomation.UserMessage"] = PotRoleImages.UpdateRequired;
+                throw error;
+            }
+            return matched(id, JsonSerializer.Serialize(prepared), report, dispatch, authorized, meet, token);
+        }
         async Task Enter(string account, Job job)
         {
             try
             {
-                await _roomSettingsApi.MatchAsync(session, account, job, room, room?.Invites?.GetValueOrDefault(job.Self), matched, _launchSettings.Queue.WaitForGameAsync,
+                await _roomSettingsApi.MatchAsync(session, account, job, room, room?.Invites?.GetValueOrDefault(job.Self), ExecuteRound, _launchSettings.Queue.WaitForGameAsync,
                     () => Current() && !group.IsCancellationRequested, message => progress(account, message), group.Token);
                 progress(account, "完成");
             }

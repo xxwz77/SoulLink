@@ -133,7 +133,27 @@ public partial class FlowEditorWindow
     private FlowValidator.Report ValidateDraft()
     {
         FlowValidator.Report Validate(AutomationFlow flow)
-            => FlowValidator.Validate(flow, _cfg, user => _draftBgiPaths.GetValueOrDefault(user));
+        {
+            var result = FlowValidator.Validate(flow, _cfg, user => _draftBgiPaths.GetValueOrDefault(user));
+            HashSet<string?>? recordingTargets = null;
+            foreach (var node in flow.Nodes.Where(n => FlowNodeCatalog.IsRecording(n.Type)))
+            {
+                if (FlowNodeCatalog.RecordingIssue(node, _cfg.Settings.RecordKeepSeconds) is { } issue &&
+                    !result.Issues.Any(i => i.Node == node && i.ParamKey == issue.Field))
+                    result.Issues.Add(new() { Node = node, IsError = true, Target = "field",
+                        ParamKey = issue.Field, Message = "「" + node.Title + "」" + issue.Message });
+                if (node.Type == FlowNodeType.ActStopRecording &&
+                    FlowActionBinding.ResolveTarget(node, flow.AccountId, _cfg, out _) is { } account)
+                {
+                    recordingTargets ??= flow.Nodes.Where(n => n.Type == FlowNodeType.ActStartRecording)
+                        .Select(n => FlowActionBinding.ResolveTarget(n, flow.AccountId, _cfg, out _)?.Id).ToHashSet();
+                    if (!recordingTargets.Contains(account.Id))
+                        result.Issues.Add(new() { Node = node, Target = "field", ParamKey = "user",
+                            Message = "「停止录制」没有匹配的开始节点，请在同一流程为同一用户添加「开始录制」。" });
+                }
+            }
+            return result;
+        }
         if (StandalonePlanEditor && StandalonePlanEditError(CurrentSavedFlow()) is { } restricted)
             return new() { Issues = [new() { IsError = true, Message = restricted }] };
         if (_mergeDraft is not { CompanionId: { } companion } merge) return Validate(_flow);

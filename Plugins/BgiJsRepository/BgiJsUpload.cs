@@ -51,6 +51,15 @@ internal static class BgiJsUpload
                 }
             }
             BgiJsArchive.Inspect(output, token);
+            if (RootFolder(output) is { } root)
+                ValidateFolder(root);
+            else
+            {
+                string folder = Directory.Exists(path) ? new DirectoryInfo(path).Name : Path.GetFileNameWithoutExtension(path);
+                Stream wrapped = AddFolder(output, folder, token);
+                output.Dispose();
+                output = wrapped;
+            }
             output.Position = 0;
             return output;
         }
@@ -60,6 +69,74 @@ internal static class BgiJsUpload
             throw;
         }
         finally { input?.Dispose(); }
+    }
+
+    // The shared extractor strips a single wrapper directory. Keep it as the install identity.
+    internal static string? RootFolder(Stream source)
+    {
+        source.Position = 0;
+        using var zip = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
+        string? folder = null;
+        foreach (var entry in zip.Entries)
+        {
+            string path = entry.FullName;
+            if (path.Equals("manifest.json", StringComparison.OrdinalIgnoreCase)) return null;
+            int slash = path.IndexOf('/');
+            if (slash > 0 && path[(slash + 1)..].Equals("manifest.json", StringComparison.OrdinalIgnoreCase))
+                folder = path[..slash];
+        }
+        return folder ?? throw new InvalidDataException("未找到脚本的 manifest.json。");
+    }
+
+    internal static string ResolveFolder(string? folder, string displayName)
+    {
+        // Older folder uploads lost their wrapper. BetterGI groups use this original directory key.
+        return folder ?? (displayName == "AAA狗粮联机团购" ? "ArtifactsGroupPurchasing" : displayName);
+    }
+
+    // Match BgiJsArchive's single path segment rules. The 80-character cap is for manifest names only.
+    internal static void ValidateFolder(string folder)
+    {
+        if (folder.Length is <= 0 or > 100 || folder.IndexOfAny(Path.GetInvalidFileNameChars()) >= 0 ||
+            folder.Any(char.IsControl) || !folder.IsNormalized() || folder.TrimStart() != folder ||
+            folder.EndsWith('.') || folder.EndsWith(' ') || folder.Equals(BgiJsArchive.ReceiptFile, StringComparison.OrdinalIgnoreCase))
+            throw new InvalidDataException("脚本目录名无效。");
+        string head = folder.Split('.', 2)[0].TrimEnd().ToUpperInvariant();
+        if (head is "CON" or "PRN" or "AUX" or "NUL" or "CONIN$" or "CONOUT$" ||
+            (head.Length == 4 && (head.StartsWith("COM") || head.StartsWith("LPT")) &&
+                "0123456789¹²³".Contains(head[3])))
+            throw new InvalidDataException("脚本目录使用了 Windows 保留的名称。");
+    }
+
+    private static Stream AddFolder(Stream source, string folder, CancellationToken token)
+    {
+        ValidateFolder(folder);
+        source.Position = 0;
+        using var input = new ZipArchive(source, ZipArchiveMode.Read, leaveOpen: true);
+        var output = TemporaryZip();
+        try
+        {
+            using (var zip = new ZipArchive(output, ZipArchiveMode.Create, leaveOpen: true))
+            {
+                byte[] buffer = new byte[64 * 1024];
+                foreach (var item in input.Entries)
+                {
+                    token.ThrowIfCancellationRequested();
+                    var entry = zip.CreateEntry(folder + "/" + item.FullName, CompressionLevel.Fastest);
+                    using var read = item.Open();
+                    using var write = entry.Open();
+                    int count;
+                    while ((count = read.Read(buffer)) > 0)
+                    {
+                        token.ThrowIfCancellationRequested();
+                        write.Write(buffer, 0, count);
+                    }
+                }
+            }
+            BgiJsArchive.Inspect(output, token);
+            return output;
+        }
+        catch { output.Dispose(); throw; }
     }
 
     private static FileStream TemporaryZip() =>

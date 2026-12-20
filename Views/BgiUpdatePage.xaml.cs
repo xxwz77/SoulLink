@@ -129,6 +129,7 @@ namespace SoulLink.Views
         {
             try
             {
+                AccountOptions.Content = null;
                 UserList.Children.Clear();
                 _rows.Clear();
 
@@ -189,12 +190,7 @@ namespace SoulLink.Views
         /// <summary>构建一行：复选框 + 账号名 + BGI 路径 + 改 / 移除。</summary>
         private Border BuildRow(UserRowVm vm)
         {
-            var grid = new Grid { Margin = new Thickness(0, 0, 0, 1) };
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(110) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
             // 复选框
             // ★ 没有有效 BGI 路径的账号不能勾选（勾了也更新不了）
             bool accountAllowed = AccountScope.Allows(vm.UserName);
@@ -215,20 +211,9 @@ namespace SoulLink.Views
             chk.Checked += (_, _) => SaveSelection(vm.UserName, true);
             chk.Unchecked += (_, _) => SaveSelection(vm.UserName, false);
             vm.Check = chk;
-            grid.Children.Add(chk);
-
-            // 账号名
-            var name = new TextBlock
-            {
-                Text = vm.UserName,
-                FontSize = 12,
-                FontWeight = FontWeights.SemiBold,
-                Foreground = UiBrush.Get("TextPrimary"),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(10, 0, 0, 0)
-            };
-            Grid.SetColumn(name, 1);
-            grid.Children.Add(name);
+            chk.Content = vm.UserName + (hasValidPath ? "" : " · 未绑定");
+            chk.FontSize = 13;
+            row.Children.Add(chk);
 
             // 路径
             string displayPath = vm.BgiPath.Length == 0 ? vm.SuggestedPath : vm.BgiPath;
@@ -236,7 +221,7 @@ namespace SoulLink.Views
             {
                 Text = vm.BgiPath.Length > 0
                     ? vm.BgiPath
-                    : vm.SuggestedPath.Length > 0 ? "待确认 · " + vm.SuggestedPath : "未设置路径 · 点「改」填写",
+                    : vm.SuggestedPath.Length > 0 ? "待确认 · " + vm.SuggestedPath : "未设置路径 · 点「修改路径」填写",
                 FontSize = 10.5,
                 FontFamily = new FontFamily("Consolas"),
                 Foreground = (vm.BgiPath.Length > 0 && File.Exists(vm.BgiPath))
@@ -248,8 +233,7 @@ namespace SoulLink.Views
                 Margin = new Thickness(10, 0, 10, 0)
             };
             vm.PathText = pathText;
-            Grid.SetColumn(pathText, 2);
-            grid.Children.Add(pathText);
+            pathText.MaxWidth = 340;
 
             // 按钮组
             var btns = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
@@ -260,7 +244,7 @@ namespace SoulLink.Views
                 Style = (Style)FindResource("GhostButton"),
                 Padding = new Thickness(10, 4, 10, 4),
                 IsEnabled = accountAllowed,
-                Content = new TextBlock { Text = "改", FontSize = 10.5 }
+                Content = new TextBlock { Text = "修改路径", FontSize = 12 }
             };
             btnEdit.Click += (_, __) => EditPath(vm);
             btns.Children.Add(btnEdit);
@@ -270,22 +254,29 @@ namespace SoulLink.Views
                 Style = (Style)FindResource("GhostButton"),
                 Padding = new Thickness(10, 4, 10, 4),
                 Margin = new Thickness(6, 0, 0, 0),
-                Content = new TextBlock { Text = "移除", FontSize = 10.5 }
+                Content = new TextBlock { Text = "移除", FontSize = 12 }
             };
             btnDel.Click += (_, __) => RemoveUser(vm);
             btns.Children.Add(btnDel);
 
-            Grid.SetColumn(btns, 3);
-            grid.Children.Add(btns);
-
-            var card = new Border
+            var options = new Button
             {
-                Padding = new Thickness(10, 7, 10, 7),
-                CornerRadius = new CornerRadius(8),
-                Margin = new Thickness(0, 0, 0, 5),
-                Child = grid
+                Style = (Style)FindResource("DesktopLink"),
+                Content = "⋯", Padding = new Thickness(5, 2, 5, 2),
+                ToolTip = "更新后操作、设置路径或移除账号"
             };
-            card.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
+            AutomationProperties.SetName(options, vm.UserName + " 的更新选项");
+            var details = new WrapPanel { Margin = new Thickness(0, 8, 0, 6) };
+            details.Children.Add(new TextBlock { Text = vm.UserName, FontWeight = FontWeights.SemiBold,
+                VerticalAlignment = VerticalAlignment.Center });
+            details.Children.Add(pathText);
+            details.Children.Add(btns);
+            options.Click += (_, _) =>
+            {
+                AccountOptions.Content = ReferenceEquals(AccountOptions.Content, details) ? null : details;
+            };
+            row.Children.Add(options);
+            var card = new Border { Child = row, Margin = new Thickness(0, 2, 12, 2) };
             return card;
         }
 
@@ -817,6 +808,8 @@ namespace SoulLink.Views
             _logLines.Clear();
             if (LogText != null) LogText.Text = "";
             SetRunning(true);
+            SetProgress(0, "准备更新");
+            SetStatus("准备更新");
             string attempt = Guid.NewGuid().ToString("N");
             void RecordAttempt(string message) => ApplicationLog.Write("BGI", $"更新 {attempt} · {message}");
             RecordAttempt((usesOnline ? BgiOnlineSources.Label(SelectedSource) : Path.GetFileName(zip)) +
@@ -845,12 +838,13 @@ namespace SoulLink.Views
             }).ToList();
             bool startsTask = list.Any(t => t.AfterUpdate.StartsTask);
 
-            var progress = new Progress<BgiUpdater.Progress>(p =>
+            bool finished = false;
+            var progress = new BgiUpdater.BatchProgress(new Progress<BgiUpdater.Progress>(p =>
             {
-                if (p.Percent >= 0) SetProgress(p.Percent, p.Text);
-                if (p.IsLog) AppendLog(p.Text);
-                if (p.Text.Length > 0) SetStatus(p.Text);
-            });
+                if (_cts != cancellation || finished || cancellation.IsCancellationRequested) return;
+                SetProgress(p.Percent, $"总进度约 {p.Percent}% · {p.Text}");
+                SetStatus(p.Text);
+            }), usesOnline);
 
             DirectoryInfo? downloadDirectory = null;
             BgiLocalPackages.PackageFile? packageToDelete = null;
@@ -869,6 +863,7 @@ namespace SoulLink.Views
                     if (!ThemedMessage.Confirm(Window.GetWindow(this), "确认应用云端版本",
                             $"下载并应用 {release.Version} 到 {accounts} 的 BetterGI 目录？\n\n{stopNotice}"))
                     {
+                        SetProgress(0, "已取消");
                         SetStatus("已取消");
                         RecordAttempt("已取消");
                         return;
@@ -876,10 +871,8 @@ namespace SoulLink.Views
 
                     downloadDirectory = Directory.CreateTempSubdirectory("SoulLinkBgi-");
                     AppendLog("下载：" + release.Name);
-                    SetProgress(0, "正在下载并校验便携包…");
-                    zip = await BgiOnlineSources.DownloadAsync(release, downloadDirectory.FullName,
-                        new Progress<int>(percent => SetProgress(percent, "下载并校验便携包 · " + percent + "%")),
-                        cancellation.Token);
+                    progress.Report(0);
+                    zip = await BgiOnlineSources.DownloadAsync(release, downloadDirectory.FullName, progress, cancellation.Token);
                     var savedDownload = await BgiLocalPackages.SaveDownloadedAsync(zip, packageDirectory,
                         release.Name, cancellation.Token);
                     zip = savedDownload.Path;
@@ -891,7 +884,10 @@ namespace SoulLink.Views
                     packageToDelete = await Task.Run(() => BgiLocalPackages.TrackForCleanup(zip), cancellation.Token);
                 }
 
-                IProgress<string> log = new Progress<string>(AppendLog);
+                IProgress<string> log = new Progress<string>(text =>
+                {
+                    if (_cts == cancellation) AppendLog(text);
+                });
                 var results = await BgiUpdater.UpdateBatchAsync(list, zip, backupUser,
                     log.Report, requireBetterGiExe: usesOnline, closeProcesses: true, progress, cancellation.Token, attempt);
 
@@ -899,11 +895,6 @@ namespace SoulLink.Views
                 int fail = results.Count - ok;
                 int restarted = results.Count(r => r.TaskRestartRequested);
                 string taskSummary = startsTask ? "，已请求启动 " + restarted + " 个任务" : "";
-                SetProgress(100, cancellation.IsCancellationRequested ? "已停止" : "完成");
-                SetStatus("成功 " + ok + " 个，失败 " + fail + " 个" + taskSummary);
-                AppendLog("═══ 结束：成功 " + ok + "，失败 " + fail + taskSummary + " ═══");
-                RecordAttempt($"结束 · 成功 {ok}，失败 {fail}{taskSummary}");
-
                 if (packageToDelete != null && ok == list.Count && fail == 0 &&
                     !cancellation.IsCancellationRequested)
                 {
@@ -918,6 +909,15 @@ namespace SoulLink.Views
                     }
                 }
 
+                finished = true;
+                var result = progress.Result(ok, list.Count, cancellation.IsCancellationRequested);
+                SetProgress(result.Percent, result.Percent == 100 ? "100% · 更新完成" : result.Text);
+                string summary = cancellation.IsCancellationRequested
+                    ? $"已停止，成功 {ok} 个，未完成 {fail} 个"
+                    : $"成功 {ok} 个，失败 {fail} 个" + taskSummary;
+                SetStatus(summary);
+                AppendLog("═══ " + summary + " ═══");
+                RecordAttempt("结束 · " + summary);
                 if (cancellation.IsCancellationRequested) return;
                 if (fail == 0 && ok > 0)
                     ThemedMessage.Info(Window.GetWindow(this), "更新完成",
@@ -933,14 +933,16 @@ namespace SoulLink.Views
             catch (OperationCanceledException)
             {
                 string message = cancellation.IsCancellationRequested ? "已停止" : "连接更新源或下载超时";
-                SetProgress(0, message);
+                finished = true;
+                SetProgress(progress.Percent, message);
                 SetStatus(message);
                 AppendLog(message);
                 RecordAttempt(message);
             }
             catch (Exception ex)
             {
-                SetProgress(0, "更新失败");
+                finished = true;
+                SetProgress(progress.Percent, "更新失败");
                 SetStatus("更新失败");
                 AppendLog("✕ 失败：" + ex.Message);
                 RecordAttempt($"失败 · {ex.GetType().Name} · {ex.Message}");
@@ -999,7 +1001,7 @@ namespace SoulLink.Views
             BtnBrowsePackageDirectory.IsEnabled = !running;
             BackupUserCheck.IsEnabled = !running;
             DeletePackageCheck.IsEnabled = !running;
-            UserList.IsEnabled = !running;
+            AccountOptions.IsEnabled = UserList.IsEnabled = !running;
         }
 
         private void SetStatus(string text)
@@ -1009,19 +1011,9 @@ namespace SoulLink.Views
 
         private void SetProgress(int percent, string text)
         {
-            try
-            {
-                if (ProgressText != null) ProgressText.Text = text;
-
-                if (ProgressFill != null && ProgressFill.Parent is Grid g)
-                {
-                    double w = percent < 0
-                        ? g.ActualWidth * 0.35
-                        : g.ActualWidth * Math.Max(0, Math.Min(100, percent)) / 100.0;
-                    ProgressFill.Width = Math.Max(0, w);
-                }
-            }
-            catch { }
+            ProgressText.Text = text;
+            ProgressPercent.Text = $"{Math.Clamp(percent, 0, 100)}%";
+            ProgressScale.ScaleX = Math.Clamp(percent, 0, 100) / 100.0;
         }
 
         /// <summary>

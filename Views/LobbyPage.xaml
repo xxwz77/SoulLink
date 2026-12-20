@@ -2,167 +2,229 @@
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
              FontFamily="{StaticResource UiFont}">
-
+    <UserControl.Resources>
+        <Geometry x:Key="LinkGlyph">M10 14a4.5 4.5 0 0 0 6.4 0l4-4a4.5 4.5 0 0 0-6.4-6.4L12 6M14 10a4.5 4.5 0 0 0-6.4 0l-4 4a4.5 4.5 0 0 0 6.4 6.4L12 18</Geometry>
+        <Geometry x:Key="MojanGlyph">M4 9V4l5 3a16 16 0 0 1 6 0l5-3v5q5 11-8 11T4 9M8 12v2m8-2v2M11 16h2</Geometry>
+        <Geometry x:Key="CoopGlyph">M12 2l3 6 7 2-5 5 1 7-6-3-6 3 1-7-5-5 7-2ZM12 9v5m-2-2h4</Geometry>
+        <Geometry x:Key="PotGlyph">M7 3h10v3H7zM8 6c0 3-4 4-4 8 0 3 2 5 4 7h8c2-2 4-4 4-7 0-4-4-5-4-8M5 11h14M5 17h14M9 14l3-3 3 3-3 3z</Geometry>
+        <Geometry x:Key="PeopleGlyph">M3 19v-2a4 4 0 0 1 4-4h3a4 4 0 0 1 4 4v2M12 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M16 4q5 3 0 6M17 13q4 1 4 5v1</Geometry>
+        <Geometry x:Key="ChairGlyph">M5 11V5q0-2 2-2h10q2 0 2 2v6M3 11v6h18v-6M3 14h18M6 17v4m12-4v4</Geometry>
+        <Style x:Key="LobbyWave" TargetType="Rectangle">
+            <Setter Property="VerticalAlignment" Value="Bottom" />
+            <Setter Property="Height" Value="4" />
+            <Setter Property="Margin" Value="18,0,18,2" />
+            <Setter Property="IsHitTestVisible" Value="False" />
+            <Setter Property="Fill">
+                <Setter.Value>
+                    <DrawingBrush Viewport="0,0,16,4" ViewportUnits="Absolute" TileMode="Tile">
+                        <DrawingBrush.Drawing>
+                            <GeometryDrawing Brush="{DynamicResource MetricWave}" Geometry="M0 4 Q8 -2 16 4Z" />
+                        </DrawingBrush.Drawing>
+                    </DrawingBrush>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="LobbyTab" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+            <Setter Property="FontSize" Value="14" />
+            <Setter Property="Margin" Value="0,0,38,0" />
+            <Setter Property="Padding" Value="5,8,5,10" />
+            <Setter Property="MinHeight" Value="46" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Line" Padding="{TemplateBinding Padding}" Background="Transparent"
+                                BorderThickness="0,0,0,2" BorderBrush="Transparent">
+                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                <Path Data="{Binding CommandParameter, RelativeSource={RelativeSource TemplatedParent}}"
+                                      Width="18" Height="18" Stretch="Uniform" StrokeThickness="1.4"
+                                      Stroke="{TemplateBinding Foreground}" Margin="0,0,10,0" VerticalAlignment="Center" />
+                                <ContentPresenter VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                                <Setter TargetName="Line" Property="BorderBrush" Value="{DynamicResource DesktopAccent}" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="LobbyFilter" TargetType="ToggleButton">
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+            <Setter Property="FontSize" Value="12" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ToggleButton">
+                        <Border x:Name="Pill" CornerRadius="16" Background="Transparent" Padding="2,7" MinHeight="32">
+                            <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="{DynamicResource DesktopSelection}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Pill" Property="Background" Value="{DynamicResource DesktopPanel}" />
+                                <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="LobbyHead" TargetType="Border">
+            <Setter Property="Padding" Value="16,0" />
+            <Setter Property="Background" Value="{DynamicResource V8HeaderBrush}" />
+            <Setter Property="CornerRadius" Value="18,18,0,0" />
+            <Setter Property="MinHeight" Value="47" />
+            <Setter Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}" />
+            <Setter Property="BorderThickness" Value="0,0,0,1" />
+        </Style>
+    </UserControl.Resources>
     <Grid>
         <Grid.RowDefinitions>
             <RowDefinition Height="Auto" />
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
-
-        <StackPanel Margin="2,0,2,12">
-            <TextBlock Text="联机大厅" Style="{StaticResource H1}" Margin="0,0,0,9" />
-            <WrapPanel x:Name="LobbyTabs" Orientation="Horizontal">
-                <ToggleButton x:Name="SoulLinkTab" Content="SoulLink互联" IsChecked="True"
-                              Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
-                <ToggleButton x:Name="MojanTab" Content="莫酱-联机狗粮" Margin="8,0,0,0" Visibility="Collapsed"
-                              Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
-                <ToggleButton x:Name="CoopWaitRoomTab" Content="SoulLink-联机狗粮" Margin="8,0,0,0"
-                              Visibility="Collapsed" Style="{StaticResource ChipToggle}" Click="LobbySection_Click" />
-            </WrapPanel>
+        <StackPanel Margin="0,0,0,12">
+            <DockPanel Height="122" Margin="0,0,0,12">
+                <Button DockPanel.Dock="Right" Style="{StaticResource GhostButton}"
+                        VerticalAlignment="Center" Click="ManageLobbyModules_Click" Height="36" Padding="13,5">
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE7B8;" VerticalAlignment="Center" Margin="0,0,8,0" />
+                        <TextBlock Text="管理模块" />
+                    </StackPanel>
+                </Button>
+                <TextBlock Text="联机大厅" FontSize="31" VerticalAlignment="Center" Margin="0" Style="{StaticResource PageHeading}" />
+            </DockPanel>
+            <Border Background="{DynamicResource DesktopPanel}" BorderBrush="{DynamicResource DesktopGlassEdge}"
+                    BorderThickness="0,0,0,1" CornerRadius="16,16,0,0" Padding="6,0,3,0">
+                <DockPanel>
+                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Center"
+                                Visibility="{Binding Visibility, ElementName=SoulLinkLobby}">
+                        <Ellipse x:Name="ConnDot" Width="7" Height="7" VerticalAlignment="Center" Margin="8,0,6,0" />
+                        <TextBlock x:Name="ConnText" Text="连接中…" FontSize="12" MaxWidth="118"
+                                   TextTrimming="CharacterEllipsis" VerticalAlignment="Center" Margin="0,0,12,0" />
+                        <Button Style="{StaticResource PrimaryButton}" Content="＋ 新建房间"
+                                Click="CreateRoom_Click" Padding="14,3" Height="30" FontSize="12" />
+                    </StackPanel>
+                    <WrapPanel x:Name="LobbyTabs" VerticalAlignment="Center" AutomationProperties.Name="联机项目">
+                        <ToggleButton x:Name="SoulLinkTab" Content="SoulLink互联" CommandParameter="{StaticResource LinkGlyph}" IsChecked="True"
+                                      Style="{StaticResource LobbyTab}" Click="LobbySection_Click" />
+                        <ToggleButton x:Name="MojanTab" Content="莫酱-联机狗粮" CommandParameter="{StaticResource MojanGlyph}" Visibility="Collapsed"
+                                      Style="{StaticResource LobbyTab}" Click="LobbySection_Click" />
+                        <ToggleButton x:Name="CoopWaitRoomTab" Content="SoulLink-联机狗粮" CommandParameter="{StaticResource CoopGlyph}"
+                                      Visibility="Collapsed" Style="{StaticResource LobbyTab}" Click="LobbySection_Click" />
+                    </WrapPanel>
+                </DockPanel>
+            </Border>
         </StackPanel>
-
         <ContentControl x:Name="MojanHostView" Grid.Row="1" Visibility="Collapsed"
                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
-
         <ContentControl x:Name="CoopWaitRoomView" Grid.Row="1" Visibility="Collapsed"
                         HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
-
-        <Grid x:Name="SoulLinkLobby" Grid.Row="1">
-        <Grid.ColumnDefinitions>
-            <ColumnDefinition Width="*" />
-            <ColumnDefinition Width="18" />
-            <ColumnDefinition Width="360" />
-        </Grid.ColumnDefinitions>
-
-        <!-- ══════════ 左：房间列表 ══════════ -->
-        <Border Grid.Column="0" Style="{StaticResource GlassCardStrong}" Padding="18,16">
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />   <!-- 标题 + 状态 -->
-                    <RowDefinition Height="Auto" />   <!-- 分类页签 -->
-                    <RowDefinition Height="Auto" />   <!-- 操作按钮 -->
-                    <RowDefinition Height="*" />      <!-- 房间列表 -->
-                </Grid.RowDefinitions>
-
-                    <!-- 第一行：标题 + 连接状态 -->
-                    <Grid Grid.Row="0" Margin="2,0,2,10">
-                        <StackPanel Orientation="Horizontal">
-                            <TextBlock Text="房间列表" Style="{StaticResource Title}"
-                                       VerticalAlignment="Center" />
-                            <Ellipse x:Name="ConnDot" Width="7" Height="7"
-                                     VerticalAlignment="Center" Margin="14,3,5,0"
-                                     Fill="{DynamicResource TextSecondary}" />
-                            <TextBlock x:Name="ConnText" Text="连接中…" FontSize="10.5"
-                                       Foreground="{DynamicResource TextMuted}"
-                                       VerticalAlignment="Center" Margin="0,3,0,0" />
-                            <TextBlock x:Name="SubText" Text="" Style="{StaticResource Caption}"
-                                       Margin="10,3,0,0" VerticalAlignment="Center"
-                                       TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
-                    </Grid>
-
-                    <!-- 第三行：操作按钮 -->
-                    <Grid Grid.Row="2" Margin="2,0,2,12">
-                        <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                            <Button Style="{StaticResource GhostButton}" Click="Refresh_Click" Padding="12,7" Margin="0,0,8,0">
+        <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                      Visibility="{Binding Visibility, ElementName=SoulLinkLobby}">
+        <Grid x:Name="SoulLinkLobby" VerticalAlignment="Top" MinHeight="474" SizeChanged="LobbyLayoutChanged">
+            <Grid.RowDefinitions>
+                <RowDefinition Height="*" />
+                <RowDefinition Height="Auto" />
+            </Grid.RowDefinitions>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="ListWidth" Width=".86*" MinWidth="285" />
+                <ColumnDefinition x:Name="ListGap" Width="16" />
+                <ColumnDefinition x:Name="DetailsWidth" Width="1.5*" />
+            </Grid.ColumnDefinitions>
+            <Border x:Name="ListCard" Style="{StaticResource DesktopCard}" Padding="0">
+                <DockPanel>
+                    <Border DockPanel.Dock="Top" Style="{StaticResource LobbyHead}">
+                        <DockPanel VerticalAlignment="Center">
+                            <Button DockPanel.Dock="Right" Style="{StaticResource DesktopLink}" FontSize="12" Click="Refresh_Click">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" />
-                                    <TextBlock Text="刷新" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="11.5" />
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE72C;" VerticalAlignment="Center" Margin="0,0,9,0" />
+                                    <TextBlock Text="刷新" />
                                 </StackPanel>
                             </Button>
-                            <Button Style="{StaticResource GhostButton}" Click="MyDepart_Click" Padding="12,7" Margin="0,0,8,0"
+                            <Image Style="{StaticResource ThemeBadgeImage}" />
+                            <TextBlock Text="房间列表" FontSize="15" FontWeight="SemiBold" VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextPrimary}" />
+                            <TextBlock x:Name="SubText" Margin="8,0,0,0" FontSize="12" Padding="6,2" VerticalAlignment="Center"
+                                       Foreground="{DynamicResource TextSecondary}" TextTrimming="CharacterEllipsis" />
+                        </DockPanel>
+                    </Border>
+                    <Border DockPanel.Dock="Top" Background="{DynamicResource DesktopRow}" CornerRadius="16"
+                            BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="1" Padding="3" Margin="14,11,14,6">
+                        <UniformGrid Columns="3">
+                            <ToggleButton x:Name="TabAll" Content="全部" IsChecked="True" Click="Tab_Click" Style="{StaticResource LobbyFilter}" Tag="all" />
+                            <ToggleButton x:Name="TabFour" Content="私人房间" Click="Tab_Click" Style="{StaticResource LobbyFilter}" Tag="four" />
+                            <ToggleButton x:Name="TabTwo" Content="私人·大小号" Click="Tab_Click" Style="{StaticResource LobbyFilter}" Tag="two" />
+                        </UniformGrid>
+                    </Border>
+                    <Button DockPanel.Dock="Bottom" Style="{StaticResource DesktopLink}" Margin="12,6,12,10"
+                            Content="输入房间码加入" Click="JoinByCode_Click" HorizontalAlignment="Left" />
+                    <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" MaxHeight="530" VerticalAlignment="Top">
+                        <StackPanel x:Name="RoomList" Margin="12,0" />
+                    </ScrollViewer>
+                </DockPanel>
+            </Border>
+            <Border x:Name="DetailsCard" Grid.Column="2" Style="{StaticResource DesktopCard}" Padding="0">
+                <DockPanel>
+                    <Border DockPanel.Dock="Top" Style="{StaticResource LobbyHead}">
+                        <DockPanel VerticalAlignment="Center">
+                            <Border DockPanel.Dock="Right" Background="{DynamicResource DesktopSelection}" CornerRadius="7"
+                                    VerticalAlignment="Center" Visibility="{Binding Visibility, ElementName=ActionPanel}" Padding="9,5">
+                                <TextBlock x:Name="DetailStatus" Foreground="{DynamicResource DesktopAccent}" FontSize="12" />
+                            </Border>
+                            <Image Style="{StaticResource ThemeBadgeImage}" />
+                            <TextBlock x:Name="DetailTitle" Text="房间详情" FontSize="15" FontWeight="SemiBold"
+                                       Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" />
+                        </DockPanel>
+                    </Border>
+                    <WrapPanel DockPanel.Dock="Bottom" x:Name="ActionPanel" HorizontalAlignment="Right"
+                               Margin="10,10,18,17" Visibility="Collapsed">
+                        <Button x:Name="BtnLeave" Style="{StaticResource GhostButton}" Content="离开房间" Click="Leave_Click" Margin="8,4,0,4" />
+                        <Button x:Name="BtnDelete" Style="{StaticResource GhostButton}" Content="关闭房间" Click="Delete_Click" Margin="8,4,0,4" />
+                        <Button x:Name="BtnEditCode" Style="{StaticResource GhostButton}" Content="修改房间码" Click="EditCode_Click" Margin="8,4,0,4" />
+                        <Button x:Name="BtnJoin" Style="{StaticResource PrimaryButton}" Click="Join_Click" Margin="8,4,0,0" Height="38" Padding="18,5">
+                            <StackPanel Orientation="Horizontal">
+                                <Path Data="{StaticResource PeopleGlyph}" Stroke="{Binding Foreground, ElementName=BtnJoin}" Width="17" Height="17"
+                                      Stretch="Uniform" StrokeThickness="1.5" Margin="0,0,8,0" VerticalAlignment="Center" />
+                                <TextBlock Text="加入房间" />
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="BtnDepart" Style="{StaticResource PrimaryButton}" Content="发车" Click="Depart_Click" Margin="8,4,0,4" />
+                    </WrapPanel>
+                    <StackPanel DockPanel.Dock="Bottom" Margin="18,14,18,0">
+                        <Rectangle Height="2" Stroke="{DynamicResource DesktopGlassEdge}" StrokeThickness="2" StrokeDashArray="2 2" />
+                        <DockPanel Margin="0,10,0,0">
+                            <TextBlock Text="我的会话" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" Margin="0,0,8,0" />
+                            <ComboBox x:Name="SessionChoice" MinWidth="142" MaxWidth="210" Height="37" Margin="0,0,12,0"
+                                      AutomationProperties.Name="我的会话" DropDownOpened="RefreshSessions" />
+                            <Button Style="{StaticResource DesktopLink}" Click="MyDepart_Click" VerticalAlignment="Center" HorizontalAlignment="Right"
                                     ToolTip="设置房间发车时，你的客户端要执行什么">
                                 <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE768;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" />
-                                    <TextBlock Text="我的发车动作" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="11.5" />
+                                    <TextBlock Text="我的发车动作" FontSize="12" Foreground="{DynamicResource TextSecondary}" />
+                                    <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE70F;" Margin="16,0,8,0" VerticalAlignment="Center"/>
+                                    <TextBlock Text="设置动作" FontSize="12" />
                                 </StackPanel>
                             </Button>
-                            <Button Style="{StaticResource GhostButton}" Click="Join_Click" Padding="12,7" Margin="0,0,8,0">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE8FA;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" />
-                                    <TextBlock Text="加入房间" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="11.5" />
-                                </StackPanel>
-                            </Button>
-                            <Button Style="{StaticResource PrimaryButton}" Click="CreateRoom_Click" Padding="12,7">
-                                <StackPanel Orientation="Horizontal">
-                                    <TextBlock Text="&#xE710;" FontFamily="Segoe MDL2 Assets" FontSize="11" VerticalAlignment="Center" />
-                                    <TextBlock Text="新建房间" Margin="6,0,0,0" VerticalAlignment="Center" FontSize="11.5" />
-                                </StackPanel>
-                            </Button>
-                        </StackPanel>
-                    </Grid>
-
-                    <!-- 第二行：分类页签 -->
-                    <StackPanel Grid.Row="1" Orientation="Horizontal" Margin="2,0,2,10"
-                                VerticalAlignment="Center">
-                        <ToggleButton x:Name="TabAll" Content="全部" IsChecked="True" Click="Tab_Click"
-                                      Style="{StaticResource ChipToggle}" Tag="all" />
-                        <ToggleButton x:Name="TabFour" Content="私人房间" Click="Tab_Click"
-                                      Style="{StaticResource ChipToggle}" Tag="four" Margin="8,0,0,0" />
-                        <ToggleButton x:Name="TabTwo" Content="私人·大小号" Click="Tab_Click"
-                                      Style="{StaticResource ChipToggle}" Tag="two" Margin="8,0,0,0" />
+                        </DockPanel>
                     </StackPanel>
-
-                <!-- 房间卡片列表 -->
-                <ScrollViewer Grid.Row="3" VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel x:Name="RoomList" />
-                </ScrollViewer>
-            </Grid>
-        </Border>
-
-        <!-- ══════════ 右：详情 ══════════ -->
-        <Border Grid.Column="2" Style="{StaticResource GlassCard}" Padding="16,16">
-            <Grid>
-                <Grid.RowDefinitions>
-                    <RowDefinition Height="Auto" />
-                    <RowDefinition Height="*" />
-                    <RowDefinition Height="Auto" />
-                </Grid.RowDefinitions>
-
-                <TextBlock Grid.Row="0" x:Name="DetailTitle" Text="房间详情"
-                           FontSize="14" FontWeight="SemiBold"
-                           Foreground="{DynamicResource TextPrimary}" Margin="2,0,0,12" />
-
-                <ScrollViewer Grid.Row="1" VerticalScrollBarVisibility="Auto"
-                              HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel x:Name="DetailPanel">
-                        <TextBlock Text="点击左侧房间查看详情" FontSize="11.5"
-                                   Foreground="{DynamicResource TextMuted}" TextWrapping="Wrap" />
-                    </StackPanel>
-                </ScrollViewer>
-
-                <!-- 底部操作 -->
-                <StackPanel Grid.Row="2" x:Name="ActionPanel" Margin="0,12,0,0"
-                            Visibility="Collapsed">
-                    <Button x:Name="BtnJoin" Style="{StaticResource PrimaryButton}"
-                            Padding="14,10" Click="Join_Click" Margin="0,0,0,8">
-                        <TextBlock Text="加入房间" FontSize="12.5" FontWeight="SemiBold" />
-                    </Button>
-                    <Button x:Name="BtnDepart" Style="{StaticResource PrimaryButton}"
-                            Padding="14,10" Click="Depart_Click" Margin="0,0,0,8">
-                        <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
-                            <TextBlock Text="&#xE768;" FontFamily="Segoe MDL2 Assets" FontSize="11"
-                                       VerticalAlignment="Center" />
-                            <TextBlock Text="发车" Margin="8,0,0,0" FontSize="12.5" FontWeight="SemiBold"
-                                       VerticalAlignment="Center" />
-                        </StackPanel>
-                    </Button>
-                    <Button x:Name="BtnEditCode" Style="{StaticResource GhostButton}"
-                            Padding="14,9" Click="EditCode_Click" Margin="0,0,0,8">
-                        <TextBlock Text="修改房间码" FontSize="12" />
-                    </Button>
-                    <Button x:Name="BtnLeave" Style="{StaticResource GhostButton}"
-                            Padding="14,9" Click="Leave_Click" Margin="0,0,0,8">
-                        <TextBlock Text="离开房间" FontSize="12" />
-                    </Button>
-                    <Button x:Name="BtnDelete" Style="{StaticResource GhostButton}"
-                            Padding="14,9" Click="Delete_Click">
-                        <TextBlock Text="关闭房间" FontSize="12" />
-                    </Button>
-                </StackPanel>
-            </Grid>
-        </Border>
+                    <StackPanel x:Name="DetailPanel" Margin="18,14,18,0" />
+                </DockPanel>
+            </Border>
+            <Rectangle x:Name="ListWave" Style="{StaticResource LobbyWave}" />
+            <Rectangle x:Name="DetailsWave" Grid.Column="2" Style="{StaticResource LobbyWave}" />
         </Grid>
+        </ScrollViewer>
     </Grid>
 </UserControl>

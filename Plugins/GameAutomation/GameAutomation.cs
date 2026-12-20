@@ -18,20 +18,24 @@ using SoulLink.Services;
 namespace SoulLink.Plugins.GameAutomation;
 
 public sealed partial class GameAutomation : IDesktopWorkerModule,
+#if !LEGACY_EXECUTOR_HOST && !PRE_GROUP_EXECUTOR_HOST
+    IDesktopSidebarGroup,
+#endif
     IDesktopTaskModule, IDesktopModuleUpdateGuard, IServiceProvider
 {
     public string Id => "game-automation";
+    public IReadOnlyList<string> PageModuleIds { get; } = ["map-tracking", "coop-pots", "executor-maps", "gathering"];
     private FrameworkElement? description;
     public FrameworkElement CreateLobbyView() => description ??= new System.Windows.Controls.TextBlock
     {
-        Text = "轻量化BGI执行器提供原神窗口采集、脚本和路线执行。请在联机狗粮选择任务。",
+        Text = "请在「模块仓库 → 轻量执行器」启用地图追踪、联机罐子、地图资源或 CD采集。联机狗粮仍在「联机大厅」中使用。",
         TextWrapping = TextWrapping.Wrap
     };
     public void SetLobbyViewActive(FrameworkElement view, bool active) { }
     public object? GetService(Type serviceType) =>
         serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature =>
 #if !LEGACY_EXECUTOR_HOST
-            feature == GuestDispatch.Script ||
+            feature is GuestDispatch.Script or PotRoutes.RoleImagesV1 ||
 #endif
             feature is Job.EnsureWorld or Job.FileRouteCapability or Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
         serviceType == typeof(PublicTask) ? (PublicTask)ExecuteFileAsync :
@@ -101,10 +105,11 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
         ct.ThrowIfCancellationRequested();
         if (!authorized()) throw new UnauthorizedAccessException();
 #if !LEGACY_EXECUTOR_HOST
-        if (operation == "local-pots-v1")
+        if (operation is "local-pots-v1" or "local-pots-images-v1")
         {
             var jobs = JsonSerializer.Deserialize<Dictionary<string,Job>>(request);
             if (jobs == null || !jobs.ContainsKey(id) || !PotRoutes.ValidGroup(jobs) ||
+                (operation == "local-pots-images-v1") != jobs.Values.Any(j => j.PotRoleImages is { Count: > 0 }) ||
                 jobs.Values.Any(j => j.TestGuest || j.ExitOnly || j.FileRoute != null ||
                     j.GamePath != null || j.MapData != null || j.RouteData != null))
                 throw new InvalidDataException("请核对队伍、UID 和相同的路线顺序。");
@@ -343,7 +348,9 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                             }
                             await Wire.Write(pipe, new Signal("go", signal.Value), token).ConfigureAwait(false);
                             break;
-                        case "state" when meeting == null:
+                        // Local co-op workers report preparation and corrections between barriers.
+                        // Status is informational and can never advance or acknowledge a meeting.
+                        case "state" when meeting == null || Meeting.ValidProgress(signal.Value):
                             if (job.Seat != 0 && ExecutionDiagnostics.StatePhase(signal.Value) is { } statePhase)
                                 activity.Stage(statePhase);
                             report(signal.Value);

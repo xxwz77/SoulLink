@@ -11,6 +11,12 @@ namespace SoulLink.Models
 
 namespace SoulLink.Services
 {
+    // The scheduler checks this receipt when deciding whether to wake for reconciliation.
+    internal static class CoopMainOnlinePlan
+    {
+        internal const string RunAfterHostedRide = "coop-after-hosted-ride";
+    }
+
     public static class FlowRunner
     {
         internal static event Action<AutomationFlow>? ManualScanCompleted;

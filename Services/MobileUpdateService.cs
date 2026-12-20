@@ -500,6 +500,9 @@ internal static partial class MobileUpdateService
         BgiLocalPackages.PackageFile? cleanup = null;
         try
         {
+            var progress = new BgiUpdater.BatchProgress(
+                new JobProgress<BgiUpdater.Progress>(p => Report(job, $"总进度约 {p.Percent}% · {p.Text}")),
+                online: offer.LocalPath == null);
             string path;
             if (offer.LocalPath is { } local)
             {
@@ -513,8 +516,7 @@ internal static partial class MobileUpdateService
             {
                 staging = Directory.CreateTempSubdirectory("SoulLinkMobileUpdate-");
                 Report(job, "正在下载并校验 BGI 更新包");
-                path = await BgiOnlineSources.DownloadAsync(offer.OnlinePackage!, staging.FullName,
-                    new JobProgress<int>(value => Report(job, $"正在下载并校验 BGI 更新包 · {Math.Clamp(value, 0, 100)}%")), token)
+                path = await BgiOnlineSources.DownloadAsync(offer.OnlinePackage!, staging.FullName, progress, token)
                     .ConfigureAwait(false);
                 RequireAccess(request);
                 if (!CanUsePackageDirectory(request.PackageDirectory))
@@ -528,7 +530,6 @@ internal static partial class MobileUpdateService
             }
 
             RequireAccess(request);
-            Report(job, "正在更新选定账号的 BGI");
             var target = new BgiUpdater.Target
             {
                 UserName = request.Binding.User,
@@ -539,7 +540,7 @@ internal static partial class MobileUpdateService
             };
             var results = await BgiUpdater.UpdateBatchAsync([target], path, request.BackupBgi,
                 _ => { }, requireBetterGiExe: offer.Source != BgiOnlineSources.Source.Local,
-                closeProcesses: true, ct: token).ConfigureAwait(false);
+                closeProcesses: true, progress, ct: token).ConfigureAwait(false);
             if (results.Count != 1 || !results[0].Ok)
             {
                 token.ThrowIfCancellationRequested();

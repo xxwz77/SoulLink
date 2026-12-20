@@ -193,22 +193,45 @@ Check(Reconnect([expected], capture, (uint)expected.Id).Refusal != null
     && Reconnect([expected with { Station = "Console" }], capture).Refusal != null
     && Reconnect([expected], capture, uint.MaxValue).Refusal != null,
     "console by ID, console by station and unknown physical console all fail closed");
-Check(Reconnect([], waitDisconnect).Refusal != null
-    && Reconnect([detached with { LogonTime = detached.LogonTime + 1 }], waitDisconnect).Refusal != null
+Check(Reconnect([detached with { LogonTime = detached.LogonTime + 1 }], waitDisconnect).Refusal != null
     && Reconnect([detached with { Id = 12 }], waitDisconnect).Refusal != null
     && Reconnect([detached with { OwnerSid = anotherSid }], waitDisconnect).Refusal != null,
-    "a vanished original login, reused ID, switched ID or changed SID prevents opening a replacement");
+    "a reused ID, switched ID or changed SID prevents opening a replacement");
 Check(Reconnect(null, waitDisconnect) == default && Reconnect([detached, null], waitDisconnect) == default,
     "missing query data or a temporarily unverified candidate remains pending");
+Check(Reconnect([], capture).Refusal != null
+    && Reconnect([], RdpReconnectSession.Stage.Automatic).Refusal != null
+    && RdpReconnectSession.Evaluate([], expectedSid, expected.Id, consoleId, capture, expected) == default
+    && RdpReconnectSession.Evaluate([], expectedSid, 0, consoleId, capture, expected).Refusal != null
+    && RdpReconnectSession.Evaluate([], anotherSid, expected.Id, consoleId, capture, expected).Refusal != null
+    && RdpReconnectSession.Evaluate([], expectedSid, expected.Id, consoleId, capture, expected with { LogonTime = 0 }).Refusal != null,
+    "only a previously verified and pinned login can wait through a missing row during explicit reconnect");
 
 int samples = 0;
 var reviewed = await RdpReconnectSession.WaitAsync(
     () => Reconnect([Interlocked.Increment(ref samples) == 1 ? expected : detached], waitDisconnect),
     () => true, "timeout", CancellationToken.None, TimeSpan.FromSeconds(1));
 Check(reviewed.Session == detached && samples == 2, "short recheck tolerates the original transport closing");
-reviewed = await RdpReconnectSession.WaitAsync(() => default, () => true,
+foreach (var stage in new[] { waitDisconnect, verifyActive })
+{
+    var recovered = stage == waitDisconnect ? detached : expected;
+    samples = 0;
+    reviewed = await RdpReconnectSession.WaitAsync(
+        () => Reconnect(++samples == 1 ? [] : [recovered], stage),
+        () => true, "timeout", CancellationToken.None, TimeSpan.FromSeconds(1));
+    Check(reviewed.Session == recovered && samples == 2,
+        $"{stage} waits for the same login to reappear after a missing Windows username");
+}
+samples = 0;
+reviewed = await RdpReconnectSession.WaitAsync(
+    () => Reconnect(++samples == 1 ? [] : [detached with { LogonTime = detached.LogonTime + 1 }], waitDisconnect),
+    () => true, "timeout", CancellationToken.None, TimeSpan.FromSeconds(1));
+Check(reviewed.Session == null && reviewed.Refusal is not (null or "timeout") && samples == 2,
+    "a replacement login after a missing row immediately stops reconnect");
+reviewed = await RdpReconnectSession.WaitAsync(() => Reconnect([], waitDisconnect), () => true,
     "fixture timeout", CancellationToken.None, TimeSpan.FromMilliseconds(40));
-Check(reviewed.Refusal == "fixture timeout", "a pending login is refused after the bounded deadline");
+Check(reviewed.Session == null && reviewed.Refusal == "fixture timeout",
+    "a vanished login cannot become a new login after the bounded deadline");
 using (var revoked = new CancellationTokenSource())
 {
     reviewed = await RdpReconnectSession.WaitAsync(() =>

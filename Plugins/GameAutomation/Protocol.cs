@@ -8,6 +8,7 @@ global using RunRoutesV1 = System.Func<string, System.Action<string, string>,
     System.Func<bool>, System.Threading.CancellationToken, System.Threading.Tasks.Task>;
 global using ObserveExecutionV1 = System.Func<string, string, System.Action<string, string?>, System.IDisposable?>;
 using System;
+using System.Buffers.Binary;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
@@ -42,6 +43,9 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
     public byte[]? ModuleScript { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
     public byte[]? MatchImage { get; init; }
+    // Local-only nickname crops for the peers this seat must verify in this round.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+    public Dictionary<string, byte[]>? PotRoleImages { get; init; }
     public ResourceCopy? MapData { get; init; }
     public Dictionary<string, byte[]>? RouteData { get; init; }
 
@@ -52,9 +56,9 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
         Self == "" && Host == "" && Members is [] && Routes is [] && Avatar == "" && GamePath == null &&
         !Solo && !NotifyLaunch && !TestGuest && !Watch && TeamName == "" && !Rotation && !SaveScreenshots &&
         !RideEvents && !ReloginUsed && !MavuikaTravel && Fight == null && FileRoute == null &&
-        RouteData == null && MapData == null && Coordinator == null && ModuleScript == null;
+        RouteData == null && MapData == null && Coordinator == null && ModuleScript == null && PotRoleImages == null;
 
-    internal bool IsGuestRelease => ModuleScript == null && FileRoute == null && Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
+    internal bool IsGuestRelease => PotRoleImages == null && ModuleScript == null && FileRoute == null && Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
         Host is { Length: 9 or 10 } && Host[0] != '0' && Host.All(char.IsAsciiDigit) &&
         Root == "" && Settings == "" && Self == "" && Members is [] && Routes is [] && GamePath == null;
 }
@@ -221,6 +225,12 @@ internal static class ExecutionDiagnostics
         "map-region-pan" => "未找到目标区域入口，从当前地图定位并拖动",
         "map-pan" => "拖动并重新定位地图",
         "map-zoom" => "校准地图缩放",
+        "map-zoom-wheel" => "滚轮微调地图比例",
+        "map-zoom-slider" => "按滑块中心调整地图比例",
+        "map-zoom-redrag" => "滑块未响应，按实测位置补拖",
+        "map-confirm-repress" => "原传送按钮仍可用，补按确认键",
+        "map-recover-2" => "重新定位并传送 · 第 2 次",
+        "map-recover-3" => "重新定位并传送 · 第 3 次",
         "map-target" => "定位并核对目标锚点",
         "map-detail" => "核对选中位置和传送选项",
         "map-layer-ground" => "切回地表地图定位",
@@ -242,8 +252,11 @@ internal static class ExecutionDiagnostics
         "line-contact" => "地面持续受阻，按原路线转角和横向偏差调整站位",
         "line-reanchor" => "重新确认路线位置和朝向",
         "camera-recenter" => "视角回正",
-        "camera-difference" => "已通过小地图明暗变化确认镜头方向",
-        "camera-edge" => "已通过扇形边缘确认镜头方向",
+        "pot-face-retry" => "镜头未对准，已松键，正在复核位置和朝向",
+        "pot-move-retry" => "路线偏移，已松键，正在核对位置并接回当前路段",
+        "pot-replay" => "当前位置未能校正，核对身份后从本段传送点重试，沿原路线赶往目标，跳过已完成的集合和战斗",
+        "camera-difference" => "已从小地图明暗变化测得镜头方向，正在核对剩余转角",
+        "camera-edge" => "已从小地图扇形边缘测得镜头方向，正在核对剩余转角",
         "route-advance" => "已沿下一段航线前进，跳过普通途经点",
         "ground-flow" => "小地图特征不足，正在按地形位移短时续行",
         "travel-party-unknown" => "未能核实队伍，继续普通移动",
@@ -396,6 +409,18 @@ internal static class ExecutionDiagnostics
         "wall-timeout" => "路线攀爬超时，未确认翻过墙沿",
         "no-progress" => "移动无进展",
         "teleport-locked" => "路线传送锚点未解锁",
+        "tp-no-transition" => "已定位在目标附近，未确认加载或足够位移，无法区分关图与传送",
+        "tp-unstable" => "已看到传送过渡，落点坐标未连续稳定",
+        "tp-target-unseen" => "已回到主界面，未能在目标范围内定位",
+        "tp-arrival-timeout" => "等待传送落点验证超时",
+        "tp-world-timeout" => "传送后等待游戏主界面超时",
+        "map-exited" => "地图已关闭，未观察到传送过渡",
+        "map-reacquire" => "执行器多次重定位仍未确认目标锚点",
+        "zoom-missed" => "执行器调整后缩放滑块未到目标位置",
+        "zoom-unseen" => "执行器未识别到大地图缩放滑块",
+        "map-surface" => "未确认大地图已切回地表",
+        "map-unstable" => "大地图缩放或地形持续变化",
+        "map-unseen" => "大地图被遮挡或无法确认缩放",
         "arrival-unverified" => "已回到主界面，未核实预期落点",
         "arrival-loading" => "触发传送后未等到游戏主界面",
         "transform-not-ready" => "落地后未等到稳定位置和可用的 T 提示",
@@ -431,6 +456,7 @@ internal static class ExecutionDiagnostics
         "solo-blocked" => "单人移动重试两次后仍未接近目标",
         "solo-node-limit" => "单人调试未在本节点时限内到达",
         "camera-stall" => "镜头未响应或未对准路线",
+        "pot-rejoin" => "无法在同一地图层稳定接回当前路段，已松开按键",
         "world-missing" => "未确认返回原神主界面",
         "stopped-auth" => "当前任务授权复核未通过",
         "stopped-module" => "执行器正在停止",
@@ -438,6 +464,9 @@ internal static class ExecutionDiagnostics
         "meeting-timeout" => "等待队员到达集合点超时",
         "navigation" => "未能核实地图、路线位置或队伍状态",
         "game-account-mismatch" => "当前原神账号与派单账号不符",
+        "pot-host-name-mismatch" => "搜索结果与房主昵称截图不符，未申请加入",
+        "pot-member-name-mismatch" => "申请人与队员昵称截图不符，未接受申请",
+        "pot-roster-mismatch" => "原神队伍与本轮联机名单不符",
         "party-editor-missing" => "未识别原神队伍配置界面",
         "party-list-missing" => "未识别原神队伍列表",
         "party-name-missing" => "未在队伍列表中识别到指定队伍名",
@@ -474,7 +503,7 @@ internal static class GuestDispatch
         or "guest-name-mismatch" or "guest-join-waiting" or "guest-entered" or "guest-join-timeout";
 
     internal static bool Accepts(string operation, Job? job) =>
-        job is { Seat: >= 2 and <= 4, TestGuest: false, Solo: false, ExitOnly: false, Root: { } root, FileRoute: null } &&
+        job is { Seat: >= 2 and <= 4, TestGuest: false, Solo: false, ExitOnly: false, Root: { } root, FileRoute: null, PotRoleImages: null } &&
         (operation is V2 or Script ? root.Length == 0 : operation == V1 && Path.IsPathFullyQualified(root)) &&
         (operation != Script || job is { Routes: [], Members: [], Avatar: "", Host: "", NotifyLaunch: true,
             TeamName: "", Rotation: false, RideEvents: false, ReloginUsed: false, Fight: null, SaveScreenshots: false,
@@ -487,6 +516,7 @@ internal static class PotRoutes
     internal static readonly string[] GuestGroups = ["2P", "3P", "4P"];
     internal const string LeaveHost = "coop-leave-host-v1";
     internal const string RotationV2 = "pots-rotation-v2";
+    internal const string RoleImagesV1 = "pot-role-images-v1";
     internal static string AvatarKey(string name) => name.Trim() switch
     {
         "枫原万叶" => "万叶", "哥伦比娅" => "少女", var value => value
@@ -518,14 +548,29 @@ internal static class PotRoutes
     public static bool Valid(string[] routes) => routes.Length > 0 &&
         Hashes.Keys.Where(routes.Contains).SequenceEqual(routes);
 
+    internal static bool RequiresPeerCheck(Job job, string uid) =>
+        uid != job.Self && (job.Self == job.Host ? job.Members.Contains(uid) : uid == job.Host);
+
+    internal static bool ValidUid(string uid) =>
+        uid is { Length: 9 or 10 } && uid[0] != '0' && uid.All(char.IsAsciiDigit);
+
+    // Protocol.cs is shared with non-WPF workers. Bound the image before decoding.
+    private static bool ValidRoleImage(byte[]? png) => png is { Length: >= 33 and <= 131072 } &&
+        png.AsSpan(0, 16).SequenceEqual((ReadOnlySpan<byte>)[137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]) &&
+        BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(16, 4)) is > 0 and <= 640 &&
+        BinaryPrimitives.ReadUInt32BigEndian(png.AsSpan(20, 4)) is > 0 and <= 256;
+
     internal static bool ValidJob(Job job)
     {
+        if (job.PotRoleImages is { } images && (job.Solo || job.TestGuest || job.ExitOnly || job.Members == null ||
+            images.Count is < 1 or > 3 || images.Any(p => !RequiresPeerCheck(job, p.Key) || !ValidRoleImage(p.Value)))) return false;
         if (job.ModuleScript != null || job.Fight != null && job.FileRoute == null) return false;
         if (job.MavuikaTravel && (!job.Solo || job.ExitOnly || job.FileRoute != null || job.Rotation)) return false;
         if ((job.RideEvents && (!job.Rotation || job.Solo)) || (job.ReloginUsed && !job.RideEvents)) return false;
         if (job.SaveScreenshots && !job.Solo) return false;
-        static bool Uid(string uid) => uid is { Length: 9 or 10 } && uid[0] != '0' && uid.All(char.IsAsciiDigit);
-        if (job.Seat != 0 || !Uid(job.Self) || job.Root != "" || job.Settings != "" || job.NotifyLaunch) return false;
+        // Only a local solo run may omit its UID. A queued seat also validates Self before the solo shape check.
+        if ((!job.Solo || job.TestGuest || job.Rotation || job.ExitOnly || job.Self != "") && !ValidUid(job.Self)) return false;
+        if (job.Seat != 0 || job.Root != "" || job.Settings != "" || job.NotifyLaunch) return false;
         if (job.FileRoute != null)
             return job.FileRoute.Length is > 0 and <= Job.FileLimit && job.Routes is ["BGI"] && job.Solo &&
                 !job.TestGuest && !job.ExitOnly && !job.Rotation && job.Members is [] && job.Host == "" &&
@@ -537,7 +582,7 @@ internal static class PotRoutes
         if (!Valid(job.Routes) || (job.Avatar != "" && !ValidName(job.Avatar)) ||
             (job.TeamName != "" && !ValidName(job.TeamName))) return false;
         if (job.Solo) return job.Members.Length == 0 && job.Host == "";
-        return (job.Rotation ? job.Members.Length is >= 2 and <= 4 : job.Members.Length == 4) && job.Members.All(Uid) &&
+        return (job.Rotation ? job.Members.Length is >= 2 and <= 4 : job.Members.Length == 4) && job.Members.All(ValidUid) &&
             job.Members.Contains(job.Host) && job.Members.Contains(job.Self) &&
             job.Members.Distinct().Count() == job.Members.Length;
     }
@@ -545,8 +590,11 @@ internal static class PotRoutes
     internal static bool ValidQueue(IReadOnlyDictionary<string, Job> jobs) =>
         jobs.Count is >= 1 and <= 4 && jobs.Values.Select(j => j.Self).Distinct().Count() == jobs.Count &&
         jobs.All(p => !string.IsNullOrWhiteSpace(p.Key) && !p.Value.Solo && !p.Value.TestGuest &&
-            p.Value.GamePath == null && ValidJob(p.Value with { Solo = true }) && Valid(p.Value.Routes) &&
+            ValidUid(p.Value.Self) && p.Value.GamePath == null && ValidJob(p.Value with { Solo = true }) && Valid(p.Value.Routes) &&
             p.Value.Routes.SequenceEqual(jobs.Values.First().Routes));
+
+    internal static bool HasKazuha(IEnumerable<Job> jobs) =>
+        jobs.Any(j => !string.IsNullOrWhiteSpace(j.Avatar) && AvatarKey(j.Avatar) == "万叶");
 
     internal static bool ValidGroup(IReadOnlyDictionary<string, Job> jobs)
     {
@@ -554,6 +602,7 @@ internal static class PotRoutes
         var first = jobs.Values.First();
         if (jobs.Values.Any(j => j.Rotation)) return false;
         if (first.Solo) return jobs.Count == 1;
+        if (!HasKazuha(jobs.Values)) return false;
         var ids = jobs.Values.Select(j => j.Self).ToHashSet();
         return ids.Count == jobs.Count && jobs.Values.All(j => !j.Solo && j.Host == first.Host &&
             j.Routes.SequenceEqual(first.Routes) && ids.SetEquals(j.Members));

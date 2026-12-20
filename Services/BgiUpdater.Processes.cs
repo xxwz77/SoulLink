@@ -16,6 +16,7 @@ public static partial class BgiUpdater
     {
         internal BgiEditorRuntime.Target Target => target;
         internal string Directory { get; } = Path.GetDirectoryName(target.Exe)!;
+        internal BgiAssistantShutdown Assistant { get; } = new();
 
         internal void RequireCurrent(Target update, CancellationToken ct)
         {
@@ -80,6 +81,8 @@ public static partial class BgiUpdater
                 (bool Matches, string? Error) evidence;
                 try
                 {
+                    // Skip unrelated sessions before requesting a handle, then verify again under the handle.
+                    if (exactPath == null && process.SessionId != target.SessionId) continue;
                     if (!BgiProcessProbe.TryRead(process, handle =>
                     {
                         if (exactPath == null && BgiProcessProbe.ReadSessionId(process.Id) != target.SessionId)
@@ -122,44 +125,30 @@ public static partial class BgiUpdater
         }
     }
 
-    private static async Task CloseUpdateAssistantAsync(BgiEditorRuntime.Target target, Action requireTarget,
-        Action<string> log, CancellationToken ct)
+    private static Task CloseUpdateAssistantAsync(Target update, UpdateInstallation installation,
+        Action<string> log, bool settle, CancellationToken ct) =>
+        installation.Assistant.CloseAsync(
+            () => FindUpdateProcesses(installation.Target, TeaBagProcessName, exactPath: null),
+            () => installation.RequireCurrent(update, ct), StopAssistantProcessAsync,
+            text => log("│ [" + update.UserName + "] " + text), settle, ct);
+
+    private static async Task StopAssistantProcessAsync(Process process, CancellationToken ct)
     {
-        requireTarget();
-        var assistants = FindUpdateProcesses(target, TeaBagProcessName, exactPath: null);
+        if (BgiProcessProbe.HasExited(process)) return;
+        ct.ThrowIfCancellationRequested();
         try
         {
-            if (assistants.Count == 0)
-            {
-                log("茶包助手未运行，跳过关闭");
-                return;
-            }
-            foreach (var process in assistants)
-            {
-                requireTarget();
-                ct.ThrowIfCancellationRequested();
-                if (BgiProcessProbe.HasExited(process)) continue;
-                using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                deadline.CancelAfter(TimeSpan.FromSeconds(15));
-                try
-                {
-                    process.Kill();
-                    await process.WaitForExitAsync(deadline.Token).ConfigureAwait(false);
-                }
-                catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) && BgiProcessProbe.HasExited(process)) { }
-                catch (Exception ex) when (ex is InvalidOperationException or Win32Exception or NotSupportedException ||
-                    ex is OperationCanceledException && !ct.IsCancellationRequested)
-                {
-                    throw new InvalidOperationException("无法关闭目标账号的茶包助手 PID " + process.Id + "。", ex);
-                }
-            }
-            requireTarget();
-            EnsureUpdateAssistantClosed(target);
-            log("已确认茶包助手退出（" + assistants.Count + " 个进程）");
+            process.Kill();
+            await process.WaitForExitAsync(ct).ConfigureAwait(false);
         }
-        finally
+        catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex))
         {
-            foreach (var process in assistants) process.Dispose();
+            // Windows can reject TerminateProcess while a concurrent shutdown is still completing.
+            // Only the original, pinned process handle can prove that this race is harmless.
+            if (!BgiProcessProbe.HasExited(process)) await Task.Delay(250, ct).ConfigureAwait(false);
+            if (BgiProcessProbe.HasExited(process)) return;
+            string reason = ex is Win32Exception { NativeErrorCode: 5 } ? "访问被拒绝，请检查当前实例的权限" : ex.Message;
+            throw new BgiAssistantShutdown.StopFailed($"无法关闭茶包助手 PID {process.Id}，{reason}。", ex);
         }
     }
 

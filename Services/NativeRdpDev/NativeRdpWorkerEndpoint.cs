@@ -84,6 +84,8 @@ internal static class NativeRdpWorkerEndpoint
 
         void RunOwner()
         {
+            using var clipboard = request.ClipboardGate == 0 ? null :
+                new NativeRdpClipboard(request.ClipboardGate, context.HostPid, token);
             NativeRdpWorkerStarted result=new(NativePeerOutcome.Rejected,NativeLoginOutcome.Unknown);
             A3PinnedNativeBundle? bundle=null;
             nint native=0;
@@ -140,6 +142,8 @@ internal static class NativeRdpWorkerEndpoint
                 }
                 using var socket=transport;
                 if(!Current() || bundle.SnapshotDeferredPeer(target)!=request.Evidence)return;
+                if (clipboard != null && !bundle.TryBindClipboard(clipboard))
+                    ApplicationLog.Write("rdp-native-startup","当前 SoulLink RDP 原生组件不支持剪贴板重定向，请更新组件后重连。");
                 ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=verified-transport-open rendering={(request.Graphics?"GPU":"CPU")}");
 #if NATIVE_A3_RETAINED_GPU
                 if(window!=null)

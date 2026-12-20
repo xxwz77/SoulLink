@@ -35,6 +35,7 @@ namespace SoulLink.Views
             public Border Chrome = null!;
             public Border Header = null!;
             public TextBlock Title = null!;
+            public System.Windows.Shapes.Ellipse StatusDot = null!;
             public WrapPanel HeaderCommands = null!;
             public Button ScaleButton = null!;
             public RdpConsole Console = null!;
@@ -85,12 +86,11 @@ namespace SoulLink.Views
             // 外框：负责间距、圆角、焦点高亮
             var chrome = new Border
             {
-                CornerRadius = new CornerRadius(10),
                 BorderThickness = new Thickness(1),
-                BorderBrush = UiBrush.Get("StrokeSoft"),
-                Background = UiBrush.Get("WindowBackground"),
                 ClipToBounds = true
             };
+            chrome.SetResourceReference(Border.BorderBrushProperty, "StrokeSoft");
+            chrome.SetResourceReference(Border.BackgroundProperty, "WindowBackground");
 
             // ★ 标题必须是「画面之外」的一行：
             //   RDP 控件是 WindowsFormsHost（独立 HWND），WPF 画不出它上面 ——
@@ -98,10 +98,11 @@ namespace SoulLink.Views
             //   所以标题做成上方独立的 Auto 行，单画面时高度归零。
             var title = new TextBlock
             {
-                Text = row.Account.Caption,
-                FontSize = 10.5,
-                Margin = new Thickness(10, 5, 10, 5),
-                Foreground = UiBrush.Get("TextSecondary"),
+                Text = string.IsNullOrWhiteSpace(row.Account.UserName) || row.Account.UserName == row.Account.Caption
+                    ? row.Account.Caption : $"{row.Account.UserName} · {row.Account.Caption}",
+                FontSize = 12,
+                FontWeight = FontWeights.SemiBold,
+                Margin = new Thickness(7, 2, 8, 2),
                 VerticalAlignment = VerticalAlignment.Center,
                 HorizontalAlignment = HorizontalAlignment.Left,
                 TextTrimming=TextTrimming.CharacterEllipsis
@@ -116,15 +117,19 @@ namespace SoulLink.Views
             var headerLayout=new DockPanel();
             DockPanel.SetDock(headerCommands,Dock.Right);
             headerLayout.Children.Add(headerCommands);
+            var statusDot = new System.Windows.Shapes.Ellipse
+            {
+                Width = 6, Height = 6, Margin = new Thickness(10, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center
+            };
+            headerLayout.Children.Add(statusDot);
             headerLayout.Children.Add(title);
 
             var header = new Border
             {
-                Background = UiBrush.Get("SubtleSurface"),
                 Cursor = Cursors.Hand,
                 Child = headerLayout,
                 Visibility = Visibility.Collapsed,
-                MinHeight = 0
+                MinHeight = 23
             };
             header.SizeChanged+=(_,e)=>headerCommands.MaxWidth=Math.Max(0,e.NewSize.Width-32);
 
@@ -201,6 +206,7 @@ namespace SoulLink.Views
                 Chrome = chrome,
                 Header = header,
                 Title = title,
+                StatusDot = statusDot,
                 HeaderCommands = headerCommands,
                 ScaleButton = scaleButton,
                 Console = console,
@@ -217,6 +223,34 @@ namespace SoulLink.Views
             maskButton.SetResourceReference(StyleProperty, "GhostButton");
             tile.HeaderCommands.Children.Add(maskButton);
             BindRemoteMaskButton(maskButton, row, () => UseWindowsTileConnectionCommands(tile));
+            AddViewCommand("单独显示", "M2,4 H22 V20 H2 Z", false);
+            AddViewCommand("全屏", "M3,9 V3 H9 M15,3 H21 V9 M21,15 V21 H15 M3,15 V21 H9", true);
+
+            void AddViewCommand(string caption, string path, bool fullScreen)
+            {
+                var glyph = new System.Windows.Shapes.Path
+                {
+                    Data = Geometry.Parse(path), Width = 12, Height = 12, Stretch = Stretch.Uniform,
+                    StrokeThickness = 1.15, StrokeLineJoin = PenLineJoin.Round
+                };
+                glyph.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "TextSecondary");
+                var button = new Button
+                {
+                    Content = glyph, ToolTip = caption, Width = 32, Height = 23,
+                    MinWidth = 0, MinHeight = 0, Padding = new Thickness(0), Margin = new Thickness(0),
+                    Style = (Style)FindResource("DesktopLink")
+                };
+                System.Windows.Automation.AutomationProperties.SetName(button, row.Account.Caption + " " + caption);
+                button.Click += (_, e) =>
+                {
+                    e.Handled = true;
+                    if (!_tiles.Contains(tile) || !ReferenceEquals(row.Console, console)) return;
+                    SetFocus(row, reason: "tile-header");
+                    if (fullScreen) EnterFullScreen();
+                    else SelectLayout(0);
+                };
+                headerCommands.Children.Add(button);
+            }
             TileHost.Children.Add(chrome);
             RememberTileOrder();
             return tile;
@@ -771,6 +805,19 @@ namespace SoulLink.Views
                     t.Chrome.BorderBrush = focus ? UiBrush.Get("DesktopAccent", 0xAA) : UiBrush.Get("StrokeSoft");
                     t.Chrome.BorderThickness = new Thickness(focus && multi ? 2 : 1);
                 }
+                t.Header.SetResourceReference(Border.BackgroundProperty, focus ? "DesktopSelection" : "DesktopPanel");
+                t.Title.SetResourceReference(TextBlock.ForegroundProperty, focus ? "DesktopAccent" : "TextPrimary");
+                if (t.Row.ChipDot is { } source)
+                {
+                    if (t.StatusDot.Tag != source)
+                    {
+                        t.StatusDot.Tag = source;
+                        t.StatusDot.SetBinding(System.Windows.Shapes.Shape.FillProperty,
+                            new System.Windows.Data.Binding(nameof(TextBlock.Foreground)) { Source = source });
+                    }
+                }
+                else t.StatusDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty,
+                    t.Console?.IsConnected == true ? "MintBrush" : "TextSecondary");
                 t.Header.Visibility = multi ? Visibility.Visible : Visibility.Collapsed;
             }
             RefreshNativePresentationToolbar();
@@ -996,6 +1043,11 @@ namespace SoulLink.Views
             if (sender is not System.Windows.Controls.MenuItem mi) return;
             if (mi.Tag is not string tag || !int.TryParse(tag, out int mode)) return;
 
+            SelectLayout(mode);
+        }
+
+        internal void SelectLayout(int mode)
+        {
             var next = mode switch
             {
                 1 => ConsoleLayoutMode.TwoColumn,
@@ -1021,6 +1073,7 @@ namespace SoulLink.Views
         private void UpdateLayoutUi()
         {
             if (LayoutLabel == null) return;
+            MainWindowRef?.HighlightRdpLayout((int)CurrentLayoutMode);
             RefreshViewportAspect();
             switch (CurrentLayoutMode)
             {

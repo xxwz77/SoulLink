@@ -18,7 +18,6 @@ internal sealed class GatheringView : ScrollViewer
     private readonly ComboBox account = new() { DisplayMemberPath = nameof(MessagingTarget.Name), MinWidth = 220 };
     private readonly ListBox tasks = new() { DisplayMemberPath = nameof(Row.Label), MinHeight = 100, MaxHeight = 230 };
     private readonly TextBox name = new() { MaxLength = 80, MinWidth = 220 };
-    private readonly TextBox uid = new() { MaxLength = 10, MinWidth = 135 };
     private readonly TextBox route = new() { IsReadOnly = true, MinWidth = 240 };
     private readonly TextBox cooldown = new() { MaxLength = 12, MinWidth = 120 };
     private readonly ComboBox combat = Choices(new Choice<GatheringCombat>(GatheringCombat.Route, "保留路线动作"),
@@ -62,7 +61,6 @@ internal sealed class GatheringView : ScrollViewer
         cancel.IsEnabled = false;
         layout.Children.Add(new WrapPanel { Children = { run, runDue, cancel, ButtonFor("刷新", Refresh) } });
         layout.Children.Add(Field("任务名称", name));
-        layout.Children.Add(Field("游戏 UID", uid));
         layout.Children.Add(Field("BetterGI 路线", route, ButtonFor("选择 JSON", PickRoute)));
         layout.Children.Add(Field("冷却时间（小时）", cooldown));
         layout.Children.Add(Field("战斗", combat));
@@ -162,7 +160,6 @@ internal sealed class GatheringView : ScrollViewer
     {
         editing = plan?.Id ?? Guid.Empty;
         name.Text = plan?.Name ?? "";
-        uid.Text = plan?.Uid ?? "";
         route.Text = plan?.RoutePath ?? "";
         cooldown.Text = (plan?.CooldownHours ?? 24).ToString(CultureInfo.CurrentCulture);
         combat.SelectedValue = plan?.Combat ?? GatheringCombat.Route;
@@ -185,16 +182,13 @@ internal sealed class GatheringView : ScrollViewer
         {
             if (CurrentStore() is not { } current || Target is not { } target)
                 throw new InvalidOperationException("请先选择 Windows 会话。");
-            string gameUid = uid.Text.Trim();
-            if (gameUid.Length is not (9 or 10) || gameUid[0] == '0' || !gameUid.All(char.IsAsciiDigit))
-                throw new InvalidDataException("请先填写这些路线使用的游戏 UID。");
             if (!GatheringPlan.TryCooldown(cooldown.Text, out decimal hours))
                 throw new InvalidDataException("冷却时间应为 0 到 720 小时，可填写小数。");
             var picker = new OpenFileDialog { Filter = "BetterGI 路线 (*.json)|*.json", CheckFileExists = true, Multiselect = true };
             var life = accountLife;
             if (picker.ShowDialog(Window.GetWindow(this)) != true || life.IsCancellationRequested) return;
             var paths = picker.FileNames;
-            var result = await Task.Run(() => current.AddRoutes(target.Id, gameUid, hours, paths), life);
+            var result = await Task.Run(() => current.AddRoutes(target.Id, hours, paths), life);
             if (life.IsCancellationRequested || accountLife != life || Target?.Id != target.Id) return;
             Reload(resetEditor: false);
             status.Text = $"已添加 {result.Added} 项，跳过 {result.Skipped} 项重复路线。新任务保留原路线设置。";
@@ -213,7 +207,7 @@ internal sealed class GatheringView : ScrollViewer
             if (!GatheringPlan.TryCooldown(cooldown.Text, out decimal hours))
                 throw new InvalidDataException("冷却时间应为 0 到 720 小时，可填写小数。");
             var plan = new GatheringPlan(editing == Guid.Empty ? Guid.NewGuid() : editing, name.Text.Trim(), target.Id,
-                uid.Text.Trim(), route.Text, hours, (GatheringCombat)combat.SelectedValue, (GatheringPickup)pickup.SelectedValue,
+                route.Text, hours, (GatheringCombat)combat.SelectedValue, (GatheringPickup)pickup.SelectedValue,
                 (GatheringTravel)travel.SelectedValue);
             editing = current.Save(plan).Id;
             Reload(resetEditor: true);

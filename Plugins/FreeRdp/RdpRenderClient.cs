@@ -201,6 +201,11 @@ internal sealed partial class RdpRenderClient : IExperimentalRdpRenderClient
             _launchTask = LaunchAsync(connection, elapsed, launchCancellation.Token, canStart);
             if (!await _launchTask) return false;
         }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            ApplicationLog.Write("RDP", $"FreeRDP 客户端启动失败 · 用时 {elapsed.ElapsedMilliseconds} ms · {error.GetType().Name} · 0x{error.HResult:X8}");
+            throw;
+        }
         finally
         {
             _launchCancellation = null;

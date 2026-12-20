@@ -18,7 +18,6 @@ internal sealed partial class SeatNavigation
         private long since, stamp, projectedAt;
         private double speed, speedDeviation, rotation;
         private int intervals;
-        private long painted;
         internal double Uncertainty { get; private set; }
         internal bool HasSpeed => intervals >= 2;
         private double heldChord;
@@ -29,15 +28,6 @@ internal sealed partial class SeatNavigation
         private long driftSince, lastTurn;
         private double errorBeforeTurn;
         private bool waitingForTurn;
-
-        internal void Draw(GameWindow.NavigationOverlay? overlay, WorldPoint prior, double? scale, RouteProjection? route)
-        {
-            if (overlay == null || scale is not (>= .34 and <= 1.72) || Environment.TickCount64 - painted < 145) return;
-            painted = Environment.TickCount64;
-            Point Pixel(WorldPoint p) => RouteProjection.Project(prior, p, scale.Value, rotation);
-            if (route != null) route.Paint(overlay, prior, scale.Value, rotation, estimate: true);
-            else overlay.Draw([Pixel(line.Start), Pixel(line.End)], [], [], ["estimate"], [], [], true);
-        }
 
         internal void Reset()
         {

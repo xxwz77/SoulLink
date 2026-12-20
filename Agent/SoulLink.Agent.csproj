@@ -27,7 +27,7 @@
          主程序升版不触发 agent 重铺；agent 行为变了才 +1。
          这个版本通过 FileVersion 与同目录 SoulLink.Agent.version 暴露，
          主程序用自己编译进的 <AgentVersion> 与之比对。 -->
-    <Version>1.0.47</Version>
+    <Version>1.0.51</Version>
     <FileVersion>$(Version).0</FileVersion>
     <AssemblyVersion>$(Version).0</AssemblyVersion>
     <AssemblyTitle>SoulLink 注入代理</AssemblyTitle>
@@ -59,6 +59,8 @@
     <Compile Include="../Relay/GpuAdapter.cs" Link="Relay/GpuAdapter.cs" />
     <Compile Include="../Relay/WgcCapture.cs" Link="Relay/WgcCapture.cs" />
     <Compile Include="../Relay/SessionRecorder.cs" Link="Relay/SessionRecorder.cs" />
+    <Compile Include="../Relay/SessionRecorder.Recording*.cs;../Relay/RecordingContract.cs" Link="Relay/%(Filename)%(Extension)" />
+    <Compile Include="../tools/taskedit/AvcAccessUnit.cs;../tools/taskedit/H264ArrivalClock.cs;../tools/taskedit/FragmentedMp4.cs" Link="Relay/%(Filename)%(Extension)" />
     <Compile Include="../Relay/StreamHealthSnapshot.cs" Link="Relay/StreamHealthSnapshot.cs" />
     <Compile Include="../Relay/ViewerFrameQueue.cs" Link="Relay/ViewerFrameQueue.cs" />
     <Compile Include="../Relay/RelayAgent.Guard.cs" Link="Relay/RelayAgent.Guard.cs" />

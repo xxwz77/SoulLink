@@ -102,9 +102,11 @@ public partial class BgiJsRepositoryPage : UserControl
             var catalog = await BgiJsRepository.RefreshAsync(refresh.Token);
             if (!refresh.IsCancellationRequested && !_busy) RenderCatalog(catalog);
         }
-        catch (Exception)
+        catch (Exception error)
         {
             // The open view can keep showing its last catalog after connectivity changes.
+            if (!refresh.IsCancellationRequested)
+                ApplicationLog.Write("bgi-js", $"operation=notice-refresh result=failed reason={error.GetType().Name}");
         }
         finally { _catalogNoticeRefresh = null; }
     }
@@ -228,6 +230,7 @@ public partial class BgiJsRepositoryPage : UserControl
         if (subscription == null) return "未订阅";
         string status = subscription.Enabled ? "已订阅" : "已暂停";
         if (!string.IsNullOrEmpty(subscription.Version)) status += $" · 当前版本 {subscription.Version}";
+        if (!string.IsNullOrEmpty(subscription.Folder)) status += $" · 目录 {subscription.Folder}";
         if (subscription.Enabled && subscription.BlockedThrough is { Length: > 0 } blocked)
             status += $" · 等待高于 {blocked} 的新版本";
         return status;
@@ -335,7 +338,8 @@ public partial class BgiJsRepositoryPage : UserControl
         });
     }
 
-    private async Task RunAsync(string pending, Func<CancellationToken, Task<string>> operation)
+    private async Task RunAsync(string pending, Func<CancellationToken, Task<string>> operation,
+        [System.Runtime.CompilerServices.CallerMemberName] string action = "")
     {
         if (_lifetime is not { } lifetime || _busy) return;
         var token = lifetime.Token;
@@ -347,10 +351,18 @@ public partial class BgiJsRepositoryPage : UserControl
         try
         {
             string message = await operation(token);
-            if (!token.IsCancellationRequested) SetStatus(message);
+            if (!token.IsCancellationRequested)
+            {
+                ApplicationLog.Write("bgi-js", $"operation={action} result=completed");
+                SetStatus(message);
+            }
         }
         catch (Exception) when (token.IsCancellationRequested) { }
-        catch (Exception error) { SetStatus(error.Message, error: true); }
+        catch (Exception error)
+        {
+            ApplicationLog.Write("bgi-js", $"operation={action} result=failed reason={error.GetType().Name}");
+            SetStatus(error.Message, error: true);
+        }
         finally
         {
             _busy = false;

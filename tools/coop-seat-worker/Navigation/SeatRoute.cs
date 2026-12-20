@@ -20,6 +20,11 @@ internal sealed record SeatWaypoint(int Id, WorldPoint Point, string Type, strin
     internal RouteCorridor? Corridor { get; init; }
     [System.Text.Json.Serialization.JsonInclude]
     internal string EditorLayer { get; init; } = "";
+    // Display hints only. Neither field can insert a movement or an action.
+    [System.Text.Json.Serialization.JsonInclude]
+    internal string? SceneTitle { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
+    internal string? SceneTarget { get; init; }
     internal TravelInterruptProfile? TravelInterrupt { get; init; }
     internal bool MavuikaTravel { get; init; }
 
@@ -120,6 +125,10 @@ internal static partial class SeatRoute
         bool file = false, Action<int>? inspect = null)
     {
         var info = root.GetProperty("info");
+        static string? Caption(JsonElement item, string property) =>
+            item.TryGetProperty(property, out var v) && v.ValueKind == JsonValueKind.String &&
+            v.GetString()?.Trim() is { Length: > 0 and <= 128 } s && !s.Any(char.IsControl) ? s : null;
+        string? title = Caption(info, "name");
         var interrupt = file ? TravelInterruptProfile.Read(info) : null;
         var method = GetString(info, "map_match_method");
         var map = GetString(info, "map_name");
@@ -212,6 +221,8 @@ internal static partial class SeatRoute
                 Curve = curve,
                 Corridor = RouteCorridor.Read(item, previous, point, id, type, mode, layer),
                 EditorLayer = layer,
+                SceneTitle = title,
+                SceneTarget = Caption(item, "soullink_target") is { Length: <= 24 } label ? label : null,
                 RouteLog = action == "log_output" ? BgiLog(parameters) : null,
                 LandingDelaySpecified = action == "stop_flying" && parameters.Length > 0,
                 Strategy = action == "combat_script" && (BgiScriptNeedsAvatar(parameters) ||

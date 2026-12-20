@@ -12,5 +12,6 @@
     <Compile Include="../../Services/CoopMainRoleManualStops.cs" />
     <Compile Include="../../Services/ICoopRideRules.cs" />
     <Compile Include="../../Views/CoopPresenceAccess.Standby.cs" />
+    <Compile Include="../../Views/CoopPresenceAccess.Waiting.cs" />
   </ItemGroup>
 </Project>

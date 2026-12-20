@@ -13,6 +13,38 @@ internal static class FlowCanvasNodePresentation
 
     internal static bool IsGroupCondition(FlowNode node) => node.IsGroupStatusContact;
 
+    private static NodeText RecordingText(FlowNode node)
+    {
+        string user = node.Get("user").Trim();
+        if (user.Length == 0) user = "所属会话";
+        bool replay = node.Type == FlowNodeType.ActSaveRecording;
+        string path = replay ? FlowNodeCatalog.RecordingPathTemplate : FlowNodeCatalog.ContinuousRecordingPathTemplate;
+        string detail = $"{user}\n默认保存路径\n主程序目录\\{path}\n{FlowNodeCatalog.RecordingSetup}";
+        if (replay)
+        {
+            var (before, after) = FlowNodeCatalog.ReplayWindow(node);
+            string window = FlowNodeCatalog.LegacyReplay(node) ? $"前后各 {before} 秒（旧版）"
+                : (before == 0 ? "全部缓存" : $"前 {before} 秒") + (after == 0 ? " · 立即保存" : $" + 后 {after} 秒");
+            return new(node.Title, $"{window}\n{FlowNodeCatalog.RecordingFolder}", window + "\n" + detail);
+        }
+        if (node.Type == FlowNodeType.ActStopRecording)
+        {
+            int delay = node.GetInt("delaySeconds", 5);
+            string stop = delay == 0 ? "立即停止" : $"{delay} 秒后停止";
+            string wait = node.GetBool("waitForSave", true) ? "等待保存" : "不等待保存";
+            return new(node.Title, $"{stop} · {wait}\n{user}", "只能停止本流程为同一用户启动的录制。\n" + detail);
+        }
+        string mode = node.Get("stopMode", "manual") switch
+        {
+            "manual" => "停止节点结束",
+            "timed" => $"定时 {node.GetInt("durationSeconds", 600)} 秒",
+            "flow" => "分支完成结束",
+            _ => "停止方式无效"
+        };
+        string summary = $"预录 {node.GetInt("beforeSeconds", 5)} 秒 · {mode}\n{node.Get("name", "自动录制")}";
+        return new(node.Title, summary, $"{summary}\n安全上限 {node.GetInt("maxMinutes", 120)} 分钟\n{detail}");
+    }
+
     internal static ContactScope Scope(FlowNode node, string accountId) =>
         new(accountId, node.Get("user"), node.Get("group"), node.Get("expect", "finished"), node.Negated);
 
@@ -26,6 +58,18 @@ internal static class FlowCanvasNodePresentation
 
     internal static NodeText? Describe(FlowNode node, string accountId, PlcNodeState? predicate, GroupEvidence? observed, long now)
     {
+        if (node.Type == FlowNodeType.ActCoopWaitRoomOffline)
+        {
+            string user = node.Get("user").Trim();
+            string role = FlowNodeCatalog.ReadCoopRole(node) switch
+            {
+                "auto" => "自动匹配唯一角色", "main" => "大号", "alternate" => "小号", _ => "指定角色"
+            };
+            return new(node.Title, $"{(user.Length == 0 ? "所属会话" : user)} · {role}",
+                "只退出联机狗粮候车，保留 Windows 会话和已发车的席位。");
+        }
+        if (FlowNodeCatalog.IsRecording(node.Type))
+            return RecordingText(node);
         if (node.Type == FlowNodeType.TrigManual && !node.Negated && predicate?.Deferred != true)
             return predicate?.Output == true
                 ? new(node.Title, "本轮已触发", "等待期间保留本轮触发，无需重复点击。")

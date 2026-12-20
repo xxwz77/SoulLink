@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Security.Principal;
 using System.Text;
 using System.Threading.Tasks;
 using System.Xml;
@@ -30,12 +31,12 @@ namespace SoulLink.Services
         private const int TaskNotFound = unchecked((int)0x80070002);
         private static readonly XNamespace TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
-        internal enum MarkerStatus { Disabled, Current, Updated, Unverified }
+        internal enum MarkerStatus { Disabled, Current, Updated, WrongUser, Unverified }
 
         /// <summary>任务名按身份区分，两个版本各自独立。</summary>
         public static string TaskName => AppIdentity.Name + "AutoStart";
 
-        /// <summary>当前登录用户（默认的自启账户）。</summary>
+        /// <summary>主程序所属的 Windows 用户，独立于挂机账号范围。</summary>
         public static string CurrentUser => Environment.UserName;
 
         public static bool IsEnabled()
@@ -73,38 +74,37 @@ namespace SoulLink.Services
             return null;
         }
 
-        /// <summary>
-        /// 为指定 Windows 用户创建开机自启任务。
-        /// 该用户登录时启动，不弹 UAC。
-        /// </summary>
-        public static async Task<(bool ok, string message)> EnableAsync(string userName, string exePath)
+        // Retain the old method signature for existing callers. A saved RDP login
+        // never determines either the task principal or its logon trigger.
+        public static Task<(bool ok, string message)> EnableAsync(string userName, string exePath) => EnableAsync(exePath);
+
+        public static async Task<(bool ok, string message)> EnableAsync(string exePath)
         {
             try
             {
-                if (string.IsNullOrWhiteSpace(userName)) userName = CurrentUser;
                 if (!File.Exists(exePath))
                     return (false, "找不到程序本体：" + exePath);
 
-                await Task.Run(() => Run("schtasks.exe", "/delete /tn " + Q(TaskName) + " /f", 10000));
-
-                string xml = BuildXml(userName, exePath);
-                string tmp = Path.Combine(Path.GetTempPath(), AppIdentity.Name + "-autostart.xml");
-                // 计划任务 XML 必须 UTF-16 LE
-                File.WriteAllText(tmp, xml, new UnicodeEncoding(false, true));
-
-                var (ok, msg) = await Task.Run(() =>
-                    Run("schtasks.exe", "/create /tn " + Q(TaskName) + " /xml " + Q(tmp) + " /f", 30000));
-                try { File.Delete(tmp); } catch { }
+                string xml = BuildXml(exePath);
+                string tmp = Path.Combine(Path.GetTempPath(), Guid.NewGuid().ToString("N") + ".xml");
+                bool ok;
+                string msg;
+                try
+                {
+                    // /f replaces the old task only when the user explicitly enables or repairs it.
+                    File.WriteAllText(tmp, xml, new UnicodeEncoding(false, true));
+                    (ok, msg) = await Task.Run(() =>
+                        Run("schtasks.exe", "/create /tn " + Q(TaskName) + " /xml " + Q(tmp) + " /f", 30000));
+                }
+                finally { try { File.Delete(tmp); } catch { } }
 
                 if (!ok)
                     return (false, "创建自启任务失败：" + Shorten(msg));
 
-                var (exists, _) = await Task.Run(() =>
-                    Run("schtasks.exe", "/query /tn " + Q(TaskName), 8000));
-                if (!exists)
-                    return (false, "任务创建后查询不到，可能被杀软拦截");
+                if (await InspectLoginTaskAsync(exePath) != MarkerStatus.Current)
+                    return (false, "任务创建后未能确认主用户登录触发和运行身份，请重新检查。");
 
-                return (true, "已设置开机自启：「" + userName + "」登录时启动（不弹 UAC）");
+                return (true, "已启用开机自启，主用户登录时启动。");
             }
             catch (Exception ex) { return (false, "设置自启失败：" + ex.Message); }
         }
@@ -121,7 +121,10 @@ namespace SoulLink.Services
             catch (Exception ex) { return (false, "关闭自启失败：" + ex.Message); }
         }
 
-        internal static Task<MarkerStatus> EnsureLoginTaskMarkerAsync(string exePath) => Task.Run(() =>
+        internal static Task<MarkerStatus> InspectLoginTaskAsync(string exePath) => CheckLoginTaskAsync(exePath, false);
+        internal static Task<MarkerStatus> EnsureLoginTaskMarkerAsync(string exePath) => CheckLoginTaskAsync(exePath, true);
+
+        private static Task<MarkerStatus> CheckLoginTaskAsync(string exePath, bool applyMarker) => Task.Run(() =>
         {
             object? scheduler = null, folder = null, task = null, updated = null;
             try
@@ -133,13 +136,13 @@ namespace SoulLink.Services
                 folder = service.GetFolder("\\");
                 dynamic root = folder;
                 try { task = root.GetTask(TaskName); }
-                catch (COMException error) when (error.HResult == TaskNotFound) { return MarkerStatus.Disabled; }
+                catch (Exception error) when (error.HResult == TaskNotFound) { return MarkerStatus.Disabled; }
                 dynamic existing = task!;
                 if (!(bool)existing.Enabled) return MarkerStatus.Disabled;
 
                 string xml = existing.Xml;
                 var (status, replacement, account) = UpgradeLoginTaskXml(xml, exePath);
-                if (status != MarkerStatus.Updated) return status;
+                if (status != MarkerStatus.Updated || !applyMarker) return status;
                 if (!(bool)existing.Enabled || !string.Equals(xml, (string)existing.Xml, StringComparison.Ordinal))
                     return MarkerStatus.Unverified;
                 // Update only the existing task, preserving its principal and access control.
@@ -177,9 +180,15 @@ namespace SoulLink.Services
                 root.Element(ns + "Principals")?.Elements().ToArray() is not [var principal] || principal.Name != ns + "Principal" ||
                 (string?)principal.Element(ns + "LogonType") != "InteractiveToken" ||
                 (string?)principal.Element(ns + "UserId") is not { Length: > 0 } account ||
-                string.IsNullOrWhiteSpace((string?)trigger.Element(ns + "UserId")) ||
                 (string?)exec.Element(ns + "Command") is not { } command || !SameExecutable(command, exePath))
                 return (MarkerStatus.Unverified, null, null);
+
+            using var primary = WindowsIdentity.GetCurrent();
+            string sid = PrimarySid(primary);
+            bool IsPrimary(string? id) => string.Equals(id?.Trim(), sid, StringComparison.OrdinalIgnoreCase) ||
+                string.Equals(id?.Trim(), primary.Name, StringComparison.OrdinalIgnoreCase);
+            if (!IsPrimary(account) || !IsPrimary((string?)trigger.Element(ns + "UserId")))
+                return (MarkerStatus.WrongUser, null, null);
 
             var arguments = exec.Element(ns + "Arguments");
             string current = arguments?.Value ?? "";
@@ -226,19 +235,19 @@ namespace SoulLink.Services
             if (value != null && Marshal.IsComObject(value)) Marshal.ReleaseComObject(value);
         }
 
-        private static string BuildXml(string userName, string exePath)
-        {
-            string domain = Environment.UserDomainName;
-            string fullUser = userName.Contains("\\") || userName.Contains("@")
-                ? userName
-                : domain + "\\" + userName;
+        private static string PrimarySid(WindowsIdentity identity) =>
+            identity.User?.Value ?? throw new InvalidOperationException("无法确认主用户的 Windows 身份。");
 
+        internal static string BuildXml(string exePath)
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            string fullUser = PrimarySid(identity);
             string workDir = Path.GetDirectoryName(exePath) ?? "";
 
             return @"<?xml version=""1.0"" encoding=""UTF-16""?>
 <Task version=""1.2"" xmlns=""http://schemas.microsoft.com/windows/2004/02/mit/task"">
   <RegistrationInfo>
-    <Description>SoulLink 开机自启（用户 " + XmlEscape(userName) + @" 登录时）</Description>
+    <Description>SoulLink 开机自启（主用户登录时）</Description>
   </RegistrationInfo>
   <Triggers>
     <LogonTrigger>

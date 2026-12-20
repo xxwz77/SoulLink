@@ -19,14 +19,14 @@ internal sealed record BgiJsScript(string Id, string Name, string Description, s
 }
 internal sealed record BgiJsVersion(string Version, string Sha256, long Size, DateTimeOffset PublishedAt);
 internal sealed record BgiJsTarget(string Id, string Name);
-internal sealed record BgiJsSubscription(string TargetId, string Version, string? BlockedThrough, bool Enabled = true);
+internal sealed record BgiJsSubscription(string TargetId, string Version, string? BlockedThrough, bool Enabled = true, string? Folder = null);
 internal sealed record BgiJsInstallResult(string TargetId, bool Success, string Message);
 
 internal static class BgiJsRepository
 {
     private sealed record Target(string Id, string Name, string Directory);
     private sealed record Subscription(string ScriptId, string TargetId, string Directory, string Version,
-        string? BlockedThrough, bool Enabled = true);
+        string? BlockedThrough, bool Enabled = true, string? Folder = null);
     private sealed record AccountNotice(object Account, string Revision, bool CanUpload);
     private const int MaxCatalogBytes = 4 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
@@ -109,7 +109,7 @@ internal static class BgiJsRepository
         var account = RemoteLink.GetBgiJsAccount();
         if (account == null) return [];
         return ReadState(account.Key).Where(item => item.ScriptId == scriptId)
-            .Select(item => new BgiJsSubscription(item.TargetId, item.Version, item.BlockedThrough, item.Enabled)).ToArray();
+            .Select(item => new BgiJsSubscription(item.TargetId, item.Version, item.BlockedThrough, item.Enabled, item.Folder)).ToArray();
     }
 
     internal static async Task<BgiJsCatalog> RefreshAsync(CancellationToken cancellationToken)
@@ -201,14 +201,14 @@ internal static class BgiJsRepository
             foreach (var group in targets.GroupBy(target => target.Directory, StringComparer.OrdinalIgnoreCase))
             {
                 var selected = group.ToArray();
-                var supply = await ApplyAsync(owner, script, version, group.Key, bytes,
+                var supply = await ApplyAsync(owner, script, version, group.Key, bytes, InstalledFolder(state, script.Id, group.Key),
                     rollbackVersion == null ? null : latest.Version, automatic: false, cancellation).ConfigureAwait(false);
                 if (supply.Receipt is { } receipt)
                 {
                     ApplyReceipt(state, script.Id, group.Key, receipt, selected);
                     SaveState(owner.Key, state.ToArray());
                 }
-                result.AddRange(selected.Select(target => Report(target.Id, script, version, supply)));
+                result.AddRange(selected.Select(target => Report(target.Id, version, supply)));
             }
             return result;
         }
@@ -283,7 +283,7 @@ internal static class BgiJsRepository
                 try { bytes = await DownloadAsync(owner, script, latest, cancellation).ConfigureAwait(false); }
                 catch (Exception error) when (error is IOException or InvalidDataException or HttpRequestException or InvalidOperationException)
                 {
-                    ApplicationLog.Write("bgi-js", $"获取脚本更新失败 · {script.Id} · {latest.Version} · {error.GetType().Name}");
+                    ApplicationLog.Write("bgi-js", $"operation=download result=failed reason={error.GetType().Name}");
                     continue;
                 }
                 foreach (var group in groups)
@@ -291,13 +291,13 @@ internal static class BgiJsRepository
                     var configured = GetCurrentTargets().ToDictionary(target => target.Id, StringComparer.Ordinal);
                     if (!group.Any(item => IsCurrent(item.TargetId, item.Directory, configured))) continue;
                     var applied = await ApplyAsync(owner, script, latest, group.Key, bytes,
-                        blockedThrough: null, automatic: true, cancellation).ConfigureAwait(false);
+                        InstalledFolder(state, script.Id, group.Key), blockedThrough: null, automatic: true, cancellation).ConfigureAwait(false);
                     if (applied.Receipt is { } receipt)
                     {
                         ApplyReceipt(state, script.Id, group.Key, receipt, []);
                         SaveState(owner.Key, state.ToArray());
                     }
-                    foreach (var item in group) _ = Report(item.TargetId, script, latest, applied);
+                    foreach (var item in group) _ = Report(item.TargetId, latest, applied);
                 }
             }
             if (!cancellation.IsCancellationRequested) Changed?.Invoke();
@@ -308,14 +308,19 @@ internal static class BgiJsRepository
     internal static bool ShouldUpdate(string installed, string? blocked, string offered) =>
         new Version(offered) > new Version(installed) && (blocked == null || new Version(offered) > new Version(blocked));
 
+    // Keep the first installation path across later archive renames and flat historical packages.
+    private static string? InstalledFolder(List<Subscription> state, string id, string directory) =>
+        state.FirstOrDefault(item => item.ScriptId == id && item.Folder != null &&
+            SameDirectory(item.Directory, directory))?.Folder;
+
     private static async Task<(BgiJsInstall.Receipt? Receipt, string Message)> ApplyAsync(BgiJsAccount owner,
-        BgiJsScript script, BgiJsVersion version, string directory, byte[] bytes, string? blockedThrough,
+        BgiJsScript script, BgiJsVersion version, string directory, byte[] bytes, string? installedFolder, string? blockedThrough,
         bool automatic, CancellationToken cancellation)
     {
         try
         {
             return (await Task.Run(() => BgiJsInstall.Install(directory, owner.Key, script, version, bytes,
-                blockedThrough, automatic, cancellation), cancellation).ConfigureAwait(false), "已安装");
+                blockedThrough, automatic, cancellation, installedFolder), cancellation).ConfigureAwait(false), "已安装");
         }
         catch (InvalidDataException error) { return (null, error.Message); }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
@@ -331,23 +336,23 @@ internal static class BgiJsRepository
         {
             var current = state[i];
             if (current.ScriptId == scriptId && SameDirectory(current.Directory, directory))
-                state[i] = current with { Version = receipt.Version, BlockedThrough = receipt.BlockedThrough };
+                state[i] = current with { Version = receipt.Version, BlockedThrough = receipt.BlockedThrough, Folder = receipt.Folder };
         }
         foreach (var target in selected)
         {
             int index = state.FindIndex(item => item.ScriptId == scriptId && item.TargetId == target.Id);
             var record = new Subscription(scriptId, target.Id, directory, receipt.Version, receipt.BlockedThrough,
-                index < 0 || receipt.BlockedThrough == null || state[index].Enabled);
+                index < 0 || receipt.BlockedThrough == null || state[index].Enabled, receipt.Folder);
             if (index < 0) state.Add(record);
             else state[index] = record;
         }
     }
 
-    private static BgiJsInstallResult Report(string id, BgiJsScript script, BgiJsVersion version,
+    private static BgiJsInstallResult Report(string id, BgiJsVersion version,
         (BgiJsInstall.Receipt? Receipt, string Message) result)
     {
-        ApplicationLog.Write("bgi-js", $"{script.Id} · {version.Version} · {(result.Receipt != null ? "成功" : "失败")} · {result.Message}", id);
-        string message = result.Receipt is { } receipt ? $"已安装 {receipt.Version}" : result.Message;
+        ApplicationLog.Write("bgi-js", $"operation=install version={version.Version} success={result.Receipt != null}", id);
+        string message = result.Receipt is { } receipt ? $"已安装 {receipt.Version} · 目录 {receipt.Folder}" : result.Message;
         return new(id, result.Receipt != null, message);
     }
 

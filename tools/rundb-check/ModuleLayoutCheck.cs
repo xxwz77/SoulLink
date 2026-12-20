@@ -8,6 +8,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using SoulLink;
+using SoulLink.Plugins;
 using SoulLink.Services;
 using SoulLink.Views;
 
@@ -95,7 +96,12 @@ internal static class ModuleLayoutCheck
                     var plugin = new DesktopPluginInfo($"auto-fixture-{i}", "测试", "1.0.1", "1.0.0", true, true, "1.0.0", false, null);
                     fixtures.SetValue(Activator.CreateInstance(rowType, [plugin, true, false]), i);
                 }
-                catalog.ItemsSource = fixtures;
+                // V8 filters the displayed cards without reducing the scope of a category operation.
+                typeof(PluginRepositoryPage).GetField("_categoryRows", BindingFlags.NonPublic | BindingFlags.Instance)!
+                    .SetValue(view, fixtures);
+                var filtered = Array.CreateInstance(rowType, 1);
+                filtered.SetValue(fixtures.GetValue(0), 0);
+                catalog.ItemsSource = filtered;
                 categoryUpdates.IsChecked = true;
                 categoryUpdates.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Check(DesktopPlugins.IsAutoUpdateSelected("auto-fixture-0")
@@ -153,18 +159,21 @@ internal static class ModuleLayoutCheck
                 Check(clients.All(c => c.Visibility == Visibility.Visible) && ((ItemsControl)clients[2]).Items.Count == 2
                     && developerKit.Visibility == Visibility.Collapsed && categoryUpdates.Visibility == Visibility.Collapsed
                     && ((Panel)view.FindName("ModuleActions")).Visibility == Visibility.Collapsed
+                    && autoUpdate.Visibility == Visibility.Collapsed
                     && ((Panel)view.FindName("ModuleNotices")).Visibility == Visibility.Collapsed
                     && catalog.Visibility == Visibility.Collapsed && catalog.Items.Count == 0,
                     "客户端分类离线显示两张独立客户端和两张移动端卡片，隐藏模块及自动更新操作");
                 bgi.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 Check(clients.All(c => c.Visibility == Visibility.Collapsed) && catalog.Visibility == Visibility.Visible
-                    && categoryUpdates.Visibility == Visibility.Visible, "离开客户端分类恢复模块管理");
+                    && categoryUpdates.Visibility == Visibility.Visible && autoUpdate.Visibility == Visibility.Visible
+                    && ((Panel)view.FindName("ModuleActions")).Visibility == Visibility.Visible, "离开客户端分类恢复模块管理");
                 view.OnPageDeactivated();
                 view.OnPageActivated();
                 Check((string)selection.GetValue(view) == "communications", "离开再进入仓库时选中第一分类");
                 view.OnPageDeactivated();
                 CheckActionColors(view, catalog);
                 CheckMessageCenterTabs();
+                CheckGroupPage();
             }
             catch (Exception ex) { failure = ex; }
             finally { app.Shutdown(); }
@@ -174,6 +183,79 @@ internal static class ModuleLayoutCheck
         ui.Start();
         if (!ui.Join(TimeSpan.FromSeconds(15))) throw new TimeoutException("仓库界面验证超时");
         if (failure != null) throw new InvalidOperationException("仓库界面验证失败", failure);
+    }
+
+    private sealed class PageModule(string id) : ISoulLinkDesktopPlugin
+    {
+        public string Id => id;
+        public bool Active { get; private set; }
+        public int Created { get; private set; }
+        public void Start() { }
+        public Task StopAsync() => Task.CompletedTask;
+        public FrameworkElement CreateLobbyView() { Created++; return new TextBox(); }
+        public void SetLobbyViewActive(FrameworkElement view, bool active) => Active = active;
+    }
+
+    private static void CheckGroupPage()
+    {
+        var view = new ModuleGroupPage();
+        var tabs = view.Children.OfType<TabControl>().Single();
+        var host = new Window { Content = view, Width = 850, Height = 520, Opacity = 0,
+            ShowActivated = false, ShowInTaskbar = false };
+        var pots = new PageModule("coop-pots");
+        var maps = new PageModule("executor-maps");
+        var gathering = new PageModule("gathering");
+        DesktopGroupPage Pot() => new(pots.Id, "联机罐子", pots);
+        DesktopGroupPage Map() => new(maps.Id, "地图资源", maps);
+        DesktopGroupPage Gather() => new(gathering.Id, "CD采集", gathering);
+        void Show(params DesktopGroupPage[] pages) => view.ShowGroup(new("game-automation", "轻量执行器", pages));
+        try
+        {
+            Show();
+            host.Show();
+            Check(!tabs.IsVisible && view.Children.OfType<TextBlock>().Single().IsVisible, "没有子模块时提示前往模块仓库");
+            var tracking = new PageModule("map-tracking");
+            var group = new DesktopModuleGroup("game-automation", "轻量执行器",
+                [new DesktopGroupPage(tracking.Id, "地图追踪", tracking), Pot(), Map(), Gather()]);
+            view.ShowGroup(group);
+            host.Dispatcher.Invoke(host.UpdateLayout, DispatcherPriority.ContextIdle);
+            Check(tabs.Items.Count == 4 && tracking.Active && pots.Created == 0 &&
+                ((TabItem)tabs.Items[0]).Header as string == "地图追踪", "地图追踪排在首位，未选页不创建视图");
+            tabs.SelectedIndex = 1;
+            view.ShowGroup(group, tracking.Id);
+            Check(tabs.SelectedIndex == 0 && tracking.Active && !pots.Active && tracking.Created == 1,
+                "从其他页签按模块 ID 返回地图追踪时复用视图");
+            bool prompted = false, saved = false;
+            try { ModuleMessaging.OpenModuleDocument("route-studio", null, _ => saved = true); }
+            catch (NotSupportedException ex) when (ex.Message.Contains("模块仓库")) { prompted = true; }
+            Check(prompted && !saved && tracking.Active, "缺少迹线且没有主窗口时提示前往模块仓库，不触发保存");
+            Show(Pot(), Map(), Gather());
+            host.Dispatcher.Invoke(host.UpdateLayout, DispatcherPriority.ContextIdle);
+            Check(tabs.Items.Count == 3 && pots.Active && maps.Created == 0 && gathering.Created == 0,
+                "分组页只打开当前页签");
+            CheckTabKeyboard(host, tabs, (TabItem)tabs.Items[0], (TabItem)tabs.Items[1]);
+            tabs.SelectedIndex = 1;
+            Check(!pots.Active && maps.Active, "切换页签停用原视图");
+            Show(Pot(), Map());
+            Check(maps.Active && maps.Created == 1, "其他模块停用时保留当前编辑内容");
+            var old = maps;
+            maps = new PageModule(old.Id);
+            Show(Pot(), Map(), Gather());
+            Check(!old.Active && maps.Active && tabs.SelectedIndex == 1, "热更新后仍选中同一个功能并激活新视图");
+            view.Visibility = Visibility.Collapsed;
+            Check(!maps.Active, "隐藏时停用视图");
+            view.Visibility = Visibility.Visible;
+            Check(maps.Active && maps.Created == 1, "恢复时复用视图");
+            view.ShowReplacing();
+            Check(!maps.Active && !tabs.IsVisible, "切换分组模块时暂停子视图");
+            Show(Pot(), Map(), Gather());
+            Check(maps.Active && maps.Created == 1, "恢复分组后保留原页签和输入");
+            Show(Pot(), Gather());
+            Check(!maps.Active && pots.Active && pots.Created == 1, "移除选中模块后回到可用页签");
+            view.ClearGroup();
+            Check(!pots.Active && tabs.Items.Count == 0 && view.GroupId == null, "离开分组页后释放模块引用");
+        }
+        finally { host.Close(); }
     }
 
     private static void CheckMessageCenterTabs()

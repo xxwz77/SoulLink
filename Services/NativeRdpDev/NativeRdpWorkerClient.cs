@@ -12,11 +12,48 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
     private Task? _disposed;
     internal NativeRdpWorkerProcess Process=>process;
     internal NativeRdpWorkerChannel Channel=>process.Channel;
+    private ManualResetEvent? _clipboard;
+    internal Action<bool>? ClipboardAccess { get; private set; }
+
+    // The child only receives SYNCHRONIZE access. Only this connection's verified
+    // foreground manual-input controller may grant access to the local clipboard.
+    internal long PrepareClipboard(Func<bool>? enabled)
+    {
+        if (enabled == null || !enabled()) return 0;
+        var gate = _clipboard = new ManualResetEvent(false);
+        long handle = NativeRdpWorkerInputWake.DuplicateWaitHandle(gate, process.ChildHandle);
+        bool granted = false;
+        ClipboardAccess = active =>
+        {
+            lock (gate)
+            {
+                if (!ReferenceEquals(_clipboard, gate)) return;
+                bool allow = active && enabled();
+                if (allow == granted) return;
+                if (allow) gate.Set();
+                else gate.Reset();
+                granted = allow;
+            }
+        };
+        return handle;
+    }
+
+    private void CloseClipboard()
+    {
+        var gate = Interlocked.Exchange(ref _clipboard, null);
+        if (gate == null) return;
+        lock (gate)
+        {
+            gate.Reset();
+            gate.Dispose();
+        }
+    }
 
     // Interrupt only this authenticated worker, even if its call lane is wedged.
     // Process teardown is idempotent. The poll owner still owns all raster leases.
     internal ValueTask RetireUnresponsiveAsync()
     {
+        CloseClipboard();
         process.MarkStopRequested();
         return process.DisposeAsync();
     }
@@ -56,6 +93,7 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
 
     public ValueTask DisposeAsync()
     {
+        CloseClipboard();
         if(!Monitor.TryEnter(_lane,TimeSpan.FromSeconds(3)))return RetireUnresponsiveAsync();
         try { return new(_disposed??=StopAsync()); }
         finally { Monitor.Exit(_lane); }

@@ -34,6 +34,32 @@ public static class RunDbIntegrationCheck
         if (!ok) fails++;
     }
 
+    private static int CheckRunResume()
+    {
+        var at = new DateTime(2026, 1, 12, 12, 10, 15, 123, DateTimeKind.Local);
+        long start = new DateTimeOffset(at).ToUnixTimeMilliseconds();
+        var history = new RunRecord
+        {
+            RunId = "first", GroupName = "同名配置组", StartAtMs = start, State = "Interrupted",
+            EndAtMs = start + 5000, DurMs = 5000, Detail = "中断"
+        };
+        var active = new BgiLogCenter.CurrentGroupLog(history.GroupName, at, history.RunId) { RuntimeConfirmed = true };
+        Check(active.ForDisplay(history) is { State: "Running", EndAtMs: null, DurMs: 0, Detail: "" },
+            "同一轮恢复后显示运行中");
+        Check(history.State == "Interrupted" && history.EndAtMs == start + 5000, "没有改写历史");
+        Check(!active.MatchesActiveRecord(history with { RunId = "another" }), "同名不同运行 ID 不合并");
+        Check(!active.MatchesActiveRecord(history with { DaySplit = true }), "跨天分段保持原状");
+        Check(!active.MatchesActiveRecord(history with { State = "Finished" }) &&
+              !active.MatchesActiveRecord(history with { State = "Failed" }), "完成和失败保留终态");
+        Check(!(active with { RuntimeConfirmed = false }).MatchesActiveRecord(history), "没有运行时确认不能恢复中断");
+        var unnamed = active with { RunId = null };
+        Check(unnamed.MatchesActiveRecord(history) &&
+              !unnamed.MatchesActiveRecord(history with { StartAtMs = start + 1 }) &&
+              !(unnamed with { StartedAt = DateTime.MinValue }).MatchesActiveRecord(history),
+            "没有运行 ID 时，同名且起始时间精确一致才恢复中断");
+        return fails == 0 ? 0 : 1;
+    }
+
     private static int CheckTrayRestore()
     {
         // Two isolated configurations avoid running a real Windows session scan in this test process.
@@ -115,6 +141,7 @@ public static class RunDbIntegrationCheck
             if (mode == "data-revisions") return DataCenterLoad.RunMoraHotspotAsync(4, true).GetAwaiter().GetResult();
             if (mode == "log-pagination") return DataCenterLoad.CheckLogPaginationAsync().GetAwaiter().GetResult();
             if (mode == "binding-access") return BindingAccess();
+            if (mode == "run-resume") return CheckRunResume();
             if (mode == "module-layout") return ModuleLayoutCheck.Run();
             if (mode == "experimental-module") return ExperimentalModuleRepositoryCheck.Run(args.Skip(1).ToArray());
             if (mode == "community-sdk") return CommunityDeveloperKitCheck.RunAsync().GetAwaiter().GetResult();

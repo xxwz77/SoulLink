@@ -106,7 +106,7 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
     {
         // Both formats go through the same motion, script and synchronization checks.
         var root = JsonSerializer.SerializeToElement(new {
-            info = new { map_name = Map.Name },
+            info = new { map_name = Map.Name, name = Name },
             positions = Steps.Select(s => new { id=s.Id,x=s.At.X,y=s.At.Y,type=s.Kind,move_mode=s.Move,
                 action=s.Action,action_params=s.Arguments,sync_point_id=s.Sync })
         });

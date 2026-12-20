@@ -80,11 +80,10 @@ internal sealed class CoopMainRoleWindowControl : StackPanel
         CoopMainRoleWindow? window = null;
         if (_mode.SelectedIndex == 1)
         {
-            if (!CoopRideLaunch.ValidGroupName(target.StandbyGroup) ||
-                target.StandbyGroup != CoopRideRules.IndependentGuestGroup &&
-                !CoopRideLaunch.ConfigGroups(target.Account).Contains(target.StandbyGroup, StringComparer.Ordinal))
+            if (!CoopRideRules.IsStandbyGroupAvailable(target.StandbyGroup, _settings.IndependentGuest(target.Account.Id),
+                group => CoopRideLaunch.ConfigGroups(target.Account).Contains(group, StringComparer.Ordinal)))
             {
-                _status.Text = "请先在「角色与配置组」为该大号绑定占位配置组。";
+                _status.Text = "请在「角色与配置组」为该大号选择轻量化BGI执行器或有效的 BGI 占位配置组并保存。";
                 return;
             }
             if (!PlcSchedule.TryReadClock(_start.Text, out var start) || !PlcSchedule.TryReadClock(_switch.Text, out var change))

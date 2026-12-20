@@ -6,6 +6,7 @@ internal sealed partial class SeatNavigation
 {
     private static void VerifyBgiActions()
     {
+        VerifyActionFrames();
         string script = "芭芭拉 attack(0.5),charge(0.5),keypress(VK_MBUTTON),keydown(VK_LBUTTON),wait(0.1),keyup(VK_LBUTTON),keypress(VK_ESCAPE),walk(d,0.5),scroll(-2),dash(0.2),jump";
         SeatCommand[] expected = [new("bgi-attack", A: 500), new("bgi-charge", "left", 500), new("click", "middle"),
             new("mousedown", "left"), new("wait", A: 100), new("mouseup", "left"), new("keypress", "ESCAPE"),

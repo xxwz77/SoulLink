@@ -292,10 +292,49 @@ public sealed partial class GameAutomation
         finally { File.Delete(file); dir.Delete(); root.Delete(); }
     }
 
+    private static void VerifyPotRoleImages(Job solo, Job member)
+    {
+        static byte[] Png(int width, int height)
+        {
+            var bitmap = System.Windows.Media.Imaging.BitmapSource.Create(width, height, 96, 96,
+                System.Windows.Media.PixelFormats.Gray8, null, new byte[width * height], width);
+            var encoder = new System.Windows.Media.Imaging.PngBitmapEncoder();
+            encoder.Frames.Add(System.Windows.Media.Imaging.BitmapFrame.Create(bitmap));
+            using var output = new MemoryStream();
+            encoder.Save(output);
+            return output.ToArray();
+        }
+        static bool Accepts(Job job, string uid, byte[] image) =>
+            PotRoutes.ValidJob(job with { PotRoleImages = new() { [uid] = image } });
+
+        var host = member with { Self = member.Host };
+        var png = Png(160, 32);
+        var guests = host.Members.Where(uid => uid != host.Self).ToDictionary(uid => uid, _ => png);
+        Check(PotRoutes.ValidJob(host with { PotRoleImages = guests }));
+        Check(Accepts(member, member.Host, png));
+        Check(Accepts(member with { Rotation = true }, member.Host, png));
+        Check(!Accepts(host, host.Self, png) && !Accepts(host, "100000099", png));
+        Check(!Accepts(member, member.Self, png) && !Accepts(member, member.Members[2], png));
+        Check(!Accepts(solo, member.Host, png));
+        Check(!Accepts(member, member.Host, Png(641, 32)) && !Accepts(member, member.Host, Png(160, 257)));
+        var oversized = new byte[131073];
+        png.CopyTo(oversized, 0);
+        Check(!Accepts(member, member.Host, oversized));
+        var badHeader = png.ToArray();
+        badHeader[0] = 0;
+        Check(!Accepts(member, member.Host, badHeader));
+        Console.WriteLine("Pot nickname templates passed peer UID, solo exclusion, size and PNG header checks.");
+    }
+
     private void VerifyModes()
     {
         var job = new Job("", 0, "", "100000001", "", [], "万叶", ["10"], null, true);
         Check(PotRoutes.ValidJob(job) && PotRoutes.ValidJob(job with { Routes = ["07", "09", "10"] }));
+        var noUid = job with { Self = "" };
+        Check(PotRoutes.ValidJob(noUid) && PotRoutes.ValidGroup(new Dictionary<string, Job> { ["local"] = noUid }));
+        Check(!PotRoutes.ValidJob(noUid with { Solo = false }) && !PotRoutes.ValidJob(noUid with { TestGuest = true }));
+        Check(!PotRoutes.ValidQueue(new Dictionary<string, Job> { ["queue"] = noUid with { Solo = false } }));
+        Check(!PotRoutes.ValidJob(noUid with { Self = "1" }) && !PotRoutes.ValidJob(noUid with { Rotation = true }));
         Check(!PotRoutes.ValidJob(job with { Routes = ["99"] }));
         Check(!PotRoutes.ValidJob(job with { Members = ["100000001"] }));
         Check(!PotRoutes.ValidJob(job with { Host = "100000001" }));
@@ -305,6 +344,16 @@ public sealed partial class GameAutomation
             Members = ["100000002", "100000001", "100000003", "100000004"] };
         Check(PotRoutes.ValidJob(party) && !PotRoutes.ValidJob(party with { Host = "" }) &&
             !PotRoutes.ValidJob(party with { Members = ["100000001", "100000002", "100000003"] }));
+        VerifyPotRoleImages(job, party);
+        var local = party.Members.ToDictionary(uid => uid, uid => party with { Self = uid, Avatar = "" });
+        Check(!PotRoutes.ValidGroup(local));
+        foreach (var avatar in new[] { "万叶", "枫原万叶", "琴" })
+        {
+            local[party.Self] = party with { Avatar = avatar };
+            Check(PotRoutes.ValidGroup(local) == (avatar != "琴"));
+        }
+        Check(PotRoutes.ValidQueue(new Dictionary<string, Job> {
+            ["one"] = job with { Solo = false, Avatar = "", Routes = ["07"] } }));
         Check(GetService(typeof(RunMatchedV1)) is RunMatchedV1);
         var rotation = party with { Rotation = true, TeamName = "小队", Avatar = "行秋", Members = ["100000002", "100000001"] };
         Check(PotRoutes.ValidJob(rotation) && PotRoutes.ValidJob(rotation with { TeamName = "" }) &&
@@ -374,7 +423,10 @@ public sealed partial class GameAutomation
                 Check(Items(panel).OfType<TextBlock>().Any(t => Displayed(t) && t.Text.Contains("100000002")));
                 panel.SelectPage(RoutePanel.Page.Configuration);
                 Check(!Displayed(roomBox) && !Displayed(Button("手动上线")) && Displayed(Button("保存角色配置")));
-                Check(Items(panel).Where(Displayed).OfType<TextBox>().Count() == 2 &&
+                var fields = Items(panel).Where(Displayed).OfType<TextBox>()
+                    .Select(System.Windows.Automation.AutomationProperties.GetName).ToArray();
+                Check(fields.Length == 3 && fields.Contains("队伍名（可选）") && fields.Contains("出战角色（可选）") &&
+                    fields.Contains("昵称模板对应的游戏 UID") &&
                     Items(panel).Where(Displayed).OfType<CheckBox>().All(c => !c.IsEnabled));
                 bool saved = false;
                 panel.SavePlan = (jobs, room) => saved = jobs["one"].TeamName == "甲队" && room == privateRoom.Id;
@@ -393,7 +445,8 @@ public sealed partial class GameAutomation
                 Check(!Items(panel).Where(Displayed).OfType<TextBox>().Any() &&
                     Items(panel).Where(Displayed).OfType<CheckBox>().Any(c => c.IsEnabled));
             }
-            Check((!guest || !Items(panel).OfType<TextBox>().Any()) && Items(panel).OfType<Image>().Single().Source == image);
+            Check((!guest || !Items(panel).OfType<TextBox>().Any()) &&
+                Items(panel).Where(Displayed).OfType<Image>().Single().Source == image);
             Check(Items(panel).OfType<TextBlock>().Any(t => t.Text.Contains("100000001")));
             Check(Items(panel).OfType<Button>().All(b => b.IsTabStop) && Items(panel).OfType<CheckBox>().All(c => c.IsTabStop));
             Click("清空");
@@ -472,6 +525,16 @@ public sealed partial class GameAutomation
     private static async Task VerifySync()
     {
         using var stop = new CancellationTokenSource();
+        Check(Meeting.ValidProgress("盗罐 · 使用原版 BGI 路线和通用导航") &&
+              Meeting.ValidProgress("节点 3 · 重新定位并核对朝向 · 1/2") &&
+              !Meeting.ValidProgress(null) && !Meeting.ValidProgress("bad\nstate") &&
+              !Meeting.ValidProgress(new string('x', 257)));
+        Check(Meeting.Budget("08/fight_14") == TimeSpan.FromSeconds(660) &&
+              Meeting.Budget("07/loot_2") == TimeSpan.FromSeconds(360) &&
+              Meeting.Budget("party") == TimeSpan.FromSeconds(360));
+        Check(ExecutionDiagnostics.Phase("pot-face-retry") != null &&
+              ExecutionDiagnostics.Phase("pot-move-retry") != null &&
+              ExecutionDiagnostics.Phase("pot-replay") != null);
         var team = new Meeting(["A", "B", "C", "D"]);
         var ct = stop.Token;
         foreach (var point in new[] { "ready", "party", "07/tp_1", "07/fight_1", "07/fight_2", "07/end", "08/tp_1", "08/fight_1" })

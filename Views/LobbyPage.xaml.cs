@@ -40,6 +40,9 @@ namespace SoulLink.Views
         private readonly Dictionary<LobbyEntry, ToggleButton> _extraTabs = new();
         private LobbyEntry? _selectedEntry;
 
+        private void ManageLobbyModules_Click(object sender, RoutedEventArgs e)
+            => (Window.GetWindow(this) as MainWindow)?.NavigateTo("plugins");
+
         private void RefreshLobbyTabs()
         {
             var entries = new List<LobbyEntry>();
@@ -63,8 +66,8 @@ namespace SoulLink.Views
             foreach (var entry in entries)
             {
                 if (_extraTabs.ContainsKey(entry)) continue;
-                var button = new ToggleButton { Content = entry.Title, Tag = entry, Margin = new Thickness(8, 0, 0, 0) };
-                button.SetResourceReference(StyleProperty, "ChipToggle");
+                var button = new ToggleButton { Content = entry.Title, Tag = entry, CommandParameter = FindResource("PotGlyph") };
+                button.SetResourceReference(StyleProperty, "LobbyTab");
                 button.Click += LobbySection_Click;
                 _extraTabs.Add(entry, button);
                 LobbyTabs.Children.Add(button);
@@ -100,12 +103,33 @@ namespace SoulLink.Views
         private int _roomLoadsInFlight;
         private int _roomListRequest;
 
+        private string SelectedSession => (SessionChoice.SelectedItem as ComboBoxItem)?.Tag as string ?? _me.UserName;
+
+        private void RefreshSessions(object sender, EventArgs e) =>
+            JoinRoomWindow.FillUsers(SessionChoice, SelectedSession, queryIfEmpty: false);
+
+        private void LobbyLayoutChanged(object sender, SizeChangedEventArgs e)
+        {
+            if (!e.WidthChanged) return;
+            bool stacked = e.NewSize.Width < 710;
+            ListWidth.Width = new GridLength(stacked ? 1 : .86, GridUnitType.Star);
+            ListGap.Width = new GridLength(stacked ? 0 : 16);
+            DetailsWidth.Width = stacked ? new GridLength(0) : new GridLength(1.5, GridUnitType.Star);
+            Grid.SetRow(DetailsCard, stacked ? 1 : 0);
+            Grid.SetColumn(DetailsCard, stacked ? 0 : 2);
+            Grid.SetRow(DetailsWave, stacked ? 1 : 0);
+            Grid.SetColumn(DetailsWave, stacked ? 0 : 2);
+            DetailsCard.Margin = stacked ? new Thickness(0, 12, 0, 0) : new Thickness();
+        }
+
         public LobbyPage()
         {
             InitializeComponent();
 
             // 没有登录、没有管理员：身份就是当前 Windows 账号名
             string user = Environment.UserName;
+            JoinRoomWindow.FillUsers(SessionChoice, user, queryIfEmpty: false);
+            ResetDetail();
             _me = new LobbyAccount
             {
                 UserName = user,
@@ -454,6 +478,7 @@ namespace SoulLink.Views
                 if (!ok)
                 {
                     // ★ 未配置服务器地址：不显示"连不上"报错，静默提示去设置地址。
+                    ResetDetail();
                     if (!LobbyApi.HasServer)
                     {
                         SubText.Text = "";
@@ -464,7 +489,7 @@ namespace SoulLink.Views
                             Padding = new Thickness(0, 40, 0, 0),
                             Child = new TextBlock
                             {
-                                Text = "尚未配置服务器。\n\n点顶部「服务器」填写新的服务器地址后即可使用联机。",
+                                Text = "尚未配置服务器。\n\n请到设置中填写联机地址。",
                                 FontSize = 12,
                                 Foreground = UiBrush.Get("TextMuted"),
                                 HorizontalAlignment = HorizontalAlignment.Center,
@@ -487,7 +512,7 @@ namespace SoulLink.Views
                             // ★ 不打印实际地址：可能是内置默认值，不该让用户看到。
                             //   用户自己填过地址时，那个值在「服务器」对话框里能看到。
                             Text = "连不上服务器。\n\n" + msg
-                                 + "\n\n点顶部「服务器」可以修改地址。",
+                                 + "\n\n可在设置中修改联机地址。",
                             FontSize = 12,
                             Foreground = UiBrush.Get("TextMuted"),
                             HorizontalAlignment = HorizontalAlignment.Center,
@@ -572,7 +597,7 @@ namespace SoulLink.Views
                     _ => "RoseBrush"                       // 红
                 };
 
-                ConnDot.Fill = UiBrush.Get(resource);
+                ConnDot.SetResourceReference(System.Windows.Shapes.Shape.FillProperty, resource);
 
                 string text = state switch
                 {
@@ -586,11 +611,8 @@ namespace SoulLink.Views
                     text += "（" + error + "）";
 
                 if (ConnText.Text != text) ConnText.Text = text;
-                ConnText.Foreground = state == ConnState.Connected
-                    ? UiBrush.Get("MintBrush")
-                    : (state == ConnState.Connecting
-                        ? UiBrush.Get("AmberBrush")
-                        : UiBrush.Get("RoseBrush"));
+                ConnText.SetResourceReference(TextBlock.ForegroundProperty, resource);
+                ConnText.ToolTip = text;
 
                 ConnDot.ToolTip = text;
             }
@@ -658,14 +680,10 @@ namespace SoulLink.Views
                 || (tag == "four" && r.Kind == RoomKind.PrivateFour)
                 || (tag == "two" && r.Kind == RoomKind.PrivatePair)).ToList();
 
-            int four = _rooms.Count(r => r.Kind == RoomKind.PrivateFour);
-            int pair = _rooms.Count(r => r.Kind == RoomKind.PrivatePair);
-            int mine = _rooms.Count(r =>
-                string.Equals(r.OwnerId, DeviceIdentity.Code, StringComparison.OrdinalIgnoreCase));
-
-            SubText.Text = "共 " + _rooms.Count + " 个房间（私人 " + four
-                         + " · 大小号 " + pair + "）· 我的 " + mine + " 个";
-
+            if (!list.Any(x => x.Id == _selected?.Id))
+                _selected = list.FirstOrDefault();
+            SubText.Text = "0";
+            SubText.ToolTip = null;
             if (list.Count == 0)
             {
                 RoomList.Children.Add(new Border
@@ -675,7 +693,7 @@ namespace SoulLink.Views
                     {
                         Text = "还没有房间。\n\n"
                              + "点右上角「新建房间」创建你自己的房间。\n"
-                             + "或者点「加入房间」，输入别人给你的房间码。",
+                             + "或者点「输入房间码加入」。",
                         FontSize = 12,
                         Foreground = UiBrush.Get("TextMuted"),
                         HorizontalAlignment = HorizontalAlignment.Center,
@@ -707,7 +725,7 @@ namespace SoulLink.Views
                     if (big != null) rendered.Add(big.Id);
                     if (small != null) rendered.Add(small.Id);
 
-                    RoomList.Children.Add(PairRoomCard(big, small));
+                    RoomList.Children.Add(RoomCard(big ?? small ?? r, small, big));
                 }
                 else
                 {
@@ -716,573 +734,229 @@ namespace SoulLink.Views
                 }
             }
         
+            SubText.Text = RoomList.Children.Count.ToString();
             // 列表重建完，右侧详情同样基于新数据重渲染
             RefreshDetailFromList();
         }
 
-        /// <summary>
-        /// 大小号房合并卡片：一个卡片里上下展示"大号房 / 小号房"，
-        /// 视觉上一个整体，逻辑上两两绑定。
-        /// </summary>
-        private Border PairRoomCard(LobbyRoom? big, LobbyRoom? small)
+        private static TextBlock LabelText(string value, string color = "TextSecondary", double size = 12, bool strong = false)
         {
-            var any = big ?? small;
-            if (any == null) return new Border();
-
-            bool sel = _selected != null &&
-                       (_selected.Id == big?.Id || _selected.Id == small?.Id);
-
-            string accent = "MintBrush";
-
-            var outer = new StackPanel();
-
-            // 标题行
-            var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(new TextBlock
+            var text = new TextBlock
             {
-                Text = any.Title.Replace("（大号）", "").Replace("（小号）", ""),
-                FontSize = 13, FontWeight = FontWeights.SemiBold,
-                Foreground = UiBrush.Get("TextPrimary")
-            });
-            head.Children.Add(new Border
-            {
-                CornerRadius = new CornerRadius(5), Padding = new Thickness(6, 1, 6, 1),
-                Margin = new Thickness(9, 0, 0, 0),
-                Background = UiBrush.Get(accent, 0x28),
-                Child = new TextBlock
-                {
-                    Text = "私人·大小号", FontSize = 9.5,
-                    Foreground = UiBrush.Get(accent)
-                }
-            });
-            outer.Children.Add(head);
-
-            outer.Children.Add(new TextBlock
-            {
-                Text = "房主 " + any.OwnerName + "  ·  两间绑定，满员才发车",
-                FontSize = 10.5,
-                Foreground = UiBrush.Get("TextMuted"),
-                Margin = new Thickness(0, 4, 0, 10)
-            });
-
-            // 两个子房间
-            outer.Children.Add(PairSubRow(big, "大号房", "AmberBrush"));
-            outer.Children.Add(PairSubRow(small, "小号房", "DesktopAccent"));
-
-            var card = new Border
-            {
-                CornerRadius = new CornerRadius(11),
-                Padding = new Thickness(12, 11, 14, 11),
-                Margin = new Thickness(0, 0, 0, 8),
-                BorderBrush = sel ? UiBrush.Get(accent, 0xAA) : UiBrush.Get("TextPrimary", 0x1E),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand,
-                Child = outer
+                Text = value, FontSize = size, FontWeight = strong ? FontWeights.SemiBold : FontWeights.Normal,
+                TextWrapping = TextWrapping.Wrap, VerticalAlignment = VerticalAlignment.Center
             };
-            card.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
-
-            card.MouseLeftButtonUp += async (_, __) =>
-            {
-                // 点卡片默认选大号房
-                var target = big ?? small;
-                if (target != null) await SelectRoomAsync(target);
-            };
-
-            return card;
+            text.SetResourceReference(TextBlock.ForegroundProperty, color);
+            return text;
         }
 
-        /// <summary>合并卡片里的一行（大号房 / 小号房）。</summary>
-        /// <summary>
-        /// 大小号卡片里的一个子房间（大号房 / 小号房）。
-        /// ★ 做成独立可点的小卡片：点哪个就选中哪个，选中的高亮（用户建议）。
-        /// </summary>
-        private Border PairSubRow(LobbyRoom? room, string label, string accent)
+        private static Border Tile(UIElement content, string background, Thickness padding)
         {
-            bool selected = room != null && _selected != null && _selected.Id == room.Id;
+            var border = new Border { Child = content, BorderThickness = new(1), Padding = padding };
+            border.SetResourceReference(Border.BackgroundProperty, background);
+            border.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
+            border.SetResourceReference(Border.CornerRadiusProperty, "DesktopCardRadius");
+            return border;
+        }
 
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            // 左侧色条
-            grid.Children.Add(new Border
+        private Border Symbol(string value, bool glyph, bool highlighted = false)
+        {
+            UIElement icon;
+            if (glyph)
             {
-                Width = 3, CornerRadius = new CornerRadius(2),
-                Background = UiBrush.Get(accent),
-                Margin = new Thickness(0, 1, 9, 1)
-            });
-
-            var mid = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            mid.Children.Add(new TextBlock
-            {
-                Text = label, FontSize = 10.5,
-                Foreground = UiBrush.Get(accent),
-                FontWeight = FontWeights.SemiBold
-            });
-
-            if (room == null)
-            {
-                mid.Children.Add(new TextBlock
+                var path = new System.Windows.Shapes.Path
                 {
-                    Text = "（未创建）", FontSize = 10,
-                    Foreground = UiBrush.Get("TextMuted"),
-                    Margin = new Thickness(0, 2, 0, 0)
-                });
-            }
-            else
-            {
-                string codeText = room.Code.Length > 0 ? ("房间码 " + room.Code) : "🔒 需要房间码";
-                mid.Children.Add(new TextBlock
-                {
-                    Text = codeText, FontSize = 10, Margin = new Thickness(0, 2, 0, 0),
-                    FontFamily = new FontFamily("Consolas"),
-                    Foreground = room.Code.Length > 0
-                        ? UiBrush.Get("MintBrush")
-                        : UiBrush.Get("AmberBrush")
-                });
-            }
-            Grid.SetColumn(mid, 1);
-            grid.Children.Add(mid);
-
-            if (room != null)
-            {
-                int online = room.Seats.Count(s => s.State == SeatState.Online);
-                var right = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center };
-                right.Children.Add(new System.Windows.Shapes.Ellipse
-                {
-                    Width = 6, Height = 6, VerticalAlignment = VerticalAlignment.Center,
-                    Margin = new Thickness(0, 0, 5, 0),
-                    Fill = online > 0
-                        ? UiBrush.Get("MintBrush") : UiBrush.Get("TextSecondary")
-                });
-                right.Children.Add(new TextBlock
-                {
-                    Text = online + " 人", FontSize = 10.5,
-                    Foreground = online > 0
-                        ? UiBrush.Get("MintBrush")
-                        : UiBrush.Get("TextMuted")
-                });
-                Grid.SetColumn(right, 2);
-                grid.Children.Add(right);
-            }
-
-            // ★ 子卡片：可点、选中高亮
-            var card = new Border
-            {
-                CornerRadius = new CornerRadius(8),
-                Padding = new Thickness(10, 8, 10, 8),
-                Margin = new Thickness(0, 0, 0, 6),
-                BorderBrush = selected ? UiBrush.Get(accent, 0xAA) : UiBrush.Get("TextPrimary", 0x18),
-                BorderThickness = new Thickness(1),
-                Cursor = room != null ? Cursors.Hand : Cursors.Arrow,
-                Child = grid,
-                Tag = room
-            };
-            card.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
-
-            if (room != null)
-            {
-                card.MouseLeftButtonUp += async (_, ev) =>
-                {
-                    ev.Handled = true;   // 不要让外层大卡片也响应
-                    await SelectRoomAsync(room);
+                    Data = (Geometry)FindResource(value), Stretch = Stretch.Uniform, Width = 17,
+                    Height = 17, StrokeThickness = 1.4, VerticalAlignment = VerticalAlignment.Center,
+                    HorizontalAlignment = HorizontalAlignment.Center
                 };
-            }
-
-            return card;
-        }
-
-        private Border RoomCard(LobbyRoom r)
-        {
-            bool sel = _selected?.Id == r.Id;
-            bool isPair = r.Kind == RoomKind.PrivatePair;
-            string accent = isPair
-                ? "MintBrush"
-                : "AmberBrush";
-
-            var grid = new Grid();
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-            grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-            grid.Children.Add(new Border
-            {
-                Width = 4, CornerRadius = new CornerRadius(2),
-                Background = UiBrush.Get(accent),
-                Margin = new Thickness(0, 2, 12, 2)
-            });
-
-            var mid = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
-            var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(new TextBlock
-            {
-                Text = r.Title, FontSize = 13, FontWeight = FontWeights.SemiBold,
-                Foreground = UiBrush.Get("TextPrimary")
-            });
-            head.Children.Add(new Border
-            {
-                CornerRadius = new CornerRadius(5), Padding = new Thickness(6, 1, 6, 1),
-                Margin = new Thickness(9, 0, 0, 0),
-                Background = UiBrush.Get(accent, 0x28),
-                Child = new TextBlock
-                {
-                    Text = r.KindText, FontSize = 9.5,
-                    Foreground = UiBrush.Get(accent)
-                }
-            });
-            mid.Children.Add(head);
-
-            var sub = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 4, 0, 0) };
-            sub.Children.Add(new TextBlock
-            {
-                Text = "房主 " + r.OwnerName, FontSize = 10.5,
-                Foreground = UiBrush.Get("TextMuted")
-            });
-
-            if (r.Code.Length > 0)
-            {
-                sub.Children.Add(new TextBlock
-                {
-                    Text = "  ·  房间码 ", FontSize = 10.5,
-                    Foreground = UiBrush.Get("TextMuted")
-                });
-                sub.Children.Add(new TextBlock
-                {
-                    Text = r.Code, FontSize = 11, FontWeight = FontWeights.SemiBold,
-                    FontFamily = new FontFamily("Consolas"),
-                    Foreground = UiBrush.Get("MintBrush")
-                });
+                path.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty,
+                    value == "ChairGlyph" ? "TextSecondary" : "DesktopAccent");
+                icon = path;
             }
             else
             {
-                // 别人的房间：房间码不可见，提示需要码才能进
-                sub.Children.Add(new TextBlock
-                {
-                    Text = "  ·  🔒 需要房间码", FontSize = 10.5,
-                    Foreground = UiBrush.Get("AmberBrush")
-                });
+                var initial = LabelText(value, "DesktopAccent", 14, true);
+                initial.HorizontalAlignment = HorizontalAlignment.Center;
+                icon = initial;
             }
-            mid.Children.Add(sub);
-            Grid.SetColumn(mid, 1);
-            grid.Children.Add(mid);
+            var tile = Tile(icon, glyph && !highlighted ? "DesktopSelection" : "DesktopPanel", new());
+            tile.Height = tile.Width = 35;
+            tile.Margin = new(0, 0, 11, 0);
+            tile.CornerRadius = new(glyph ? 14 : 18);
+            return tile;
+        }
 
-            // 右侧只显示在线人数
-            int onlineNum = r.Seats.Count(s => s.State == SeatState.Online);
-
-            var right = new StackPanel
+        private static System.Windows.Shapes.Rectangle Stitch(double inset)
+        {
+            var stitch = new System.Windows.Shapes.Rectangle
             {
-                VerticalAlignment = VerticalAlignment.Center,
-                HorizontalAlignment = HorizontalAlignment.Right
+                StrokeThickness = 1, StrokeDashArray = new DoubleCollection { 3, 2 },
+                RadiusX = 12, RadiusY = 12, Margin = new(inset), IsHitTestVisible = false
             };
+            stitch.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "DesktopGlassEdge");
+            return stitch;
+        }
 
-            var countRow = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right };
-            countRow.Children.Add(new System.Windows.Shapes.Ellipse
+        private static string PairTitle(LobbyRoom any) => any.Title.Replace("（大号）", "").Replace("（小号）", "");
+        private static bool Joined(LobbyRoom? room) => room?.Seats.Any(s =>
+            string.Equals(s.UserId, DeviceIdentity.Code, StringComparison.OrdinalIgnoreCase)) == true;
+        private static string CountLabel(LobbyRoom? room) => room == null ? "未创建" : $"{room.OnlineCount}/{room.RequiredCount}";
+
+        private Button RoomCard(LobbyRoom room, LobbyRoom? small = null, LobbyRoom? big = null)
+        {
+            bool pair = big != null || small != null;
+            bool selected = _selected?.Id == room.Id || (small != null && _selected?.Id == small.Id);
+            var line = new DockPanel();
+            line.Children.Add(Symbol(pair ? "CoopGlyph" : "PeopleGlyph", true, selected));
+            var count = LabelText(Joined(room) || Joined(small) ? "已加入" :
+                pair ? $"大 {CountLabel(big)} · 小 {CountLabel(small)}" : CountLabel(room),
+                selected ? "DesktopAccent" : "TextSecondary");
+            count.Margin = new(7, 0, 0, 0);
+            DockPanel.SetDock(count, Dock.Right);
+            line.Children.Add(count);
+            var copy = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            copy.Children.Add(LabelText(pair ? PairTitle(room) : room.Title, selected ? "DesktopAccent" : "TextPrimary", 14, true));
+            var caption = LabelText($"{room.KindText} · {room.OwnerName}");
+            caption.Margin = new(0, 4, 0, 0);
+            copy.Children.Add(caption);
+            line.Children.Add(copy);
+            var button = new Button
             {
-                Width = 8, Height = 8, VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 6, 0),
-                Fill = onlineNum > 0
-                    ? UiBrush.Get("MintBrush") : UiBrush.Get("TextSecondary")
-            });
-            countRow.Children.Add(new TextBlock
-            {
-                Text = onlineNum + " 人在线", FontSize = 11.5,
-                Foreground = onlineNum > 0
-                    ? UiBrush.Get("MintBrush")
-                    : UiBrush.Get("TextMuted")
-            });
-            right.Children.Add(countRow);
-
-            if (r.CanDepart)
-                right.Children.Add(new TextBlock
-                {
-                    Text = "可发车", FontSize = 10, Margin = new Thickness(0, 4, 0, 0),
-                    HorizontalAlignment = HorizontalAlignment.Right,
-                    Foreground = UiBrush.Get("MintBrush")
-                });
-
-            Grid.SetColumn(right, 2);
-            grid.Children.Add(right);
-
-            var card = new Border
-            {
-                CornerRadius = new CornerRadius(11),
-                Padding = new Thickness(12, 11, 14, 11),
-                Margin = new Thickness(0, 0, 0, 8),
-                BorderBrush = sel ? UiBrush.Get(accent, 0xAA) : UiBrush.Get("TextPrimary", 0x1E),
-                BorderThickness = new Thickness(1),
-                Cursor = Cursors.Hand,
-                Child = grid
+                Content = line, HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                Padding = new(10, 9, 10, 9), Margin = new(0, 3, 0, 3), MinHeight = 62,
+                Tag = "glass-rollup", Background = Brushes.Transparent, BorderThickness = new(0)
             };
-            card.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
-
-            card.MouseLeftButtonUp += async (_, __) => await SelectRoomAsync(r);
-            return card;
+            button.SetResourceReference(StyleProperty, "DesktopButton");
+            if (selected)
+            {
+                button.SetResourceReference(BackgroundProperty, "DesktopSelection");
+                button.SetResourceReference(BorderBrushProperty, "DesktopGlassEdge");
+                button.BorderThickness = new(1);
+                var frame = new Grid { Margin = new(-10, -9, -10, -9) };
+                button.Content = frame;
+                line.Margin = new(10, 9, 10, 9);
+                frame.Children.Add(line);
+                frame.Children.Add(Stitch(3));
+            }
+            System.Windows.Automation.AutomationProperties.SetName(button, $"{room.Title} · {count.Text}");
+            button.Click += async (_, _) => await SelectRoomAsync(room);
+            return button;
         }
 
         private async Task SelectRoomAsync(LobbyRoom r)
         {
             _selected = r;
-            await ReloadAsync().ConfigureAwait(true);
+            if (r.Kind == RoomKind.PrivatePair && TabFour.IsChecked == true ||
+                r.Kind == RoomKind.PrivateFour && TabTwo.IsChecked == true)
+            {
+                TabAll.IsChecked = true;
+                TabFour.IsChecked = TabTwo.IsChecked = false;
+            }
             RenderDetail(r);
+            await ReloadAsync(_pageActivity?.Token ?? default).ConfigureAwait(true);
+        }
+
+        private void ResetDetail()
+        {
+            _selected = null;
+            DetailPanel.Children.Clear();
+            DetailPanel.Children.Add(LabelText("选择房间查看详情。", "TextSecondary", 14));
+            DetailStatus.Text = "";
+            ActionPanel.Visibility = Visibility.Collapsed;
         }
 
         private void RenderDetail(LobbyRoom r)
         {
             DetailPanel.Children.Clear();
-            ActionPanel.Visibility = Visibility.Visible;
+            bool pair = r.Kind == RoomKind.PrivatePair && r.PairId.Length > 0;
+            LobbyRoom? Side(string side) => _rooms.FirstOrDefault(x => x.PairId == r.PairId && x.PairRole == side);
+            var big = pair ? Side("big") : null;
+            var small = pair ? Side("small") : null;
+            var owner = big ?? small ?? r;
+            bool mine = string.Equals(owner.OwnerId, DeviceIdentity.Code, StringComparison.OrdinalIgnoreCase);
+            bool joined = Joined(r) || Joined(big) || Joined(small);
+            bool ready = pair ? big != null && small != null && big.OnlineCount >= big.RequiredCount &&
+                small.OnlineCount >= small.RequiredCount : r.CanDepart;
+            DetailStatus.Text = joined ? "已加入" : r.Departed ? "已发车" : ready ? "可发车" : "等待加入";
 
-            // ★ 大小号房：详情同时展示大号房 + 小号房，两个区块区分开
-            if (r.Kind == RoomKind.PrivatePair && r.PairId.Length > 0)
+            var banner = new DockPanel();
+            var art = new Image { Height = 80, MaxWidth = 153, Margin = new(8, 0, 0, 0) };
+            art.SetResourceReference(StyleProperty, "ThemeCornerImage");
+            art.SetResourceReference(Image.SourceProperty, "V8Corner");
+            DockPanel.SetDock(art, Dock.Right);
+            banner.Children.Add(art);
+            var summary = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+            summary.Children.Add(LabelText(pair ? PairTitle(r) : r.Title, "TextPrimary", 19, true));
+            var subtitle = LabelText($"♔  房主　{owner.OwnerName} · {r.KindText}" +
+                (r.Code.Length > 0 ? $"　房间码 {r.Code}" : ""));
+            subtitle.Margin = new(0, 6, 0, 0);
+            summary.Children.Add(subtitle);
+            banner.Children.Add(summary);
+            var summaryFrame = new Grid { MinHeight = 88 };
+            var backdrop = Tile(new Grid(), "DesktopSelection", new());
+            var pattern = Tile(banner, "V8HeaderBrush", new(18, 3, 12, 3));
+            summaryFrame.Children.Add(backdrop);
+            summaryFrame.Children.Add(pattern);
+            summaryFrame.Children.Add(Stitch(4));
+            DetailPanel.Children.Add(summaryFrame);
+
+            var roster = new WrapPanel { Margin = new(0, 14, 0, 1), MinHeight = 33 };
+            var total = LabelText($"房间成员　{CountLabel(r)}", "TextPrimary", 14, true);
+            total.Margin = new(0, 0, 16, 0);
+            total.MinHeight = 33;
+            roster.Children.Add(total);
+            if (pair)
             {
-                var big = r.PairRole == "big" ? r
-                        : _rooms.FirstOrDefault(x => x.PairId == r.PairId && x.PairRole == "big");
-                var small = r.PairRole == "small" ? r
-                          : _rooms.FirstOrDefault(x => x.PairId == r.PairId && x.PairRole == "small");
-
-                DetailTitle.Text = PairTitle(big ?? small);
-
-                bool isOwner = string.Equals((big ?? small)?.OwnerId, DeviceIdentity.Code,
-                                             StringComparison.OrdinalIgnoreCase);
-
-                // 总览
-                AddRow("类型", "私人·大小号（两间绑定）");
-                AddRow("房主", (big ?? small)?.OwnerName ?? "");
-
-                int bOn = big?.Seats.Count(s => s.State == SeatState.Online) ?? 0;
-                int sOn = small?.Seats.Count(s => s.State == SeatState.Online) ?? 0;
-                int bNeed = big?.RequiredCount ?? 2;
-                int sNeed = small?.RequiredCount ?? 2;
-                AddRow("在线", "大号 " + bOn + " 人 · 小号 " + sOn + " 人");
-                AddRow("发车", (bOn >= bNeed && sOn >= sNeed)
-                    ? "✓ 可以发车"
-                    : "大号满 " + bNeed + " · 小号满 " + sNeed + " 才能发车");
-
-                // ── 两个子区块 ──
-                DetailPanel.Children.Add(PairDetailBlock(big, "大号房", "这里是大号（真人）",
-                    "AmberBrush"));
-
-                DetailPanel.Children.Add(PairDetailBlock(small, "小号房", "这里是小号（补位）",
-                    "DesktopAccent"));
-
-                // 按钮
-                // ★ 同上：用设备码比对
-                string myDev = DeviceIdentity.Code;
-                bool iAmIn = (big?.Seats.Any(s => string.Equals(s.UserId, myDev, StringComparison.OrdinalIgnoreCase)) ?? false)
-                          || (small?.Seats.Any(s => string.Equals(s.UserId, myDev, StringComparison.OrdinalIgnoreCase)) ?? false);
-
-                BtnJoin.Visibility = iAmIn ? Visibility.Collapsed : Visibility.Visible;
-                BtnDepart.Visibility = (isOwner && bOn >= bNeed && sOn >= sNeed)
-                    ? Visibility.Visible : Visibility.Collapsed;
-                BtnEditCode.Visibility = isOwner ? Visibility.Visible : Visibility.Collapsed;
-                BtnLeave.Visibility = iAmIn ? Visibility.Visible : Visibility.Collapsed;
-                BtnDelete.Visibility = isOwner ? Visibility.Visible : Visibility.Collapsed;
-                return;
-            }
-
-            // ── 普通房间（私人，发车人数 2-4）──
-            DetailTitle.Text = r.Title;
-
-            bool isOwner4 = string.Equals(r.OwnerId, DeviceIdentity.Code, StringComparison.OrdinalIgnoreCase);
-            // ★ 座位上的 UserId 是**设备码**（不是 Windows 用户名），必须用设备码比对
-            bool iAmIn4 = r.Seats.Any(s =>
-                string.Equals(s.UserId, DeviceIdentity.Code, StringComparison.OrdinalIgnoreCase));
-
-            AddRow("类型", r.KindText);
-            AddRow("房主", r.OwnerName);
-            if (r.Code.Length > 0) AddRow("房间码", r.Code, mono: true);
-            AddRow("在线", r.Seats.Count(s => s.State == SeatState.Online) + " 人");
-            AddRow("发车", "满 " + r.RequiredCount + " 人发车");
-
-            var online = r.Seats.Where(s => s.State == SeatState.Online).ToList();
-
-            DetailPanel.Children.Add(new TextBlock
-            {
-                Text = "在线成员（" + online.Count + "）",
-                FontSize = 11, FontWeight = FontWeights.SemiBold,
-                Foreground = UiBrush.Get("TextMuted"),
-                Margin = new Thickness(0, 16, 0, 8)
-            });
-
-            if (online.Count == 0)
-            {
-                DetailPanel.Children.Add(new TextBlock
+                void AddSide(string name, LobbyRoom? side)
                 {
-                    Text = "还没有人在线", FontSize = 11,
-                    Foreground = UiBrush.Get("TextMuted")
-                });
-            }
-
-            foreach (var s in online)
-            {
-                var row = new Grid { Margin = new Thickness(0, 0, 0, 7) };
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(18) });
-                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-                row.Children.Add(new System.Windows.Shapes.Ellipse
-                {
-                    Width = 7, Height = 7, VerticalAlignment = VerticalAlignment.Center,
-                    Fill = UiBrush.Get("MintBrush")
-                });
-
-                var name = new TextBlock
-                {
-                    Text = s.DisplayName, FontSize = 11.5,
-                    Foreground = UiBrush.Get("TextPrimary"),
-                    VerticalAlignment = VerticalAlignment.Center,
-                    TextTrimming = TextTrimming.CharacterEllipsis
-                };
-                Grid.SetColumn(name, 1);
-                row.Children.Add(name);
-
-                DetailPanel.Children.Add(row);
-            }
-
-            BtnJoin.Visibility = iAmIn4 ? Visibility.Collapsed : Visibility.Visible;
-            BtnDepart.Visibility = (isOwner4 && r.CanDepart) ? Visibility.Visible : Visibility.Collapsed;
-            BtnEditCode.Visibility = isOwner4 ? Visibility.Visible : Visibility.Collapsed;
-            BtnLeave.Visibility = iAmIn4 ? Visibility.Visible : Visibility.Collapsed;
-            BtnDelete.Visibility = isOwner4 ? Visibility.Visible : Visibility.Collapsed;
-        }
-
-        /// <summary>成对房间的总标题（去掉"（大号）"/"（小号）"后缀）。</summary>
-        private static string PairTitle(LobbyRoom? any)
-        {
-            if (any == null) return "大小号房";
-            return any.Title.Replace("（大号）", "").Replace("（小号）", "");
-        }
-
-        /// <summary>详情里的一个子区块（大号房 / 小号房）。</summary>
-        private Border PairDetailBlock(LobbyRoom? room, string label, string hint, string accent)
-        {
-            var sp = new StackPanel();
-
-            // 标题行：色条 + 名称
-            var head = new StackPanel { Orientation = Orientation.Horizontal };
-            head.Children.Add(new Border
-            {
-                Width = 3, Height = 14, CornerRadius = new CornerRadius(2),
-                Background = UiBrush.Get(accent),
-                VerticalAlignment = VerticalAlignment.Center,
-                Margin = new Thickness(0, 0, 8, 0)
-            });
-            head.Children.Add(new TextBlock
-            {
-                Text = label, FontSize = 12, FontWeight = FontWeights.SemiBold,
-                Foreground = UiBrush.Get(accent),
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            head.Children.Add(new TextBlock
-            {
-                Text = "  " + hint, FontSize = 9.5,
-                Foreground = UiBrush.Get("TextMuted"),
-                VerticalAlignment = VerticalAlignment.Center
-            });
-            sp.Children.Add(head);
-
-            if (room == null)
-            {
-                sp.Children.Add(new TextBlock
-                {
-                    Text = "（未创建）", FontSize = 11,
-                    Foreground = UiBrush.Get("TextMuted"),
-                    Margin = new Thickness(0, 6, 0, 0)
-                });
-            }
-            else
-            {
-                // 房间码
-                var codeRow = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 7, 0, 0) };
-                codeRow.Children.Add(new TextBlock
-                {
-                    Text = "房间码 ", FontSize = 10,
-                    Foreground = UiBrush.Get("TextMuted")
-                });
-                codeRow.Children.Add(new TextBlock
-                {
-                    Text = room.Code.Length > 0 ? room.Code : "🔒 需要房间码",
-                    FontSize = room.Code.Length > 0 ? 12 : 10,
-                    FontFamily = new FontFamily("Consolas"),
-                    Foreground = room.Code.Length > 0
-                        ? UiBrush.Get("MintBrush")
-                        : UiBrush.Get("AmberBrush")
-                });
-                sp.Children.Add(codeRow);
-
-                // 成员
-                var online = room.Seats.Where(s => s.State == SeatState.Online).ToList();
-                sp.Children.Add(new TextBlock
-                {
-                    Text = online.Count + " 人在线" + (online.Count == 0 ? "" : "："),
-                    FontSize = 10,
-                    Foreground = UiBrush.Get("TextMuted"),
-                    Margin = new Thickness(0, 6, 0, 0)
-                });
-
-                foreach (var s in online)
-                {
-                    var row = new StackPanel
-                    {
-                        Orientation = Orientation.Horizontal,
-                        Margin = new Thickness(6, 3, 0, 0)
-                    };
-                    row.Children.Add(new System.Windows.Shapes.Ellipse
-                    {
-                        Width = 6, Height = 6, VerticalAlignment = VerticalAlignment.Center,
-                        Margin = new Thickness(0, 0, 7, 0),
-                        Fill = UiBrush.Get(accent)
-                    });
-                    row.Children.Add(new TextBlock
-                    {
-                        Text = s.DisplayName, FontSize = 11,
-                        Foreground = UiBrush.Get("TextPrimary")
-                    });
-                    sp.Children.Add(row);
+                    var button = new Button { Content = $"{name} {CountLabel(side)}", IsEnabled = side != null,
+                        Margin = new(0, 2, 6, 2), Padding = new(9, 5, 9, 5), FontSize = 12 };
+                    button.SetResourceReference(StyleProperty, side?.Id == r.Id ? "PrimaryButton" : "GhostButton");
+                    if (side != null) button.Click += async (_, _) => await SelectRoomAsync(side);
+                    roster.Children.Add(button);
                 }
+                AddSide("大号房", big);
+                AddSide("小号房", small);
             }
-
-            var card = new Border
+            DetailPanel.Children.Add(roster);
+            var seats = new UniformGrid { Columns = 2, Margin = new(-5, 0, -5, -5) };
+            var online = r.Seats.Where(s => s.State == SeatState.Online).ToArray();
+            for (int i = 0; i < Math.Max(r.RequiredCount, online.Length); i++)
             {
-                CornerRadius = new CornerRadius(9),
-                Padding = new Thickness(11, 10, 11, 10),
-                Margin = new Thickness(0, 12, 0, 0),
-                BorderBrush = UiBrush.Get(accent, 0x44),
-                BorderThickness = new Thickness(1),
-                Child = sp
-            };
-            card.SetResourceReference(Border.BackgroundProperty, "PanelBackground");
-            return card;
+                var seat = online.ElementAtOrDefault(i);
+                var label = seat == null ? "空位" : string.IsNullOrWhiteSpace(seat.DisplayName) ? "在线成员" : seat.DisplayName;
+                var role = seat == null ? "等待加入" :
+                    string.Equals(seat.UserId, r.OwnerId, StringComparison.OrdinalIgnoreCase) ? "房主" :
+                    string.Equals(seat.UserId, DeviceIdentity.Code, StringComparison.OrdinalIgnoreCase) ? "我" : "队员";
+                var line = new DockPanel();
+                line.Children.Add(Symbol(seat == null ? "ChairGlyph" : System.Globalization.StringInfo.GetNextTextElement(label), seat == null, true));
+                var copy = new StackPanel { VerticalAlignment = VerticalAlignment.Center };
+                copy.Children.Add(LabelText(label, seat == null ? "TextSecondary" : "TextPrimary", 14, seat != null));
+                var roleLabel = LabelText(role);
+                roleLabel.Margin = new(0, 3, 0, 0);
+                copy.Children.Add(roleLabel);
+                line.Children.Add(copy);
+                var slot = Tile(line, seat == null ? "DesktopPanel" : "DesktopRow", new(13, 10, 13, 10));
+                slot.Margin = new(5);
+                slot.MinHeight = 64;
+                if (seat == null)
+                {
+                    slot.BorderThickness = new();
+                    var vacant = new Grid { Children = { slot, Stitch(5) } };
+                    seats.Children.Add(vacant);
+                }
+                else seats.Children.Add(slot);
+            }
+            DetailPanel.Children.Add(seats);
+            total.ToolTip = pair ? "大小号两间均达到人数要求后，由房主发车。" : $"满 {r.RequiredCount} 人后，由房主发车。";
+            ActionPanel.Visibility = Visibility.Visible;
+            BtnJoin.Visibility = joined ? Visibility.Collapsed : Visibility.Visible;
+            BtnDepart.Visibility = mine && ready ? Visibility.Visible : Visibility.Collapsed;
+            BtnEditCode.Visibility = mine ? Visibility.Visible : Visibility.Collapsed;
+            BtnLeave.Visibility = joined ? Visibility.Visible : Visibility.Collapsed;
+            BtnDelete.Visibility = mine ? Visibility.Visible : Visibility.Collapsed;
         }
-
-
-        private void AddRow(string label, string value, bool mono = false)
-        {
-            var row = new Grid { Margin = new Thickness(0, 0, 0, 7) };
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(76) });
-            row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-
-            row.Children.Add(new TextBlock
-            {
-                Text = label, FontSize = 11,
-                Foreground = UiBrush.Get("TextMuted"),
-                VerticalAlignment = VerticalAlignment.Center
-            });
-
-            var v = new TextBlock
-            {
-                Text = value, FontSize = 11.5,
-                Foreground = UiBrush.Get("TextPrimary"),
-                VerticalAlignment = VerticalAlignment.Center,
-                TextWrapping = TextWrapping.Wrap
-            };
-            if (mono) { v.FontFamily = new FontFamily("Consolas"); v.FontSize = 13; }
-            Grid.SetColumn(v, 1);
-            row.Children.Add(v);
-
-            DetailPanel.Children.Add(row);
-        }
-
-        // ══════════ 事件 ══════════
 
         private async void Tab_Click(object sender, RoutedEventArgs e)
         {
@@ -1290,10 +964,7 @@ namespace SoulLink.Views
             TabAll.IsChecked = me == TabAll;
             TabFour.IsChecked = me == TabFour;
             TabTwo.IsChecked = me == TabTwo;
-            _selected = null;
-            DetailPanel.Children.Clear();
-            DetailTitle.Text = "房间详情";
-            ActionPanel.Visibility = Visibility.Collapsed;
+            ResetDetail();
             await ReloadAsync();
         }
 
@@ -1301,7 +972,7 @@ namespace SoulLink.Views
         private async void MyDepart_Click(object sender, RoutedEventArgs e)
         {
             // 配置在窗口内点「保存当前账号」时就已经写入，关闭窗口只是退出。
-            var dlg = new MyDepartWindow(_me.UserName) { Owner = Window.GetWindow(this) };
+            var dlg = new MyDepartWindow(SelectedSession) { Owner = Window.GetWindow(this) };
             dlg.ShowDialog();
             await ReloadAsync();
         }
@@ -1318,26 +989,9 @@ namespace SoulLink.Views
         /// </summary>
         private void RefreshDetailFromList()
         {
-            try
-            {
-                if (_selected == null) return;
-
-                var fresh = _rooms.FirstOrDefault(x => x.Id == _selected.Id);
-                if (fresh != null)
-                {
-                    _selected = fresh;
-                    RenderDetail(fresh);
-                }
-                else
-                {
-                    // 房间没了（被别人关了 / 过期销毁）
-                    _selected = null;
-                    DetailPanel.Children.Clear();
-                    DetailTitle.Text = "房间详情";
-                    ActionPanel.Visibility = Visibility.Collapsed;
-                }
-            }
-            catch { }
+            var fresh = _rooms.FirstOrDefault(x => x.Id == _selected?.Id);
+            if (fresh == null) ResetDetail();
+            else RenderDetail(_selected = fresh);
         }
 
         /// <summary>新建房间：选模式 → 填名称 → 填房间码。</summary>
@@ -1467,7 +1121,10 @@ namespace SoulLink.Views
         }
 
         /// <summary>加入房间：输入房间码 + 指定用哪个用户上线。</summary>
-        private async void Join_Click(object sender, RoutedEventArgs e)
+        private async void Join_Click(object sender, RoutedEventArgs e) => await JoinRoomAsync(true);
+        private async void JoinByCode_Click(object sender, RoutedEventArgs e) => await JoinRoomAsync(false);
+
+        private async Task JoinRoomAsync(bool useSelection)
         {
             string code;
             string displayName;
@@ -1475,7 +1132,7 @@ namespace SoulLink.Views
 
             // ★ 始终让用户选账号（自己的房间也一样，因为一台机器可能有 A1/A2/A3）。
             //   区别只在于：自己的房间→房间码预填并锁定；大小号房→可选进哪一间。
-            bool isMyRoom = _selected != null
+            bool isMyRoom = useSelection && _selected != null
                 && string.Equals(_selected.OwnerId, DeviceIdentity.Code, StringComparison.OrdinalIgnoreCase);
 
             string lockCode = "";
@@ -1497,7 +1154,7 @@ namespace SoulLink.Views
                 }
             }
 
-            var dlg = new JoinRoomWindow(_me.UserName, lockCode, offerRooms)
+            var dlg = new JoinRoomWindow(SelectedSession, lockCode, offerRooms)
             {
                 Owner = Window.GetWindow(this)
             };
@@ -1540,9 +1197,7 @@ namespace SoulLink.Views
             }
             else
             {
-                _selected = null;
-                DetailPanel.Children.Clear();
-                ActionPanel.Visibility = Visibility.Collapsed;
+                ResetDetail();
             }
         }
 
@@ -1561,10 +1216,7 @@ namespace SoulLink.Views
                 return;
             }
 
-            _selected = null;
-            DetailPanel.Children.Clear();
-            DetailTitle.Text = "房间详情";
-            ActionPanel.Visibility = Visibility.Collapsed;
+            ResetDetail();
             await ReloadAsync();
         }
 

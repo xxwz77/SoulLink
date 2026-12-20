@@ -3,12 +3,14 @@
     <TargetFramework>net11.0-windows10.0.26100.0</TargetFramework>
     <UseWPF>true</UseWPF>
     <Nullable>enable</Nullable>
-    <Version>1.0.62</Version>
+    <Version>1.0.66</Version>
     <DefineConstants>$(DefineConstants);COOP_DOGFOOD_MODULE</DefineConstants>
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../ExecutorShared/ExecutorFiles.cs" Link="ExecutorFiles.cs" />
+    <Compile Include="../CoopPots/PotSyncPlan.cs" Link="PotSyncPlan.cs" />
+    <Compile Include="../CoopPots/PotRoleImages.cs" Link="PotRoleImages.cs" />
     <Reference Include="SoulLink" HintPath="$(SoulLinkHostAssembly)" Private="false" />
     <Reference Include="SoulLink.CoopDogfood.Native" HintPath="$([System.IO.Path]::GetDirectoryName('$(SoulLinkHostAssembly)'))/SoulLink.CoopDogfood.Native.dll" Private="false" />
     <Compile Include="../../Services/BetterGiGroupLaunchHost.cs" Link="TrackedGroupLaunch.cs" />

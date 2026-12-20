@@ -21,6 +21,8 @@ internal sealed class SoloCheck : IGameWindow
     internal static async Task VerifyAsync()
     {
         VerifyScreens();
+        VerifyRemoteLogin();
+        using (var search = new PotParty(new SoloCheck { prompt = "100000001" })) search.VerifyRoleImages();
         var game = new SoloCheck();
         using var party = new PotParty(game);
         VerifyLoot(party);
@@ -325,6 +327,61 @@ internal sealed class SoloCheck : IGameWindow
         throw new InvalidDataException("移动期间定位超时仍允许继续按键。");
     }
 
+    private sealed class LoginPromptFrame(string message, string button, int center) : IGameFrame
+    {
+        public Mat Capture() => throw new NotSupportedException();
+        public IReadOnlyList<OcrWord> ReadText(Mat bgr, Rect area) => area.Y switch
+        {
+            205 => [new(message, 820, 537, 280, 28)],
+            590 when button == "确认" => [new("确", center - 26, 803, 26, 29), new("认", center + 3, 805, 24, 29)],
+            590 => [new(button, center - 26, 803, 52, 29)],
+            _ => throw new InvalidDataException()
+        };
+    }
+
+    internal static void VerifyRemoteLogin()
+    {
+        const string notice = "连接已断开账号在另一处重复登录";
+        using var screens = new GameScreens();
+        using var frame = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.Black);
+        void Paste(string name, int x, int y)
+        {
+            using var image = GameVision.Load("RecognitionObject", name + ".png");
+            using var roi = new Mat(frame, new Rect(x, y, image.Width, image.Height));
+            image.CopyTo(roi);
+        }
+        void Check(bool detected, bool actionable, string text = notice, string button = "确认", int center = 969)
+        {
+            var game = new LoginPromptFrame(text, button, center);
+            if (screens.ReadRemoteLoginPrompt(game, frame, out var point) != detected ||
+                point != (actionable ? new Point(center, 817) : (Point?)null))
+                throw new InvalidDataException("重复登录提示或确认按钮识别错误。");
+        }
+
+        Paste("btn_white_confirm", 790, 797);
+        Check(false, false); // Must have the dialog frame.
+        Paste("prompt_dialog_left_bottom_star", 505, 870);
+        Check(true, true, "连接已断开 账 号 在 另 一 处 重 复 登 录");
+        Check(true, true, "账号在其他设备登录。");
+        Check(false, false, "连接已断开");
+        Check(false, false, "账号在另一处重复登录");
+        Check(false, false, "连接已断开账号未在另一处重复登录");
+        Check(false, false, "并非账号在其他设备登录。");
+        Check(false, false, "是否" + notice);
+        Check(false, false, notice + "请完成安全验证");
+        Check(true, false, button: "取消");
+        Check(true, false, center: 1060);
+        Paste("btn_white_confirm", 1170, 797);
+        Check(true, false);
+        Paste("btn_black_cancel", 1170, 797);
+        Check(true, false);
+        frame.SetTo(Scalar.Black);
+        Paste("prompt_dialog_left_bottom_star", 505, 870);
+        Check(true, false);
+        Paste("btn_black_confirm", 790, 797);
+        Check(true, true);
+    }
+
     private static void VerifyScreens()
     {
         var game = new SoloCheck { backs = 0, prompt = "" };
@@ -486,8 +543,17 @@ internal sealed class SoloCheck : IGameWindow
         game.prompt = "追踪";
         if (vision.CanTeleport(game, frame)) throw new InvalidDataException("追踪按钮被误认为传送。");
         game.prompt = "传送";
+        if (vision.CanTeleport(game, frame))
+            throw new InvalidDataException("空白区域只凭 OCR 返回值就放行了传送。");
+        // Simulate two visible, non-template glyphs. OCR supplies the actual
+        // text and bounds. An extra glyph on either side must still veto it.
+        foreach (int x in new[] { 1667, 1694 })
+            Cv2.Rectangle(frame, new Rect(x, 998, 17, 20), Scalar.White, -1);
         if (vision.FindTeleportAction(game, frame) != new Point(1690, 1007))
             throw new InvalidDataException("传送文字识别未返回可点击的中心。");
+        Cv2.Rectangle(frame, new Rect(1637, 998, 17, 20), Scalar.White, -1);
+        if (vision.CanTeleport(game, frame))
+            throw new InvalidDataException("包含前缀的操作被误识别为传送。");
         game.prompt = "追踪";
         using var header = new Mat(frame, new Rect(1430, 0, 435, 151));
         using var first = header.Clone();

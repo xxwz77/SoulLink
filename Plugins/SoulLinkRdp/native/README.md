@@ -1,5 +1,11 @@
 # SoulLink RDP 软件 GFX 原生补丁
 
+## 1.0.15 剪贴板重定向
+
+以 1.0.14 位图和 GFX 的各自源树为基线。将补丁涉及的文本统一为 LF，分别用 `git -c core.autocrlf=false apply --check` 核对和 `git -c core.autocrlf=false apply` 应用 `cpu-clipboard.patch`、`gfx-clipboard.patch`。将本目录的 `clipboard.rs`、`clipboard_wire.rs` 同时复制到两份源树的 `src`。沿用各自的工具链与构建选项。运行 `cargo test --locked --offline --release --lib --target x86_64-pc-windows-gnullvm -- --test-threads=1 clipboard`，GFX 在双短线前增加 `--features a3-gpu-tab`。
+
+新宿主按连接启用 CLIPRDR，默认关闭。工作进程在登录前注册一次回调，只有前台接管并收到确认后才能交换 Unicode 文本（最多 1 MiB）和位图（CF_DIB，最多 16 MiB）。释放接管、焦点转移、切换会话后立即撤销授权。旧宿主不注册回调时不协商此通道。测试使用合成内容，不操作系统剪贴板。
+
 ## 1.0.14 图形指令与兼容回退
 
 在下节的 1.0.13 源码基础上，将补丁和涉及的 Rust 文件统一为 LF，依次运行 `git -c core.autocrlf=false apply --check gfx-command-batches.patch` 与 `git -c core.autocrlf=false apply gfx-command-batches.patch`。构建命令沿用 1.0.13，仅重建 GFX 动态库。补丁也包含 CPU 位图丢帧测试，保留原来的 `cpu_auto_tests.rs` 作为应用补丁的基线。

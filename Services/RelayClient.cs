@@ -24,7 +24,7 @@ namespace SoulLink.Services
     ///
     /// 为什么不能在宿主直接 injection：输入队列按会话隔离，跨会话的合成输入不会落到目标桌面。
     /// </summary>
-    public sealed class RelayClient : IDisposable
+    public sealed partial class RelayClient : IDisposable
     {
         private NamedPipeServerStream? _pipe;
         private NamedPipeServerStream? _eventPipe;
@@ -594,7 +594,8 @@ namespace SoulLink.Services
                 return (false, "计划任务代理的进程、账号或登录实例与本次投送不符。");
 
             // 握手：问一下代理的环境
-            var pong = await SendAsync(new { Cmd = "ping" }, 5000).ConfigureAwait(false);
+            var pong = await HandshakeAsync(originalLogin, originalBrokerLogin?.OwnerSid ?? expectedOwner?.Value)
+                .ConfigureAwait(false);
             if (pong != null && pong.Ok)
             {
                 if (!CanDeploy()) return (false, "本机自动投送的账号或方式已变更。");
@@ -629,7 +630,7 @@ namespace SoulLink.Services
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
                 RemoteMaskSupported = pong.RemoteMaskSupported && deploymentNonce is { Length: 32 };
                 SupportsStillCapture = pong.StillCapture;
-                _supportsRecordingJobs = pong.RecordingJobs;
+                AcceptRecordingCapabilities(pong);
                 _commandHandshakeComplete = true;
                 return (true, "代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
@@ -667,7 +668,7 @@ namespace SoulLink.Services
             LogBus.Ok("手动代理已连接", "会话 " + SessionId + " · 管道 " + PipeName);
 
             // 握手确认身份
-            var pong = await SendAsync(new { Cmd = "ping" }, 5000).ConfigureAwait(false);
+            var pong = await HandshakeAsync(original?.LogonTime, original?.OwnerSid).ConfigureAwait(false);
             if (pong != null && pong.Ok)
             {
                 if (pong.SessionId != SessionId || original == null ||
@@ -680,7 +681,7 @@ namespace SoulLink.Services
                 ScreenHeight = pong.ScreenHeight;
                 BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
-                _supportsRecordingJobs = pong.RecordingJobs;
+                AcceptRecordingCapabilities(pong);
                 _commandHandshakeComplete = true;
                 return (true, "手动代理就绪 · " + AgentInfo + " · 屏幕 " + ScreenWidth + "x" + ScreenHeight);
             }
@@ -924,6 +925,11 @@ namespace SoulLink.Services
         {
             public int Count { get; set; }
             public bool RecordingJobs { get; set; }
+            public bool RecordingV2 { get; set; }
+            public bool RecordingNotOwned { get; set; }
+            [System.Text.Json.Serialization.JsonInclude]
+            internal Guid RecordingKey { get; set; }
+            public Relay.RecordingSnapshot? Recording { get; set; }
             public Guid RecordingId { get; set; }
             public bool RecordingPending { get; set; }
             public bool Ok { get; set; }
@@ -1215,7 +1221,14 @@ namespace SoulLink.Services
 
         /// <summary>开始/更新录制参数。</summary>
         public Task<RelayResponse?> RecordStartAsync(int fps, int quality, int keepSeconds)
-            => SendAsync(new { Cmd = "record", Button = "start", Count = fps, X = quality, Delta = keepSeconds }, 6000);
+        {
+            var account = AccountId;
+            return RecordStartAsync(fps, quality, keepSeconds, () => RecordingAllowed(account, null));
+        }
+
+        internal Task<RelayResponse?> RecordStartAsync(int fps, int quality, int keepSeconds, Func<bool> authorized)
+            => SendAsync(new { Cmd = "record", Button = "start", Count = fps, X = quality, Delta = keepSeconds },
+                6000, CancellationToken.None, authorized);
 
         /// <summary>把编码参数发给本代理；只改代理内快照，不启动/停止视频生命周期。</summary>
         public Task<RelayResponse?> UpdateVideoParametersAsync()
@@ -1363,6 +1376,7 @@ namespace SoulLink.Services
 
         public static int PushCaptureModeToConnectedAgents(int mode)
         {
+            PrimarySessionRemote.UpdateCaptureMode(mode);
             int count = 0;
             try
             {
@@ -1399,8 +1413,10 @@ namespace SoulLink.Services
         }
 
         /// <summary>停止录制。</summary>
-        public Task<RelayResponse?> RecordStopAsync()
-            => SendAsync(new { Cmd = "record", Button = "stop" }, 4000);
+        public Task<RelayResponse?> RecordStopAsync() => RecordStopAsync(null);
+
+        internal Task<RelayResponse?> RecordStopAsync(Func<bool>? authorized)
+            => SendAsync(new { Cmd = "record", Button = "stop" }, 4000, CancellationToken.None, authorized);
 
         /// <summary>查询录制状态（帧数、字节数、尺寸）。</summary>
         public Task<RelayResponse?> RecordStatusAsync()
@@ -1537,17 +1553,17 @@ namespace SoulLink.Services
             var lifetime = _cts;
             if (_disposed || !IsConnected || lifetime == null) return null;
             var account = AccountId;
-            long logon = DeliverySessionLogon;
             bool SameConnection() => !_disposed && IsConnected && !RetiringForEngineUpdate &&
                 ReferenceEquals(_cts, lifetime) && ReferenceEquals(FindBySession(SessionId), this) && AccountId == account;
-            bool Allowed() => SameConnection() && IsDeliveryCommandAvailable() && logon > 0 &&
-                WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime == logon && QuickActionPlan.IsAuthorized(authorized);
+            bool Allowed() => SameConnection() && RecordingAllowed(account, authorized);
             try
             {
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct, lifetime.Token);
-                int before = Math.Clamp(beforeSeconds, 1, 600), after = Math.Clamp(afterSeconds, 0, 600);
-                deadline.CancelAfter(TimeSpan.FromSeconds(after + 70));
-                return await RequestRecordingAsync(userTag ?? "", trigger ?? "", before, after, SessionId,
+                string error = RecordingWindowError(beforeSeconds, afterSeconds,
+                    Math.Clamp(App.Config.Settings.RecordKeepSeconds, 5, 600), _supportsRecordingJobs);
+                if (error.Length != 0) return new() { Message = error };
+                deadline.CancelAfter(TimeSpan.FromSeconds(afterSeconds + 70));
+                return await RequestRecordingAsync(userTag ?? "", trigger ?? "", beforeSeconds, afterSeconds, SessionId,
                     _supportsRecordingJobs, SendAsync, SameConnection, Allowed, deadline.Token).ConfigureAwait(false);
             }
             catch (Exception ex) when (ex is ObjectDisposedException or ChannelClosedException or OperationCanceledException)
@@ -1584,7 +1600,13 @@ namespace SoulLink.Services
                     ct.ThrowIfCancellationRequested();
                     if (!sameConnection() || reply?.AuthorizationDenied == true) return changed;
                     if (reply == null) return new() { Message = "未收到录像任务回执" };
-                    if (!reply.Ok) { pending = false; return reply; }
+                    if (!reply.Ok)
+                    {
+                        if (reply.RecordingId != Guid.Empty && (reply.RecordingId != id || reply.SessionId != sid))
+                            return new() { Message = "录像任务回执与请求不符" };
+                        pending = false;
+                        return allowed() ? reply : changed;
+                    }
                     if (reply.RecordingId != id || reply.SessionId != sid)
                         return new() { Message = "录像任务回执与请求不符" };
                     if (!reply.RecordingPending)
@@ -1599,7 +1621,7 @@ namespace SoulLink.Services
                     if (delay > 0) await Task.Delay(delay, ct).ConfigureAwait(false);
                     bool commit = !exporting && Environment.TickCount64 - started >= after * 1000L;
                     reply = await send(new { Cmd = "saveStatusV1", RecordingId = id, ExportRecording = commit },
-                        4000, ct, commit ? allowed : sameConnection).ConfigureAwait(false);
+                        4000, ct, allowed).ConfigureAwait(false);
                     exporting |= commit;
                 }
             }
@@ -1710,14 +1732,24 @@ namespace SoulLink.Services
             if (!_guarded && BrokerBacked && AgentPid > 0 && !RetiringForEngineUpdate)
             {
                 int pid = AgentPid, session = SessionId;
-                _ = System.Threading.Tasks.Task.Run(() =>
+                _ = System.Threading.Tasks.Task.Run(async () =>
                 {
                     string traceCode;
                     try
                     {
-                        var resp = BrokerProtocol.SendAsync(
+                        // Legacy brokers kill their registered agent immediately on "stop".
+                        // Let EOF close and flush this connection's recording off the UI thread.
+                        if (RecordingShutdownPending)
+                        {
+                            await Task.Delay(3500).ConfigureAwait(false);
+                            using var original = Process.GetProcessById(pid);
+                            if (original.HasExited || original.SessionId != session ||
+                                original.StartTime.ToUniversalTime() != _agentStartedUtc ||
+                                WtsSessionQuery.ReadIdentity(session)?.LogonTime != _agentSessionLogon) return;
+                        }
+                        var resp = await BrokerProtocol.SendAsync(
                             new BrokerProtocol.Request { Command = "stop", Pid = pid, SessionId = session }, 2000)
-                            .GetAwaiter().GetResult();
+                            .ConfigureAwait(false);
                         traceCode = resp == null ? "null" : (resp.Code + " " + resp.Message);
                     }
                     catch (Exception tex) { traceCode = "异常：" + tex.Message; }

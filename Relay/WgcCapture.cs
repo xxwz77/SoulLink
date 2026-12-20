@@ -51,7 +51,8 @@ namespace SoulLink.Relay
             }
         }
         private volatile bool _disposed;
-        public long FrameSequence => _frames.Sequence;
+        // 编码线程只比较已拷入私有纹理的帧。FrameArrived 可在取到共享句柄后立即发布下一帧。
+        public long FrameSequence => Volatile.Read(ref _textureRevision);
         private long _lastBlackFrameLog;
 
         /// <summary>
@@ -459,7 +460,7 @@ namespace SoulLink.Relay
 
                 // ★ E：warmup 门——仅会话首 30 帧丢弃全黑过渡帧（DWM 起始黑过渡）；
                 //   稳态放行真实暗内容（不误杀加载/暗场），只计数 + 节流日志。
-                if (FrameSequence < 30 && IsMostlyBlack(bgra, width, height))
+                if (_frames.Sequence < 30 && IsMostlyBlack(bgra, width, height))
                 {
                     _droppedBlackFrames++;
                     long now = Environment.TickCount64;

@@ -307,7 +307,7 @@ internal sealed partial class CoopPresenceAccess
                     slot.HasPendingPresenceGuestRelease || slot.PresenceRide?.Lease == online.Lease ||
                     _pushedAssignments.TryGetValue(configured.Seat, out var assigned) && assigned.LeaseId == online.Lease)
                     return;
-                if (!await LeaveIdleForRoleWindowAsync(slot.Selection, profile, online.CommandId, online.Lease, Current, ct)
+                if (!await LeaveIdleAsync(slot.Selection, profile, online.CommandId, online.Lease, Guid.NewGuid(), Current, ct)
                     .ConfigureAwait(false)) return;
             }
             else if (slot?.HasPendingPresenceGuestRelease == true) return;
@@ -340,24 +340,5 @@ internal sealed partial class CoopPresenceAccess
             ApplicationLog.Write("app", $"feature=coop_main_role_window seat={configured.Seat:N} result=unconfirmed error={ex.GetType().Name}");
         }
         finally { roleGate.Release(); }
-    }
-
-    private async Task<bool> LeaveIdleForRoleWindowAsync(CoopSelection selection, Profile profile, Guid command, Guid lease,
-        Func<bool> current, CancellationToken ct)
-    {
-        if (lease == Guid.Empty) return false;
-        var gate = WriteGate(selection);
-        if (!await gate.WaitAsync(0, ct).ConfigureAwait(false)) return false;
-        try
-        {
-            if (!current() || ReadSlot(selection) is not { Canceled: false, Online: { Status: CoopWriteOutcome.Confirmed } online } ||
-                online.CommandId != command || online.Lease != lease) return false;
-            using var reply = await SendAsync(profile, "idle-offline", Guid.NewGuid(), lease, ct, effectiveRole: selection.Role)
-                .ConfigureAwait(false);
-            if (!reply.IsSuccessStatusCode && reply.StatusCode is not (System.Net.HttpStatusCode.Conflict or System.Net.HttpStatusCode.Gone))
-                return false;
-            return await Host.ReconcileOnlineAsync(selection, command, current, ct).ConfigureAwait(false) == CoopWriteOutcome.Rejected;
-        }
-        finally { gate.Release(); }
     }
 }

@@ -106,7 +106,7 @@ internal sealed class LanAgentLogFeed(LanAgentConfiguration config, LanAgentConn
                 }
             }
             if (attempts > 0 && !failed)
-                _status.Set(progress ? "正在向 A 端同步 BGI 日志。" : "BGI 日志保持同步，等待新增内容。");
+                _status.Set(progress ? "正在向控制端同步 BGI 日志。" : "BGI 日志保持同步，等待新增内容。");
             await Task.Delay(progress ? 250 : 1000, ct).ConfigureAwait(false);
         }
     }
@@ -170,7 +170,7 @@ internal sealed class LanAgentLogFeed(LanAgentConfiguration config, LanAgentConn
             NewGeneration();
             offset = feed.RemoteOffset ??= await connection.GetCursorAsync(file.Name, feed.Saved.Source, ct).ConfigureAwait(false);
         }
-        if (offset < 0 || offset > length) throw new InvalidDataException("A 端返回的日志游标超出文件范围。");
+        if (offset < 0 || offset > length) throw new InvalidDataException("控制端返回的日志游标超出文件范围。");
         if (offset == length) return false;
 
         input.Position = offset;
@@ -185,7 +185,7 @@ internal sealed class LanAgentLogFeed(LanAgentConfiguration config, LanAgentConn
         int utcOffsetMinutes = (int)TimeZoneInfo.Local.GetUtcOffset(file.Day.AddHours(12)).TotalMinutes;
         long acknowledged = await connection.UploadAsync(file.Name, feed.Saved.Source, offset, utcOffsetMinutes, _buffer, count, ct)
             .ConfigureAwait(false);
-        if (acknowledged != end) throw new InvalidDataException("A 端确认的日志游标与本次上传不一致。");
+        if (acknowledged != end) throw new InvalidDataException("控制端确认的日志游标与本次上传不一致。");
         feed.RemoteOffset = acknowledged;
         return true;
 

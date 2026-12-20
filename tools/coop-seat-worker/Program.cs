@@ -73,6 +73,7 @@ internal static class Program
             return SoulRoute.ConvertFile(source, destination);
         if (args is ["--verify-navigation"])
         {
+            await SeatNavigation.VerifyPotRecoveryAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "routes"));
             GroundRoutePlanner.Verify();
             Cv2.SetNumThreads(2);
             SeatNavigation.Verify(null);
@@ -94,6 +95,7 @@ internal static class Program
                     throw new InvalidDataException("独立和旧版占位派单格式未正确区分。");
                 await GuestScript.VerifyAsync(AppContext.BaseDirectory);
                 await SoloCheck.VerifyAsync();
+                await SeatNavigation.VerifyPotRecoveryAsync(Path.Combine(AppContext.BaseDirectory, "Assets", "routes"));
                 GroundRoutePlanner.Verify();
                 SeatNavigation.Verify(args.Length == 2 ? args[1] : null);
                 return 0;
@@ -247,6 +249,8 @@ internal static class Program
         NavigationFailure { Message: "木架落点画面不可用，未确认上架" } => "rack-frame",
         NavigationFailure failure when failure.Message.StartsWith("移动无进展，两次", StringComparison.Ordinal) => "solo-blocked",
         NavigationFailure failure when failure.Message.StartsWith("移动无进展", StringComparison.Ordinal) => "motion-blocked",
+        NavigationFailure { Message: "大角度转向后未能确认镜头方向，已停止后续动作" } => "camera-stall",
+        NavigationFailure { Message: "重新定位后无法安全接回当前路段。" } => "pot-rejoin",
         NavigationFailure failure when failure.Message.StartsWith("镜头", StringComparison.Ordinal) => "camera-stall",
         NavigationFailure => "navigation",
         _ => ExecutionDiagnostics.ErrorCode(error)
@@ -476,6 +480,7 @@ internal static class Program
         }
         using var nav = new SeatNavigation(root, game, ct)
             { Diagnostic = diagnostic, Shots = shots, FileMap = filePack, PreflightMap = preparedMap.Take() };
+        nav.FullPotSync = job.Rotation;
         try
         {
             using var party = new PotParty(game);
@@ -580,12 +585,16 @@ internal static class Program
             if (!job.Solo)
             {
                 await PrepareAsync("联机盗罐", true);
+                stage("核对盗罐账号 · ");
+                diagnostic("pots-account");
+                await party.VerifyRoundAccountAsync(job.Self, ct);
                 if (job.Rotation)
-                {
-                    stage("核对盗罐账号 · ");
-                    diagnostic("pots-account");
-                    await party.VerifyRoundAccountAsync(job.Self, ct);
                     await party.PreparePartyAsync(job.TeamName, job.Avatar, PartyProgress, ct);
+                else
+                {
+                    // A local preset is explicit, even if the current party already has the requested avatar.
+                    await party.PreparePartyAsync(job.TeamName, "", PartyProgress, ct);
+                    await party.SelectActiveAvatarAsync(job.Avatar, PartyProgress, ct);
                 }
                 stage("单人世界前往 99 · ");
                 report("99 · 单人世界前往明蕴镇神像");
@@ -598,8 +607,9 @@ internal static class Program
                 await meet("ready");
                 stage("核对目标房主与队伍 · ");
                 diagnostic("pots-party");
-                await party.AssembleAsync(job.Self, job.Host, job.Members, ct);
-                if (job.Rotation) await party.SelectActiveAvatarAsync(job.Avatar, PartyProgress, ct);
+                await party.AssembleAsync(job.Self, job.Host, job.Members, ct, job.PotRoleImages);
+                // In a full party the only local slot is already active. Verify it before releasing the group.
+                await party.SelectActiveAvatarAsync(job.Avatar, PartyProgress, ct);
                 game.SuspendCapture();
                 await meet("party");
                 diagnostic("pots-party-ready");
@@ -641,15 +651,20 @@ internal static class Program
                         report($"{route} · 获得 {name} · {color}");
                         shots?.MarkLoot($"got-{name}-{stars}");
                     });
-                try { await nav.RunAsync(paths[i], job.Solo && job.MavuikaTravel); }
-                catch (InvalidOperationException) when (job.Solo && game.RevivedNearby && !ct.IsCancellationRequested)
+                nav.PotRestartProgress = message =>
                 {
+                    stage(route + " · " + message + " · ");
+                    report(route + " · " + message);
+                };
+                nav.VerifyPotRestart = async token =>
+                {
+                    await party.VerifyPotRestartAsync(job.Solo, job.Self, token);
+                    if (!job.Solo || !game.RevivedNearby) return;
                     game.RevivedNearby = false;
-                    nav.Avatar = await party.DeployedAvatarAsync(ct);
-                    report(route + " · 已就近复苏，重试当前路线");
-                    diagnostic("route-" + route);
-                    await nav.RunAsync(paths[i], job.Solo && job.MavuikaTravel);
-                }
+                    nav.Avatar = await party.DeployedAvatarAsync(token);
+                    report(route + " · 已就近复苏，继续当前路线");
+                };
+                await nav.RunAsync(paths[i], job.Solo && job.MavuikaTravel);
                 ct.ThrowIfCancellationRequested();
                 diagnostic("route-end-" + route);
                 if (job.Solo) report(route + " · 已完成");

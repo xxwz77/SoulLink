@@ -27,18 +27,6 @@ namespace SoulLink.Services
         /// <summary>BGI 主程序进程名。</summary>
         public const string BgiProcessName = "BetterGI";
 
-        // ══════════ 进度回报 ══════════
-
-        public sealed class Progress
-        {
-            /// <summary>当前在做什么（显示给用户）。</summary>
-            public string Text = "";
-            /// <summary>0-100，-1 表示不确定。</summary>
-            public int Percent = -1;
-            /// <summary>true = 这行要写进日志区；false = 只更新状态/进度条。</summary>
-            public bool IsLog;
-        }
-
         // ══════════ 主流程 ══════════
 
         public sealed class UpdateResult
@@ -77,19 +65,24 @@ namespace SoulLink.Services
         ///   ③ 再次检查目标已退出，复制到各 BGI 目录
         ///   ④ 清理临时目录
         /// </summary>
-        public static Task<List<UpdateResult>> UpdateBatchAsync(
+        public static async Task<List<UpdateResult>> UpdateBatchAsync(
             List<Target> targets, string archivePath, bool backupUser,
             Action<string> log,
             IProgress<Progress>? progress = null,
             CancellationToken ct = default,
             bool requireClosedBgi = false)
-            => UpdateBatchAsync(targets, archivePath, backupUser, log,
-                requireBetterGiExe: requireClosedBgi, closeProcesses: !requireClosedBgi, progress, ct);
+        {
+            var batch = new BatchProgress(progress, online: false);
+            var results = await UpdateBatchAsync(targets, archivePath, backupUser, log,
+                requireBetterGiExe: requireClosedBgi, closeProcesses: !requireClosedBgi, batch, ct).ConfigureAwait(false);
+            progress?.Report(batch.Result(results.Count(r => r.Ok), targets.Count, ct.IsCancellationRequested));
+            return results;
+        }
 
         internal static async Task<List<UpdateResult>> UpdateBatchAsync(
             List<Target> targets, string archivePath, bool backupUser,
             Action<string> log, bool requireBetterGiExe, bool closeProcesses,
-            IProgress<Progress>? progress = null, CancellationToken ct = default, string? attempt = null)
+            BatchProgress progress, CancellationToken ct = default, string? attempt = null)
         {
             var results = new Dictionary<string, UpdateResult>();
             foreach (var t in targets)
@@ -107,7 +100,7 @@ namespace SoulLink.Services
             var installations = new ConcurrentDictionary<Target, UpdateInstallation>();
             bool hasAfterUpdateAction = targets.Any(t => t.AfterUpdate.StartsTask);
             var totalSw = Stopwatch.StartNew();
-            async Task<string> StagePackageAsync()
+            async Task<(int count, string root)> StagePackageAsync()
             {
                 var timer = Stopwatch.StartNew();
                 Log("正在解压更新包…");
@@ -119,9 +112,10 @@ namespace SoulLink.Services
                 if ((requireBetterGiExe || hasAfterUpdateAction) && !File.Exists(Path.Combine(root, "BetterGI.exe")))
                     throw new InvalidDataException("便携包中未找到 BetterGI.exe，无法应用更新。");
                 Log("│ 解压耗时 " + Sec(timer) + " 秒，共 " + fileCount + " 个文件");
-                return root;
+                return (fileCount, root);
             }
 
+            progress.Waiting();
             await DesktopUpdateGate.Instance.WaitAsync(ct).ConfigureAwait(false);
             try
             {
@@ -129,14 +123,13 @@ namespace SoulLink.Services
                 if (!File.Exists(archivePath))
                     throw new InvalidOperationException("找不到更新包：" + archivePath);
 
-                progress?.Report(new Progress { Text = "准备中…", IsLog = false });
-
                 // Validate the staged package before interrupting any running instance.
-                string contentRoot = await StagePackageAsync().ConfigureAwait(false);
+                var (fileCount, contentRoot) = await StagePackageAsync().ConfigureAwait(false);
                 ct.ThrowIfCancellationRequested();
                 var captured = new Dictionary<string, UpdateTask>(StringComparer.OrdinalIgnoreCase);
                 var sw = Stopwatch.StartNew();
                 Log("═══ ① 准备各账号的 BGI 更新 ═══");
+                progress.Preparing(closeProcesses || hasAfterUpdateAction);
                 static string UpdateDirectory(Target t) => Path.GetDirectoryName(BgiPathResolver.Normalize(t.BgiExePath)) ?? "";
                 var duplicatePaths = targets.GroupBy(UpdateDirectory, StringComparer.OrdinalIgnoreCase)
                     .Where(g => g.Key.Length != 0 && g.Skip(1).Any()).Select(g => g.Key).ToHashSet(StringComparer.OrdinalIgnoreCase);
@@ -171,6 +164,7 @@ namespace SoulLink.Services
                 {
                     Log("");
                     Log("═══ ② 备份 User 目录 ═══");
+                    progress.BackingUp();
                     sw.Restart();
 
                     await Task.WhenAll(readyTargets.Select(async t =>
@@ -215,7 +209,7 @@ namespace SoulLink.Services
                 Log("═══ ③ 复制到各 BGI 目录（并行）═══");
                 sw.Restart();
 
-                int done = 0;
+                progress.StartCopy(fileCount, readyTargets.Count, backupUser);
 
                 await Task.WhenAll(readyTargets.Select(async t =>
                 {
@@ -227,14 +221,16 @@ namespace SoulLink.Services
                     int n;
                     try
                     {
-                        n = await Task.Run(() =>
+                        n = await Task.Run(async () =>
                         {
+                            if (closeProcesses || t.AfterUpdate.StartsTask)
+                                await CloseUpdateAssistantAsync(t, installation, Log, settle: true, ct).ConfigureAwait(false);
                             EnsureInstallationClosed(t, installation, Log, ct);
                             t.BeginCommit?.Invoke();
                             var copyToken = t.BeginCommit == null ? ct : CancellationToken.None;
                             return CopyDirOverwrite(contentRoot, installation.Directory, copyToken,
                                 () => EnsureInstallationClosed(t, installation, Log, copyToken),
-                                text => Log("│ [" + t.UserName + "] " + text));
+                                text => Log("│ [" + t.UserName + "] " + text), progress.FileWritten);
                         }, ct).ConfigureAwait(false);
                     }
                     catch (Exception ex) when (ex is not OperationCanceledException)
@@ -252,17 +248,12 @@ namespace SoulLink.Services
                     r.Message = t.UserName + " 更新成功（" + n + " 个文件）"
                               + (ver.Length > 0 ? "，当前版本 " + ver : "");
                     Log("│ [" + t.UserName + "] ✓ " + r.Message);
-
-                    int d = Interlocked.Increment(ref done);
-                    progress?.Report(new Progress
-                    {
-                        Text = "已复制 " + d + "/" + readyTargets.Count,
-                        Percent = (int)(d * 100.0 / readyTargets.Count)
-                    });
                 })).ConfigureAwait(false);
 
                 Log("│ ③ 耗时 " + Sec(sw) + " 秒");
                 ct.ThrowIfCancellationRequested();
+                if (readyTargets.Any(t => R(t.UserName).Ok && captured.ContainsKey(t.UserName)))
+                    progress.Restarting();
                 await Task.WhenAll(readyTargets.Select(async t =>
                 {
                     if (!R(t.UserName).Ok || !captured.TryGetValue(t.UserName, out var task)) return;
@@ -278,7 +269,8 @@ namespace SoulLink.Services
                 })).ConfigureAwait(false);
                 totalSw.Stop();
                 Log("");
-                Log("═══ 全部完成，总耗时 " + Sec(totalSw) + " 秒 ═══");
+                Log("═══ 更新结束，总耗时 " + Sec(totalSw) + " 秒 ═══");
+                if (results.Values.Any(r => r.Ok)) progress.CleaningUp();
             }
             catch (OperationCanceledException)
             {
@@ -347,7 +339,7 @@ namespace SoulLink.Services
         /// </summary>
         private static async Task<(int count, string contentRoot)> ExtractToTempAsync(
             string archivePath, string tempDir,
-            Action<string> log, IProgress<Progress>? progress, CancellationToken ct)
+            Action<string> log, BatchProgress progress, CancellationToken ct)
         {
             string sevenZa = Find7za();
             if (sevenZa.Length == 0)
@@ -358,13 +350,13 @@ namespace SoulLink.Services
             Directory.CreateDirectory(rawDir);
 
             log("│ 解压中…");
-            progress?.Report(new Progress { Text = "解压中…", Percent = -1 });
+            progress.Extracting(0);
 
             var psi = new System.Diagnostics.ProcessStartInfo
             {
                 FileName = sevenZa,
                 UseShellExecute = false,
-                RedirectStandardOutput = false,
+                RedirectStandardOutput = true,
                 RedirectStandardError = false,
                 CreateNoWindow = true
             };
@@ -372,51 +364,36 @@ namespace SoulLink.Services
             psi.ArgumentList.Add(archivePath);
             psi.ArgumentList.Add("-o" + rawDir);
             psi.ArgumentList.Add("-y");
-            psi.ArgumentList.Add("-bd");
             psi.ArgumentList.Add("-bso0");
-            psi.ArgumentList.Add("-bsp0");
+            psi.ArgumentList.Add("-bsp1");
             psi.ArgumentList.Add("-bb0");
 
             using var proc = System.Diagnostics.Process.Start(psi);
             if (proc == null) throw new InvalidOperationException("无法启动 7za.exe");
 
-            // ★ 7za 本身不输出进度（-bsp0），改为自己数文件：
-            //   每 300ms 数一次已解压的文件数，既报进度条也写日志。
-            int lastLogged = 0;
-            int lastPercent = -1;
-
-            while (!proc.HasExited)
+            try
             {
-                if (ct.IsCancellationRequested)
+                int last = 0;
+                while (await proc.StandardOutput.ReadLineAsync(ct).ConfigureAwait(false) is { } line)
                 {
-                    try { proc.Kill(true); } catch { }
-                    ct.ThrowIfCancellationRequested();
-                }
-
-                // ★ 每 500ms 数一次（太频繁会拖慢解压本身）
-                try
-                {
-                    int now = 0;
-                    foreach (var _ in Directory.EnumerateFiles(rawDir, "*", SearchOption.AllDirectories))
-                        now++;
-
-                    // 进度条
-                    progress?.Report(new Progress
+                    if (ReadExtractionPercent(line) is int percent && percent > last)
                     {
-                        Text = "解压中…已解压 " + now + " 个文件",
-                        Percent = -1
-                    });
-
-                    // 日志：每多 500 个报一次
-                    if (now - lastLogged >= 500)
-                    {
-                        lastLogged = now;
-                        log("│ 解压中… " + now + " 个");
+                        last = percent;
+                        progress.Extracting(percent);
                     }
                 }
-                catch { }
-
-                await Task.Delay(500, ct).ConfigureAwait(false);
+                await proc.WaitForExitAsync(ct).ConfigureAwait(false);
+            }
+            catch
+            {
+                // 只终止本次创建的解压进程，退出后再由外层清理临时目录。
+                if (!proc.HasExited)
+                {
+                    try { proc.Kill(); }
+                    catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) && proc.HasExited) { }
+                }
+                await proc.WaitForExitAsync().ConfigureAwait(false);
+                throw;
             }
 
             if (proc.ExitCode != 0)
@@ -443,13 +420,6 @@ namespace SoulLink.Services
 
             if (count == 0)
                 throw new InvalidOperationException("解压后没有文件，包可能不对");
-
-            progress?.Report(new Progress
-            {
-                Text = "解压完成，共 " + count + " 个文件",
-                Percent = 100,
-                IsLog = true
-            });
 
             return (count, contentRoot);
         }
@@ -510,7 +480,7 @@ namespace SoulLink.Services
 
         /// <summary>把源目录内容覆盖复制到目标目录（保持结构）。返回复制数。</summary>
         private static int CopyDirOverwrite(string src, string dst, CancellationToken ct,
-            Action recheck, Action<string> log)
+            Action recheck, Action<string> log, Action fileWritten)
         {
             int n = 0;
             var stack = new Stack<(string s, string d)>();
@@ -555,6 +525,7 @@ namespace SoulLink.Services
                         catch (UnauthorizedAccessException) { log("无法清理覆盖临时文件：" + relative); }
                     }
                     n++;
+                    fileWritten();
                 }
 
                 foreach (var sub in Directory.GetDirectories(s))

@@ -35,6 +35,9 @@ internal static class DesktopModuleEntries
             ["左侧栏 → 更新 → BGI JS 仓库"]),
         [DesktopLocalSessions.HolderModuleId] = new(DesktopModuleDestination.Repository, null,
             ["左侧栏 → 茶包小号启动器 → 配对房间、选择本机账号并保存动作"], OpensSettingsDirectly: true),
+        [DesktopPlugins.GameArchiveId] = new(DesktopModuleDestination.Repository,
+            "按会话与 UID 分开管理角色、装备、祈愿和材料。可选择背包数据来源。",
+            ["更多工具 → 游戏档案 → 选择会话与 UID", "背包管理 → 扫描档案 → 游戏档案"], OpensSettingsDirectly: true),
         [DesktopPlugins.BgiTaskEditId] = new(DesktopModuleDestination.Repository, null,
             ["左侧栏 → BGI 任务编辑 → 选择账号 → 一条龙、配置组或拾取名单", "网页 → BGI 任务编辑"],
             OpensSettingsDirectly: true),
@@ -78,6 +81,8 @@ internal static class DesktopModuleEntries
     internal static bool OpensSettingsDirectly(DesktopPluginInfo plugin) => !plugin.IsCommunity
         && (Integrated.GetValueOrDefault(plugin.Id)?.OpensSettingsDirectly ?? plugin.Category == "communications");
 
+    internal static bool IsMoreToolsModule(string id) => id is DesktopPlugins.GameArchiveId or "route-studio";
+
     internal static bool UsesRepositoryCard(string id) => id is BgiTrust.ModuleId or "rdp-explorer" or "bgi-anomaly" or ExperimentalModule.FreeRdpId;
 
     internal static bool CanNavigate(DesktopPluginInfo plugin)
@@ -87,7 +92,12 @@ internal static class DesktopModuleEntries
     {
         var entry = plugin.IsCommunity ? null : Integrated.GetValueOrDefault(plugin.Id);
         string purpose = entry?.Purpose ?? plugin.Description ?? "模块未提供用途说明。";
-        string[] routes = entry?.Locations is { Length: > 0 } fixedLocations ? fixedLocations
+        var group = DesktopPlugins.GroupFor(plugin.Id);
+        string root = IsMoreToolsModule(group?.Id ?? plugin.Id) ? "更多工具" : "左侧栏";
+        string[] routes = group != null
+            ? [group.Id == plugin.Id ? $"{root} → {group.Name}" : $"{root} → {group.Name} → {plugin.Name}"]
+            : entry?.Locations is { Length: > 0 } fixedLocations ? fixedLocations
+            : IsMoreToolsModule(plugin.Id) ? [$"更多工具 → {plugin.Name}"]
             : [UsesRepositoryCard(plugin.Id) ? RepositoryLocation(plugin)
                 : PlacementLabel(DesktopPlugins.ConfiguredEntranceSlot(plugin.Id)) ?? RepositoryLocation(plugin)];
         if (ModuleLayoutSettings.PinnedIds().Contains(plugin.Id, StringComparer.Ordinal) &&

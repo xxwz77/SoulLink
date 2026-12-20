@@ -14,16 +14,22 @@ internal sealed class GameScreens : IDisposable
     {
         if (name == "MapCloseButtonWhite" && area.X == GameTemplates.MapClose.X)
             return _map.Find(frame, "MapCloseButtonWhite.png", GameTemplates.MapClose, minimum: 0.85) != null;
+        return GameVision.Match(frame, Image(name), area, threshold) is not null;
+    }
+
+    private Mat Image(string name)
+    {
         if (!_images.TryGetValue(name, out var image))
             _images[name] = image = GameVision.Load("RecognitionObject", name + ".png");
-        return GameVision.Match(frame, image, area, threshold) is not null;
+        return image;
     }
 
     private static readonly Regex RemoteLoginMessage = new(
         @"(?:账号|帐号|账户|您|你)(?:已经|已)?(?:在(?:其他|其它|另一台)(?:设备|终端|客户端|电脑|手机|地点|地方)上?|在别处|在异地|异地)(?:已经|已)?登[录陆入](?:了)?(?=$|[，。！,.!（(]|请|被迫|已下线)",
         RegexOptions.CultureInvariant);
     private static readonly string[] RemoteLoginExclusions =
-        ["未登录", "没有登录", "登录失败", "尝试登录", "疑似", "可能", "是否", "如果", "如若", "避免", "请勿", "验证码", "安全验证", "完成验证", "扫码", "输入密码", "资源更新"];
+        ["未登录", "没有登录", "登录失败", "尝试登录", "并非", "不是", "未发生", "没有发生", "未发现",
+         "疑似", "可能", "是否", "如果", "如若", "避免", "请勿", "验证码", "安全验证", "完成验证", "扫码", "输入密码", "资源更新"];
 
     internal bool ReadRemoteLoginPrompt(IGameFrame game, Mat frame, out Point? confirmation)
     {
@@ -31,7 +37,10 @@ internal sealed class GameScreens : IDisposable
         if (!Has(frame, "prompt_dialog_left_bottom_star", new Rect(0, 540, 960, 540), 0.84))
             return false;
         string message = CompactText(game.ReadText(frame, new Rect(430, 205, 1060, 385)));
-        if (!RemoteLoginMessage.IsMatch(message) || RemoteLoginExclusions.Any(message.Contains)) return false;
+        // The disconnect dialog has a distinct title and body. Do not accept a bare disconnect
+        // or an unrelated warning that mentions duplicate logins.
+        if (RemoteLoginExclusions.Any(message.Contains) ||
+            (message != "连接已断开账号在另一处重复登录" && !RemoteLoginMessage.IsMatch(message))) return false;
 
         var buttons = new Rect(460, 590, 1000, 335);
         if (Has(frame, "btn_white_cancel", buttons) || Has(frame, "btn_black_cancel", buttons)) return true;
@@ -44,10 +53,38 @@ internal sealed class GameScreens : IDisposable
         if (Math.Abs(x - 960) > 45 || y is < 610 or > 895 ||
             words.Any(word => Math.Abs(word.Y - words[0].Y) > 12)) return true;
 
-        var confirmArea = new Rect(x - 150, y - 42, 300, 84);
-        if (Has(frame, "btn_white_confirm", confirmArea) || Has(frame, "btn_black_confirm", confirmArea))
-            confirmation = new Point(x, y);
+        var label = new Point(x, y);
+        if (HasSingleConfirmation(frame, buttons, label)) confirmation = label;
         return true;
+    }
+
+    private bool HasSingleConfirmation(Mat frame, Rect buttons, Point label)
+    {
+        // The 42px glyph can be centred 158px left of the label. Search the full footer,
+        // then bind its only complete confirmation glyph to the centred line of text.
+        using var footer = new Mat(frame, buttons);
+        using var scores = new Mat();
+        bool found = false;
+        foreach (string name in new[] { "btn_white_confirm", "btn_black_confirm" })
+        {
+            var icon = Image(name);
+            Cv2.MatchTemplate(footer, icon, scores, TemplateMatchModes.CCoeffNormed);
+            Cv2.MinMaxLoc(scores, out _, out var best, out _, out var hit);
+            if (!double.IsFinite(best)) return false;
+            if (best < 0.86) continue;
+            var x = buttons.X + hit.X + icon.Width / 2;
+            var y = buttons.Y + hit.Y + icon.Height / 2;
+            if (found || x >= label.X || label.X - x > 185 || Math.Abs(y - label.Y) > 21) return false;
+            found = true;
+
+            // Neighbouring peaks belong to the same glyph. A second glyph is ambiguous
+            // even if the second button's caption was missed by OCR.
+            Cv2.Rectangle(scores, new Rect(hit.X - icon.Width / 2, hit.Y - icon.Height / 2,
+                icon.Width, icon.Height), Scalar.Black, -1);
+            Cv2.MinMaxLoc(scores, out _, out double second);
+            if (!double.IsFinite(second) || second >= 0.86) return false;
+        }
+        return found;
     }
 
     internal static bool RequiresManualRelogin(IGameFrame game, Mat frame)

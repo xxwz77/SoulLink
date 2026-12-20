@@ -31,6 +31,7 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
     private string _path = "";
     internal event Action? Changed;
     public string Id => "qq-bot";
+    private readonly DeliveryLog _log = new("qq-bot");
     public bool SupportsFlowScreenshot => true;
     public void Start()
     {
@@ -40,7 +41,7 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
         AssemblyLoadContext.GetLoadContext(assembly)!.Resolving += ResolveCrypto;
         _stop = CancellationTokenSource.CreateLinkedTokenSource(ModuleMessaging.AccountLifetime);
         _http = QqTransport.CreateHttpClient();
-        _path = Path.Combine(AppIdentity.DataDir,"qq-bot", ModuleMessaging.ProfileKey + ".json");
+        _path = Path.Combine(AppIdentity.DataDir, "qq-bot", ModuleMessaging.ProfileKey + ".json");
         var configs = File.Exists(_path) ? JsonSerializer.Deserialize<BotConfig[]>(File.ReadAllBytes(_path)) ??
             throw new InvalidDataException("QQ 机器人配置无法读取。") : [];
         foreach (var config in configs) Attach(config);
@@ -185,8 +186,13 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
             Application.Current.Dispatcher.BeginInvoke(new Action(() => Changed?.Invoke())));
         _bots.Add(config.AppId,bot);
         bot.Start();
+        _log.Write("receiver", bot.Started ? "started" : "failed");
     }
-    internal async Task<QqBindingMatch> BindRecipientAsync(string appId,string newSecret,BotConfig? expected,
+    internal Task<QqBindingMatch> BindRecipientAsync(string appId,string newSecret,BotConfig? expected,
+        Action<string> showCode,CancellationToken request,int callbackPort = 0) =>
+        _log.RunAsync("bind", () => BindCoreAsync(appId, newSecret, expected, showCode, request, callbackPort));
+
+    private async Task<QqBindingMatch> BindCoreAsync(string appId,string newSecret,BotConfig? expected,
         Action<string> showCode,CancellationToken request,int callbackPort = 0)
     {
         if (!TryEnter(out var moduleToken)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
@@ -239,12 +245,19 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
     {
         if (!TryEnter(out var moduleToken)) throw new InvalidOperationException("QQ 模块正在停止或更新。");
         QqTransport? api = null;
+        _log.Write("test", "started");
         try
         {
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(request,moduleToken);
             api = CreateSetupTransport(appId,newSecret,expected);
             api.Start();
             await api.SendTextAsync(binding.Recipient,"SoulLink QQ 测试通知",null,lifetime.Token);
+            _log.Write("test", "submitted");
+        }
+        catch (Exception error)
+        {
+            _log.Write("test", error is OperationCanceledException ? "cancelled" : "failed", error);
+            throw;
         }
         finally
         {
@@ -349,17 +362,23 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
     }
     private void Persist(BotConfig[] configs)
     {
-        Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
         var temp = _path + "." + Guid.NewGuid().ToString("N");
-        try { File.WriteAllBytes(temp,JsonSerializer.SerializeToUtf8Bytes(configs)); File.Move(temp,_path,true); }
-        finally { File.Delete(temp); }
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(_path)!);
+            File.WriteAllBytes(temp,JsonSerializer.SerializeToUtf8Bytes(configs));
+            File.Move(temp,_path,true);
+            _log.Write("configuration", "saved");
+        }
+        catch (Exception error) { _log.Write("configuration", "failed", error); throw; }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
     }
     private void OnNotice(string user,string title,string body)
     {
         if (!TryEnter()) return;
         if (_notices?.Writer.TryWrite(new(user,title,body)) == true) return;
         Leave();
-        LogBus.Warn("QQ 通知队列已满，本条通知跳过");
+        _log.Write("queue", "full", warning: detail => LogBus.Warn("QQ 通知队列已满，本条通知跳过", detail));
     }
     private async Task DeliverNoticesAsync(ChannelReader<Notice> reader,CancellationToken ct)
     {
@@ -372,18 +391,38 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
                     var bots = await Application.Current.Dispatcher.InvokeAsync(() => Bots);
                     var target = bots.Any(bot => bot.Config.Scope != null || bot.Config.ReceivesCommands)
                         ? BotSession.ResolveNoticeTarget(notice.User) : null;
+                    int sent = 0, failed = 0;
+                    Exception? firstError = null;
                     foreach (var bot in bots)
-                        await bot.NotifyAsync(target,notice.User,notice.Title + "\n" + notice.Body,ct).ConfigureAwait(false);
+                    {
+                        var outcome = await bot.NotifyAsync(target,notice.User,notice.Title + "\n" + notice.Body,ct).ConfigureAwait(false);
+                        sent += outcome.Sent;
+                        failed += outcome.Failed;
+                        firstError ??= outcome.Error;
+                    }
+                    if (sent + failed > 0 || firstError != null)
+                        _log.Write("subscription", firstError is OperationCanceledException ? "cancelled" :
+                            failed > 0 ? "failed" : "submitted", firstError,
+                            target == null ? null : AccountStateCenter.Get(target.Id)?.SessionId, sent, failed);
                 }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
-                { LogBus.Warn("QQ 订阅通知发送失败",ex.GetType().Name); }
+                { _log.Write("subscription", "failed", ex, warning: detail => LogBus.Warn("QQ 订阅通知发送失败", detail)); }
                 finally { Leave(); }
             }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        finally { while (reader.TryRead(out _)) Leave(); }
+        finally
+        {
+            int discarded = 0;
+            while (reader.TryRead(out _)) { discarded++; Leave(); }
+            if (discarded > 0) _log.Write("queue", "cancelled", sent: 0, failed: discarded);
+        }
     }
-    public async Task<DesktopPluginOperationResult> SendScreenshotAsync(string accountId)
+    public Task<DesktopPluginOperationResult> SendScreenshotAsync(string accountId) =>
+        _log.RunAsync("screenshot", () => SendScreenshotCoreAsync(accountId), result => result.Ok,
+            AccountStateCenter.Get(accountId)?.SessionId);
+
+    private async Task<DesktopPluginOperationResult> SendScreenshotCoreAsync(string accountId)
     {
         if (!TryEnter()) return new(false,"机器人暂停接收新任务。");
         try { return await SendToRecipientsAsync(accountId).ConfigureAwait(false); }
@@ -393,44 +432,63 @@ public sealed class QqBotPlugin : ISessionPictureMessenger, IFlowNotificationCha
     public async Task<DesktopPluginOperationResult> SendFlowNotificationAsync(string accountId, string title, string body,
         byte[]? screenshot, CancellationToken cancellationToken)
     {
-        if (!TryEnter(out var moduleToken)) return new(false, "QQ 模块已停用或正在更新。");
+        int? session = AccountStateCenter.Get(accountId)?.SessionId;
+        if (!TryEnter(out var moduleToken))
+        {
+            _log.Write("flow", "unavailable", session: session);
+            return new(false, "QQ 模块已停用或正在更新。");
+        }
         try
         {
+            _log.Write("flow", "started", session: session);
             using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, moduleToken);
             lifetime.CancelAfter(TimeSpan.FromSeconds(60));
-            var ct = lifetime.Token;
-            ct.ThrowIfCancellationRequested();
-            string text = body.Length == 0 ? "" : title + "\n" + body;
-            if (text.Length > QqTransport.MaximumTextLength)
-                return new(false, $"通知文字超过 QQ 的 {QqTransport.MaximumTextLength} 字符限制，未发送。");
-            if (screenshot != null && !QqTransport.IsSupportedImage(screenshot))
-                return new(false, "QQ 截图须为 5 MB 内的 JPEG，未发送。");
-            if (text.Length == 0 && screenshot == null) return new(false, "QQ 通知没有可发送内容。");
-
-            var target = ModuleMessaging.Targets().SingleOrDefault(target => target.Id == accountId);
-            if (target == null) return new(false, "QQ 通知的目标会话不可用。");
-            var bots = await Application.Current.Dispatcher.InvokeAsync(() => Bots);
-            var plans = bots.Select(bot => (Bot: bot, Recipients: bot.FlowRecipients(target, text.Length != 0, screenshot != null))).ToArray();
-            if (text.Length != 0 && plans.All(plan => plan.Recipients.Text.Length == 0))
-                return new(false, "此会话没有允许通知的 QQ 接收方。");
-            if (screenshot != null && plans.All(plan => plan.Recipients.Images.Length == 0))
-                return new(false, "此会话没有启用自动化截图的 QQ 接收人。");
-
-            int texts = 0, images = 0, failed = 0;
-            foreach (var (bot, recipients) in plans)
-            {
-                var result = await bot.SendFlowNotificationAsync(target, recipients, text, screenshot, ct).ConfigureAwait(false);
-                texts += result.Text;
-                images += result.Images;
-                failed += result.Failed;
-            }
-            return new(failed == 0, $"QQ 已提交文本 {texts} 条、截图 {images} 张，失败 {failed} 条。");
+            var result = await SendFlowCoreAsync(accountId, title, body, screenshot, lifetime.Token).ConfigureAwait(false);
+            _log.Write("flow", result.Ok ? "submitted" : "failed", session: session);
+            return result;
         }
-        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException error) when (!cancellationToken.IsCancellationRequested)
         {
+            _log.Write("flow", moduleToken.IsCancellationRequested ? "cancelled" : "timeout", error, session);
             return new(false, "QQ 通知超时或模块已停用，未确认全部送达。");
         }
+        catch (Exception error)
+        {
+            _log.Write("flow", error is OperationCanceledException ? "cancelled" : "failed", error, session);
+            throw;
+        }
         finally { Leave(); }
+    }
+
+    private async Task<DesktopPluginOperationResult> SendFlowCoreAsync(string accountId, string title, string body,
+        byte[]? screenshot, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        string text = body.Length == 0 ? "" : title + "\n" + body;
+        if (text.Length > QqTransport.MaximumTextLength)
+            return new(false, $"通知文字超过 QQ 的 {QqTransport.MaximumTextLength} 字符限制，未发送。");
+        if (screenshot != null && !QqTransport.IsSupportedImage(screenshot))
+            return new(false, "QQ 截图须为 5 MB 内的 JPEG，未发送。");
+        if (text.Length == 0 && screenshot == null) return new(false, "QQ 通知没有可发送内容。");
+
+        var target = ModuleMessaging.Targets().SingleOrDefault(target => target.Id == accountId);
+        if (target == null) return new(false, "QQ 通知的目标会话不可用。");
+        var bots = await Application.Current.Dispatcher.InvokeAsync(() => Bots);
+        var plans = bots.Select(bot => (Bot: bot, Recipients: bot.FlowRecipients(target, text.Length != 0, screenshot != null))).ToArray();
+        if (text.Length != 0 && plans.All(plan => plan.Recipients.Text.Length == 0))
+            return new(false, "此会话没有允许通知的 QQ 接收方。");
+        if (screenshot != null && plans.All(plan => plan.Recipients.Images.Length == 0))
+            return new(false, "此会话没有启用自动化截图的 QQ 接收人。");
+
+        int texts = 0, images = 0, failed = 0;
+        foreach (var (bot, recipients) in plans)
+        {
+            var result = await bot.SendFlowNotificationAsync(target, recipients, text, screenshot, ct).ConfigureAwait(false);
+            texts += result.Text;
+            images += result.Images;
+            failed += result.Failed;
+        }
+        return new(failed == 0, $"QQ 已提交文本 {texts} 条、截图 {images} 张，失败 {failed} 条。");
     }
     private async Task<DesktopPluginOperationResult> SendToRecipientsAsync(string accountId)
     {

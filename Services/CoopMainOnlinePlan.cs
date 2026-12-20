@@ -12,6 +12,13 @@ internal readonly record struct CoopMainOnlineKey(Guid Account, Guid Binding, Gu
     private const string Prefix = FlowNodeCatalog.MainPlanPrefix;
     internal string FlowId => $"{Prefix}{Account:N}-{Binding:N}-{Room:N}-{Seat:N}";
     internal static string RoleReference(Guid seat, Guid generation) => generation == seat ? $"{seat:N}" : $"{seat:N}/{generation:N}";
+    internal static bool MatchesRole(FlowNode node, CoopSelection selection, bool main)
+    {
+        string role = FlowNodeCatalog.ReadCoopRole(node);
+        return role.Length == 0 || role == "auto" && node.Type == FlowNodeType.ActCoopWaitRoomOffline ||
+            role == (main ? "main" : "alternate") ||
+            string.Equals(role, RoleReference(selection.Seat, selection.EntitlementGeneration), StringComparison.OrdinalIgnoreCase);
+    }
     internal bool IsValid => Account != Guid.Empty && Binding != Guid.Empty && Room != Guid.Empty && Seat != Guid.Empty;
 
     internal static bool TryFrom(CoopSelection selection, out CoopMainOnlineKey key)

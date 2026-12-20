@@ -73,11 +73,10 @@ internal static partial class CoopMainOnlineRuntime
         return null;
     }
 
-    internal static string[] RoleOptions(string accountId, bool alternatesOnly = false)
+    internal static string[] RoleOptions(string accountId)
     {
         if (Volatile.Read(ref _current)?.Access is not CoopPresenceAccess access || accountId.Length == 0) return [];
-        return access.ConfiguredSeats().Where(seat => (!alternatesOnly || seat.Selection.Role == LocalRole.Alternate) &&
-                access.ReadRoleSettings(seat.Selection)?.LocalAccountId == accountId)
+        return access.ConfiguredSeats().Where(seat => access.ReadRoleSettings(seat.Selection)?.LocalAccountId == accountId)
             .Select(seat => $"{(seat.Selection.Role == LocalRole.Main ? "大号" : "小号")} · {seat.Label.Replace('|', '／')}|" +
                 CoopMainOnlineKey.RoleReference(seat.Selection.Seat, seat.Selection.EntitlementGeneration))
             .ToArray();
@@ -345,12 +344,11 @@ internal static partial class CoopMainOnlineRuntime
             }
             else
             {
-                string role = node.Get("role");
                 var matches = access.AuthorizedSeats().Where(item => access.ReadRoleSettings(item.Selection) is { } settings &&
                     settings.LocalAccountId == accountId && (alternatePlan
                     ? item.Selection.Role == LocalRole.Alternate &&
                         CoopAlternateOnlinePlan.Id(item.Selection) == flow.Id
-                    : MatchesRole(role, item.Selection, settings.Main))).Take(2).ToArray();
+                    : CoopMainOnlineKey.MatchesRole(node, item.Selection, settings.Main))).Take(2).ToArray();
                 if (matches.Length != 1) return Fail("请选择唯一绑定在该 Windows 账号下的联机狗粮角色。");
                 selection = matches[0].Selection;
             }
@@ -414,42 +412,41 @@ internal static partial class CoopMainOnlineRuntime
         finally { Release(run); }
     }
 
-    internal static async Task<FlowActionResult> OfflineAlternateAsync(AutomationFlow flow, FlowNode node,
+    internal static async Task<FlowActionResult> OfflineWaitingAsync(AutomationFlow flow, FlowNode node,
         string accountId, Func<bool> allowed)
     {
         if (TakeRun() is not { } run) return Fail("联机狗粮模块未运行。");
         try
         {
-            if (run.Access is not CoopPresenceAccess access || !TryAccount(accountId, out _))
-                return Fail("找不到本机小号账号。");
-            var matches = access.ConfiguredSeats().Where(item => access.ReadRoleSettings(item.Selection) is
-                { Main: false } role && role.LocalAccountId == accountId &&
-                MatchesRole(node.Get("role"), item.Selection, main: false)).Take(2).ToArray();
-            if (matches.Length != 1) return Fail("请选择唯一绑定在该 Windows 账号下的小号。");
+            if (run.Access is not CoopPresenceAccess access || !TryAccount(accountId, out var account))
+                return Fail("找不到目标会话的本机账号。");
+            bool Matches(CoopSelection seat) => access.ReadRoleSettings(seat) is { } role &&
+                role.LocalAccountId == accountId && CoopMainOnlineKey.MatchesRole(node, seat, role.Main);
+            var matches = access.ConfiguredSeats().Where(item => Matches(item.Selection)).Take(2).ToArray();
+            if (matches.Length == 0) return Fail("目标会话未绑定所选角色，请检查会话和候车角色。");
+            if (matches.Length != 1 || !access.HasUniqueSessionBinding(matches[0].Selection))
+                return Fail("目标会话绑定了多个角色，请先在联机狗粮里保留唯一绑定。");
             if (!flow.RunningActions.TryGetValue(node.Id, out var attempted)) return Fail("缺少下线执行检查点。");
             var selection = matches[0].Selection;
+            string label = $"{account.UserName} · {(selection.Role == LocalRole.Main ? "大号" : "小号")}";
             bool Current() => allowed() && ReferenceEquals(Volatile.Read(ref _current), run) &&
-                access.ReadRoleSettings(selection) is { Main: false } role && role.LocalAccountId == accountId;
+                access.IsAuthorized(selection) && access.HasUniqueSessionBinding(selection) && Matches(selection);
             if (!Current() || access.ReadRoleStatus(selection) is not { } status)
-                return Fail("当前小号绑定已变化。");
-            if (status.RideIsCurrent) return Fail("小号正在占位，席位释放后可下线。");
+                return Fail("目标会话绑定或联机权限已变化。");
+            if (status.RideIsCurrent || access.HasHostedAssignment(selection))
+                return Fail($"{label} 已发车或正在占位，未下线。");
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(run.Lifetime.Token);
             timeout.CancelAfter(TimeSpan.FromSeconds(15));
-            bool offline = await access.OfflineAlternateWaitingAsync(selection, StableCommand(flow, node, attempted.At),
+            bool offline = await access.OfflineWaitingAsync(selection, StableCommand(flow, node, attempted.At),
                 Current, timeout.Token).ConfigureAwait(false);
-            return new() { Ok = offline, Message = offline ? "联机大厅已确认小号下线。" : "小号下线待确认。" };
+            return new() { Ok = offline, Message = offline ? $"{label} 已退出候车。" : $"{label} 尚未确认退出候车。" };
         }
         catch (Exception error) when (error is OperationCanceledException or IOException or System.Net.Http.HttpRequestException)
         {
-            return Fail("小号下线待确认。");
+            return Fail("联机大厅尚未确认退出候车。");
         }
         finally { Release(run); }
     }
-
-    private static bool MatchesRole(string role, CoopSelection selection, bool main) =>
-        role.Length == 0 || role == (main ? "main" : "alternate") ||
-        string.Equals(role, CoopMainOnlineKey.RoleReference(selection.Seat, selection.EntitlementGeneration),
-            StringComparison.OrdinalIgnoreCase);
 
     private static FlowActionResult ConfirmedOnline() =>
         new() { Ok = true, Message = "联机大厅已确认上线。", ReceiptVerifiedExecuted = true };

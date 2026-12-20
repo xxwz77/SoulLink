@@ -35,6 +35,7 @@ namespace SoulLink.Views
     public partial class MainWindow : Window
     {
         private readonly Dictionary<string, UIElement> _pages = new Dictionary<string, UIElement>();
+        internal RunLogPage RunLogView => DataCenterView.RunLogView;
         internal DataCenterPage DataCenterView => PageView<DataCenterPage>(PageDataCenter, nameof(DataCenterView));
         internal RemoteAdminPage RemoteView => PageView<RemoteAdminPage>(PageRemote, nameof(RemoteView));
         internal ProcessPage ProcsView => PageView<ProcessPage>(PageProcs, nameof(ProcsView));
@@ -67,14 +68,19 @@ namespace SoulLink.Views
         private bool? _manualNavCollapsed;
         private bool _rdpNavigationOpen;
         private bool _refreshingRdpSettingsUsers;
-        private const double NavCompactWidth = 56;
-        private const double NavExpandedWidth = 166;
-        private const double NavCompactBreakpoint = 1120;
+        private const double NavCompactWidth = 70;
+        private const double NavExpandedWidth = 203;
+        private const double NavCompactBreakpoint = 1050;
 
         public MainWindow()
         {
             InitializeComponent();
+            // The first ICO frame is the small taskbar glyph. Use the full artwork on high-DPI screens.
+            if (DesktopAppMark.Source is System.Windows.Media.Imaging.BitmapFrame { Decoder: { Frames.Count: > 0 } icons })
+                DesktopAppMark.Source = icons.Frames.MaxBy(frame => frame.PixelWidth);
             Backdrop.AttachMotion(BackdropMotion);
+            SidebarViewport.SizeChanged += (_, _) => UpdateSidebarFoot();
+            RailIcons.SizeChanged += (_, _) => UpdateSidebarFoot();
             PageHost.SizeChanged += (_, _) => QueueGlassClip();
             PageHost.AddHandler(Expander.ExpandedEvent, new RoutedEventHandler((_, _) => QueueGlassClip()), true);
             PageHost.AddHandler(Expander.CollapsedEvent, new RoutedEventHandler((_, _) => QueueGlassClip()), true);
@@ -133,6 +139,7 @@ namespace SoulLink.Views
                 if (PageMiyoushe.Children.Count != 0) MiyousheModuleView.OnPageDeactivated();
                 if (PageMessages.Children.Count != 0) MessageCenterView.SetActive(false);
                 DetachTrustModule();
+                GroupPage.ClearGroup();
                 if (RouteRepositoryHost.Content is RouteRepositoryPage routePage) routePage.SetActive(false);
                 SetLocalRouteViewActive(false);
                 RouteUpdateHost.Content = null;
@@ -145,10 +152,12 @@ namespace SoulLink.Views
             _pages[TrustPageKey] = PageSessionTrustRoot;
             _pages["remote"] = PageRemote;
             _pages["sessions"] = PageSessions;
+            _pages["tools"] = MoreToolsView;
             _pages["procs"] = PageProcs;
             _pages["cli"] = PageCli;
             _pages["miyoushe"] = PageMiyoushe;
             _pages["messages"] = PageMessages;
+            _pages[GroupPageKey] = GroupPage;
             _pages["plugins"] = PagePluginRepository;
             _pages["feedback"] = PageFeedback;
             _pages["settings"] = PageSettings;
@@ -206,6 +215,12 @@ namespace SoulLink.Views
                 }
             }
             catch { }
+            ThemeManager.AppearanceChanged += RefreshWorkbenchAppearance;
+            Closed += (_, _) =>
+            {
+                ThemeManager.AppearanceChanged -= RefreshWorkbenchAppearance;
+                if (_activePage == "datacenter") DataCenterView.OnPageDeactivated();
+            };
             Loaded += (_, __) => ThemeManager.Apply();
             Closing += MainWindow_Closing;
             StateChanged += (_, __) => { UpdateMaxGlyph(); SyncUiVisible(); };
@@ -302,11 +317,12 @@ namespace SoulLink.Views
 
         internal void ApplyMainPageCardTheme()
         {
+            RefreshSceneBanner();
             PreviewCardTransparency();
             _mainPageCards.ApplyTheme(PageHost.Resources);
         }
 
-        internal void PreviewCardTransparency() => _mainPageCards.PreviewTransparency(App.Config.Settings.CardTransparency);
+        internal void PreviewCardTransparency() => _mainPageCards.PreviewTransparency(App.Config.Settings.DesktopLightweight ? 0 : App.Config.Settings.CardTransparency);
 
         /// <summary>
         /// 用 DWM 给窗口做系统级圆角（Windows 11）。
@@ -991,7 +1007,7 @@ namespace SoulLink.Views
 
         private void UpdateTab_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is Button { Tag: string tag }) NavigateTo(tag);
+            if (sender is Button tab) OpenUpdateTab(tab);
         }
 
         private void RefreshResponsiveNavigation()
@@ -1002,11 +1018,20 @@ namespace SoulLink.Views
             bool useOverlay = rdp && _rdpNavigationOpen;
             double width = SideNavHost.ActualWidth > 0 ? SideNavHost.ActualWidth : Width;
             bool compact = rdp ? !useOverlay : (_manualNavCollapsed ?? width < NavCompactBreakpoint);
-            double railWidth = compact ? NavCompactWidth : NavExpandedWidth;
+            double railWidth = compact ? NavCompactWidth :
+                NavExpandedWidth;
+            bool shortWindow = SideNavHost.ActualHeight <= 790;
+            NavBrandRow.Height = new GridLength(shortWindow ? 50 : 68);
+            TitleRow.Height = new GridLength(rdp ? 38 : shortWindow ? 43 : 45);
             double columnWidth = rdp ? 0 : railWidth;
             NavRail.Visibility = !rdp || useOverlay ? Visibility.Visible : Visibility.Collapsed;
             RdpTitleBrand.Visibility = rdp && !useOverlay ? Visibility.Visible : Visibility.Collapsed;
-            PageHost.Margin = rdp ? new Thickness(0) : new Thickness(15,0,15,15);
+            WorkbenchBrand.Visibility = AppearanceTools.Visibility = rdp || _drawer != null ? Visibility.Collapsed : Visibility.Visible;
+            PreviewTools.Visibility = !rdp && _drawer != null ? Visibility.Visible : Visibility.Collapsed;
+            RdpShellTools.Visibility = rdp ? Visibility.Visible : Visibility.Collapsed;
+            if (rdp && ThemeDrawerHost.Visibility == Visibility.Visible) ToggleThemeDrawer();
+            if (rdp && !useOverlay) HighlightRdpLayout(App.Config.Settings.RdpLayoutMode);
+            RefreshSceneBanner();
 
             if (_navCollapsed != compact || _navDockedInOverlay != useOverlay)
             {
@@ -1066,9 +1091,10 @@ namespace SoulLink.Views
             var visibility = compact ? Visibility.Collapsed : Visibility.Visible;
             foreach (var label in new[]
             {
-                NavBrandName, NavTextOverview, NavTextDataCenter, NavTextConsole, NavTextRdpSettings, NavTextRemote,
+                NavBrandName, NavTextOverview, NavTextDataCenter, NavTextLaunch, NavTextConsole, NavTextRdpSettings, NavTextRemote,
                 NavTextUpdate, NavTextProcs, NavTextSessions, NavTextMiyoushe, NavTextMessages, NavTextCli,
-                NavTextPluginRepository, NavTextFeedback, NavTextSettings
+                NavTextPluginRepository, NavTextFeedback, NavTextSettings,
+                NavTextMoreTools, NavTextLite, GroupWorkbenchLabel, GroupToolsLabel, GroupManageLabel
             })
                 label.Visibility = visibility;
             NavVersionDetails.Visibility = visibility;
@@ -1076,6 +1102,23 @@ namespace SoulLink.Views
         }
 
         // ── 窗口按钮 ──────────────────────────────────────────────────────────
+
+        private void ThemeShortcut_Click(object sender, RoutedEventArgs e)
+            => ToggleThemeDrawer();
+
+        private void RdpBatch_Click(object sender, RoutedEventArgs e) => ConsoleView.ChooseConnections();
+
+        private void RdpLayout_Click(object sender, RoutedEventArgs e)
+        {
+            if (sender is RadioButton { Tag: string tag } && int.TryParse(tag, out int mode))
+                ConsoleView.SelectLayout(mode);
+        }
+
+        internal void HighlightRdpLayout(int mode)
+        {
+            foreach (var button in RdpLayouts.Children.OfType<RadioButton>())
+                button.IsChecked = (string)button.Tag == mode.ToString();
+        }
 
         private void TitleBar_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
         {
@@ -1251,17 +1294,20 @@ namespace SoulLink.Views
         /// <summary>当前所在页面（用于导航按钮高亮）。</summary>
         private string _activePage = "overview";
 
-        private void RouteMode_Click(object sender, RoutedEventArgs args)
+        private void OpenUpdateTab(Button tab)
         {
-            _showLocalRoutes = ReferenceEquals(sender, RouteLocalButton);
-            RefreshRoutePage();
-        }
-
-        private void RouteUpload_Click(object sender, RoutedEventArgs args)
-        {
-            _showLocalRoutes = false;
-            RefreshRoutePage();
-            if (RouteRepositoryHost.Content is RouteRepositoryPage page) page.FocusUpload();
+            if (tab.Tag is not string tag || !tab.IsEnabled || tab.Visibility != Visibility.Visible) return;
+            bool upload = ReferenceEquals(tab, RouteUploadButton);
+            if (upload && !RouteRepository.UploadVisible(RouteRepository.CurrentCatalog())) return;
+            if (tag == "routeupdate") _showLocalRoutes = ReferenceEquals(tab, RouteLocalButton);
+            if (_activePage != tag) NavigateTo(tag);
+            else if (tag == "routeupdate") RefreshRoutePage();
+            if (_activePage == tag && upload && RouteRepositoryHost.Content is RouteRepositoryPage page)
+            {
+                page.FocusUpload();
+                System.Windows.Controls.Primitives.Selector.SetIsSelected(RouteSelectableButton, false);
+                System.Windows.Controls.Primitives.Selector.SetIsSelected(RouteUploadButton, true);
+            }
         }
 
         private void RefreshRouteUploadEntry()
@@ -1271,7 +1317,7 @@ namespace SoulLink.Views
                 if (!Dispatcher.HasShutdownStarted) _ = Dispatcher.InvokeAsync(RefreshRouteUploadEntry);
                 return;
             }
-            RouteUploadButton.Visibility = _activePage == "routeupdate" && RouteRepository.UploadVisible(RouteRepository.CurrentCatalog())
+            RouteUploadButton.Visibility = RouteRepository.UploadVisible(RouteRepository.CurrentCatalog())
                 ? Visibility.Visible : Visibility.Collapsed;
         }
 
@@ -1303,8 +1349,9 @@ namespace SoulLink.Views
             RefreshRouteUploadEntry();
             bool showLocal = localAvailable && _showLocalRoutes;
             bool showRepository = visible && !showLocal;
-            RouteLocalButton.SetResourceReference(Control.ForegroundProperty, showLocal ? "DesktopAccent" : "TextPrimary");
-            RouteSelectableButton.SetResourceReference(Control.ForegroundProperty, showLocal ? "TextPrimary" : "DesktopAccent");
+            System.Windows.Controls.Primitives.Selector.SetIsSelected(RouteLocalButton, visible && showLocal);
+            System.Windows.Controls.Primitives.Selector.SetIsSelected(RouteSelectableButton, showRepository);
+            System.Windows.Controls.Primitives.Selector.SetIsSelected(RouteUploadButton, false);
             RouteRepositoryHost.Visibility = showLocal ? Visibility.Collapsed : Visibility.Visible;
             RouteUpdateHost.Visibility = showLocal ? Visibility.Visible : Visibility.Collapsed;
             if (showRepository && RouteRepositoryHost.Content == null) RouteRepositoryHost.Content = new RouteRepositoryPage();
@@ -1326,7 +1373,7 @@ namespace SoulLink.Views
             }
             ExperimentalBadge.Visibility = ExperimentalModule.Enabled ? Visibility.Visible : Visibility.Collapsed;
             RefreshModuleNavigation();
-            NavMessages.Visibility = MessageCenterPage.Available ? Visibility.Visible : Visibility.Collapsed;
+            MessageShortcut.Visibility = NavMessages.Visibility = MessageCenterPage.Available ? Visibility.Visible : Visibility.Collapsed;
             if (_activePage == "messages")
             {
                 if (MessageCenterPage.Available) MessageCenterView.Refresh();
@@ -1343,9 +1390,13 @@ namespace SoulLink.Views
         {
             CloseSidebarSubmenu();
             if (tag == "automation") tag = "launch";
+            bool openAnalysis = tag == "analysis";
+            bool openRunLog = tag == "runlog";
+            if (openAnalysis || openRunLog) tag = "datacenter";
             if (tag == "messages" && !MessageCenterPage.Available) return;
             if (tag == "miyoushe" && !MiyousheModules.AnyEnabled) return;
             if (tag == TrustPageKey && GetTrustModule() == null) return;
+            if (tag == GroupPageKey && GroupPage.GroupId == null) return;
             if (tag == "routeupload") tag = "routeupdate";
             if (tag == BgiJsPageKey && !DesktopPlugins.IsModuleRunning(DesktopPlugins.BgiJsRepositoryId)) tag = "update";
             if (!_pages.ContainsKey(tag)) return;
@@ -1354,6 +1405,7 @@ namespace SoulLink.Views
             if (tag != "overview" && _activePage == "overview") OverviewView.OnPageDeactivated();
             if (tag != "miyoushe" && _activePage == "miyoushe") MiyousheModuleView.OnPageDeactivated();
             if (tag != TrustPageKey && _activePage == TrustPageKey) DetachTrustModule();
+            if (tag != GroupPageKey && _activePage == GroupPageKey) GroupPage.ClearGroup();
             if (tag != "datacenter" && _activePage == "datacenter") DataCenterView.OnPageDeactivated();
             if (tag != "feedback" && _activePage == "feedback") FeedbackView.OnPageDeactivated();
             if (tag != "settings" && _activePage == "settings") SettingsView.OnPageDeactivated();
@@ -1382,6 +1434,8 @@ namespace SoulLink.Views
                 if (tag == "rdp-settings") ConfigStore.ConfigurationChanged += OnRdpSettingsConfigurationChanged;
             }
             _activePage = tag;
+            if (_drawer != null && !Equals(ThemeScreen.SelectedValue, tag)) ThemeScreen.SelectedValue = tag;
+            RefreshSceneBanner();
             _displayReady = true;
             if (changedPage && tag != "console" && tag != "rdp-settings") RevealSection(_pages[tag]);
             else QueueGlassClip();
@@ -1418,12 +1472,18 @@ namespace SoulLink.Views
                 case "messages": MessageCenterView.SetActive(true); break;
                 case "miyoushe": MiyousheModuleView.OnPageActivated(); break;
                 case TrustPageKey: RefreshTrustModulePage(); break;
-                case "datacenter": DataCenterView.OnPageActivated(accountId); break;
+                case GroupPageKey: break;
+                case "datacenter":
+                    if (openRunLog) { DataCenterView.OpenRunLog(); break; }
+                    DataCenterView.OnPageActivated(accountId);
+                    if (openAnalysis) DataCenterView.OpenRunAnalysisFromNavigation();
+                    break;
                 case "launch":
                     LaunchView.SetTrustEntriesActive(true);
                     LaunchView.Activate(accountId);
                     LaunchView.SetDisplay(DesktopPageRefresh.For(this));
                     break;
+                case "tools": MoreToolsView.Refresh(RailTools); break;
                 case "remote": RemoteView.ReloadAsync(); break;
                 case "update":
                     UpdateView.SetTrustEntriesActive(true);
@@ -1449,15 +1509,16 @@ namespace SoulLink.Views
         {
             string section = _activePage switch
             {
-                "launch" => "overview",
+                GroupPageKey => "module/" + GroupPage.GroupId,
                 "routeupdate" or BgiJsPageKey => "update",
                 _ => _activePage
             };
-            foreach (var button in RailIcons.Children.OfType<Button>().Concat(RailFooter.Children.OfType<Button>()))
-                System.Windows.Controls.Primitives.Selector.SetIsSelected(button, (string)button.Tag == section);
-            UpdateBgiTab.SetResourceReference(Control.ForegroundProperty, _activePage == "update" ? "DesktopAccent" : "TextPrimary");
-            UpdateRouteTab.SetResourceReference(Control.ForegroundProperty, _activePage == "routeupdate" ? "DesktopAccent" : "TextPrimary");
-            UpdateBgiJsTab.SetResourceReference(Control.ForegroundProperty, _activePage == BgiJsPageKey ? "DesktopAccent" : "TextPrimary");
+            bool nested = RailTools.Children.OfType<Button>().Any(button => Equals(button.Tag, section));
+            if (nested && RailTools.Visibility != Visibility.Visible) section = "tools";
+            foreach (var button in RailIcons.Children.OfType<Button>().Concat(RailTools.Children.OfType<Button>()))
+                System.Windows.Controls.Primitives.Selector.SetIsSelected(button, Equals(button.Tag, section));
+            System.Windows.Controls.Primitives.Selector.SetIsSelected(UpdateBgiTab, _activePage == "update");
+            System.Windows.Controls.Primitives.Selector.SetIsSelected(UpdateBgiJsTab, _activePage == BgiJsPageKey);
         }
 
         private void ReturnToConsole_Click(object sender, RoutedEventArgs e) => NavigateTo("console");
@@ -1601,7 +1662,17 @@ namespace SoulLink.Views
         }
 
         internal void NavigateToAccountData(string accountId) => SetActivePage("datacenter", accountId);
-        internal void NavigateToAccountActions(string accountId) => SetActivePage("launch", accountId);
+        internal void NavigateToAccountActions(string? accountId)
+        {
+            SetActivePage("launch", accountId);
+            LaunchView.ActionMode.IsChecked = true;
+        }
+
+        internal void NavigateToFlowManagement()
+        {
+            SetActivePage("launch");
+            LaunchView.FlowMode.IsChecked = true;
+        }
 
         public void NavigateTo(string tag)
         {

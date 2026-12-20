@@ -636,15 +636,14 @@ namespace SoulLink.Controls
     int count = s.RecordAccountIds.Count;
     if (count == 0)
     {
-     RecordHintText.Text = "勾选账号的「屏幕录制」后，代理会在该会话内循环录制。";
+     RecordHintText.Text = $"勾选账号的「屏幕录制」后，在内存中循环缓存最近 {s.RecordKeepSeconds} 秒的画面。可设 5 到 600 秒。";
      return;
     }
-    // 1920x1080 质量60≈126KB、75≈159KB、90≈206KB /帧
-    double perFrameKb = s.RecordQuality switch { >= 85 => 206, >= 70 => 159, _ => 126 };
-    double totalMb = count * perFrameKb * s.RecordFps * s.RecordKeepSeconds / 1024.0;
-    RecordHintText.Text = "已选 " + count + " 个账号 · " + s.RecordFps + "fps · 质量 " + s.RecordQuality
-        + " · 保留 " + s.RecordKeepSeconds + " 秒，预计占用内存约 " + totalMb.ToString("0") + " MB。"
-        + "（只在内存里循环，点「保存」才写盘）";
+    // 回放缓存共用 H.264 码流。静止画面实际占用通常会低于按目标码率估算的值。
+    double perSession = Math.Clamp(s.VideoBitrateKbps, 500, 500000) * 1000.0 / 8 / 1048576
+        * Math.Clamp(s.RecordKeepSeconds, 5, 600);
+    RecordHintText.Text = $"已选 {count} 个账号 · 每秒 {s.RecordFps} 帧 · 回放缓存 {s.RecordKeepSeconds} 秒。"
+        + $"按目标码率估算共约 {Math.Min(512, perSession) * count:0.#} MiB。每个会话最多缓存 512 MiB，超过时会缩短可回放时长。";
    }
    catch { }
   }

@@ -24,6 +24,11 @@ public sealed partial class RdpConsole
         account.RdpBackend == RdpClientBackend.Windows && _localSessionConnection && !UsesFreeRdp && MatchesConnectedTarget(account) &&
         _verifiedConnectedLogin is { State: "Active" } login ? login : null;
 
+    internal Session? ReadCaptureLogin(Account account) =>
+        RdpBackendPolicy.UsesLegacy(account) && (account.RdpBackend == RdpClientBackend.FreeRdp) == UsesFreeRdp &&
+        MatchesConnectedTarget(account) && UsesLocalSession(account) &&
+        _verifiedConnectedLogin is { State: "Active" } login && login.Id == CurrentSessionId ? login : null;
+
     internal async Task<(bool ok, string message)> ReconnectLocalAsync(Account account, AppSettings settings,
         Func<bool>? authorize)
     {
@@ -77,11 +82,8 @@ public sealed partial class RdpConsole
             if (!await WaitForNativeDisconnectAsync(Allowed, token, RdpReconnectSession.CheckTimeout))
                 return Refuse(Allowed() ? "旧 Windows RDP 画面尚未断开，已停止重连。" : RdpReconnectSession.Cancelled);
 
-            var disconnected = await CheckReconnectAsync(target, original, RdpReconnectSession.Stage.Disconnected, Allowed, token);
-            if (disconnected.Session == null)
-                return Refuse(disconnected.Refusal ?? RdpReconnectSession.Cancelled);
-            ApplicationLog.Write("RDP", $"画面重连 · 旧连接已关闭，原登录已断开 · 会话 {original.Id}", account.UserName);
-
+            // Both backends wait for this exact login to reach WTSDisconnected
+            // immediately before dialing. Let Windows settle during host preparation.
             var result = await ConnectCoreAsync(account, settings, original.Id, Allowed, original, token);
             return result.ok ? result : Refuse(result.message);
         }

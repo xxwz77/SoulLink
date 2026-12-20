@@ -92,14 +92,22 @@ public sealed class GatheringPlugin : IDesktopSidebarModule, IDesktopModuleUpdat
             catch (InvalidOperationException) { return false; }
         }
 
+        string? logSession = AccountStateCenter.Get(selected.Id)?.SessionId is > 0 and var number ? $"session-{number}" : null;
+        int completed = 0, skipped = 0;
+        void Report(string result, Exception? error = null) => ApplicationLog.Write("app",
+            $"feature=gathering operation=run result={result} tasks={ids.Length} completed={completed} skipped={skipped}" +
+            (error == null ? "" : $" error={error.GetType().Name}"), logSession);
         try
         {
+            Report("started");
             var runner = new GatheringRunner(Store(profile, selected.Id), DispatchAsync, TimeProvider.System);
             for (int i = 0; i < ids.Length; i++)
             {
                 ct.ThrowIfCancellationRequested();
                 string prefix = $"{i + 1}/{ids.Length} · ";
                 var result = await runner.RunAsync(ids[i], selected.Id, message => progress(prefix + message), Authorized, ct);
+                if (result is GatheringRunResult.Completed or GatheringRunResult.CompletedEdited) completed++;
+                else skipped++;
                 progress(prefix + (result switch
                 {
                     GatheringRunResult.Completed => "路线执行完成，已开始冷却。",
@@ -107,13 +115,13 @@ public sealed class GatheringPlugin : IDesktopSidebarModule, IDesktopModuleUpdat
                     GatheringRunResult.NotDue => "尚在冷却，已跳过。",
                     _ => "任务已删除或改用其他会话，已跳过。",
                 }));
-                ApplicationLog.Write("app", $"feature=gathering result={result}");
             }
+            Report(completed > 0 ? "completed" : "skipped");
         }
-        catch (OperationCanceledException) { progress("采集任务已停止。"); }
+        catch (OperationCanceledException) { Report("cancelled"); progress("采集任务已停止。"); }
         catch (Exception error)
         {
-            ApplicationLog.Write("app", $"feature=gathering result=failed error={error.GetType().Name}");
+            Report("failed", error);
             string message = error.Data["SoulLink.GameAutomation.UserMessage"] as string ?? error switch
             {
                 InvalidDataException or InvalidOperationException => error.Message,

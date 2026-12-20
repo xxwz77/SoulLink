@@ -14,6 +14,11 @@ internal sealed partial class CoopRideRules
     internal const string IndependentGuestGroup = "@soullink/independent-guest";
     internal enum RideExecutor { BetterGi, IndependentGuest }
 
+    // The independent marker is not a file name. Older independent bindings may still name a BGI group.
+    internal static bool IsStandbyGroupAvailable(string group, bool independent, Func<string, bool> hasBgiGroup) =>
+        group == IndependentGuestGroup ? independent :
+        CoopRideLaunch.ValidGroupName(group) && (independent || hasBgiGroup(group));
+
     internal static string? GuestExecutionFailure(string state, IReadOnlySet<string> observations, Exception error)
     {
         if (state is not ("" or "ready") || error.GetBaseException() is OperationCanceledException ||

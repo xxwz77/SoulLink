@@ -12,63 +12,79 @@ namespace SoulLink.Services;
 internal static class BgiJsInstall
 {
     internal sealed record Receipt(string Owner, string ScriptId, string Version, string? BlockedThrough,
-        Dictionary<string, string> ReleasedFiles);
+        Dictionary<string, string> ReleasedFiles, string? Folder = null);
     private const int MaxReceiptBytes = 2 * 1024 * 1024;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 
     internal static Receipt Install(string bgiDirectory, string owner, BgiJsScript script, BgiJsVersion version,
-        byte[] archive, string? blockedThrough, bool automatic, CancellationToken cancellationToken)
+        byte[] archive, string? blockedThrough, bool automatic, CancellationToken cancellationToken, string? installedFolder = null)
     {
         var bgi = new DirectoryInfo(bgiDirectory);
         BgiJsArchive.CheckPath(bgi);
         var user = CreateDirectory(bgi.FullName, "User");
         var scripts = CreateDirectory(user.FullName, "JsScript");
         var workspace = CreateDirectory(user.FullName, ".soullink-bgi-js");
-        string name = script.Name;
-        BgiJsArchive.ValidateName(name);
-        string key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(name.ToUpperInvariant())));
-        var work = CreateDirectory(workspace.FullName, key);
-        string lockName = Path.Combine(work.FullName, "install.lock");
-        if (Path.Exists(lockName)) BgiJsArchive.CheckPath(new FileInfo(lockName));
-        using var installationLock = new FileStream(lockName, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
+        BgiJsArchive.ValidateName(script.Name);
+        using var source = new MemoryStream(archive, writable: false);
+        string name = installedFolder ?? BgiJsUpload.ResolveFolder(BgiJsUpload.RootFolder(source), script.Name);
+        BgiJsUpload.ValidateFolder(name);
+        using var installationLock = LockDirectory(workspace, name, out var work);
         string target = Path.Combine(scripts.FullName, name);
         string staging = Path.Combine(work.FullName, "staging");
         string backup = Path.Combine(work.FullName, "previous");
 
-        if (Path.Exists(backup))
-        {
-            RequireReceipt(backup, owner, script.Id);
-            if (Path.Exists(target))
-            {
-                RequireReceipt(target, owner, script.Id);
-                DeleteTree(backup);
-            }
-            else Directory.Move(backup, target);
-        }
+        RecoverBackup(backup, target, owner, script.Id);
         if (Path.Exists(staging)) DeleteTree(staging);
+        // Only migrate a verified subscription. Never merge two copies or rename a manual installation.
+        string previous = target;
+        string legacy = Path.Combine(scripts.FullName, script.Name);
+        // An interrupted pre-1.0.2 update can leave only the old workspace's backup.
+        DirectoryInfo? legacyWork = null;
+        using var legacyLock = installedFolder == null && !name.Equals(script.Name, StringComparison.OrdinalIgnoreCase)
+            ? LockDirectory(workspace, script.Name, out legacyWork) : null;
+        if (legacyWork != null)
+            RecoverBackup(Path.Combine(legacyWork.FullName, "previous"), legacy, owner, script.Id);
+        bool checkLegacy = legacyWork != null && Directory.Exists(legacy) &&
+            Path.Exists(Path.Combine(legacy, BgiJsArchive.ReceiptFile));
+        if (checkLegacy)
+        {
+            RequireReceipt(legacy, owner, script.Id);
+            if (Path.Exists(target))
+                throw new InvalidDataException($"「{script.Name}」和「{name}」均已存在，已保留两个目录，请先核对本地脚本。");
+            previous = legacy;
+        }
         bool existing = Path.Exists(target);
         if (existing && !Directory.Exists(target)) throw new InvalidDataException("脚本安装路径已被同名文件占用。");
         bool unmanaged = existing && !Path.Exists(Path.Combine(target, BgiJsArchive.ReceiptFile));
         if (unmanaged && (automatic || blockedThrough != null))
             throw new InvalidDataException("存在手动安装的同名脚本，已保留原文件。");
-        Receipt? current = existing && !unmanaged ? RequireReceipt(target, owner, script.Id) : null;
-        if (automatic && current is not null &&
+        Receipt? current = checkLegacy || (existing && !unmanaged) ? RequireReceipt(previous, owner, script.Id) : null;
+        if (current != null && ((automatic &&
             (new Version(current.Version) >= new Version(version.Version) ||
-                current.BlockedThrough is { } pin && new Version(pin) >= new Version(version.Version)))
-            return current;
-        if (current is not null && current.Version == version.Version && current.BlockedThrough == blockedThrough)
-            return current;
+             current.BlockedThrough is { } pin && new Version(pin) >= new Version(version.Version))) ||
+            (current.Version == version.Version && current.BlockedThrough == blockedThrough)))
+        {
+            if (checkLegacy)
+            {
+                var metadata = BgiJsArchive.Inspect(source, cancellationToken);
+                if (metadata.Name != script.Name || metadata.Version != version.Version)
+                    throw new InvalidDataException("下载的脚本名称或版本与仓库不一致。");
+                foreach (var _ in EnumerateFiles(legacy, cancellationToken)) { }
+                cancellationToken.ThrowIfCancellationRequested();
+                Directory.Move(legacy, target);
+            }
+            return current with { Folder = name };
+        }
 
         try
         {
             CreateDirectory(work.FullName, "staging");
-            using var source = new MemoryStream(archive, writable: false);
             var manifest = BgiJsArchive.Extract(source, staging, cancellationToken);
-            if (manifest.Name != name || manifest.Version != version.Version)
+            if (manifest.Name != script.Name || manifest.Version != version.Version)
                 throw new InvalidDataException("下载的脚本名称或版本与仓库不一致。");
             var releasedFiles = EnumerateFiles(staging, cancellationToken)
                 .ToDictionary(file => Relative(staging, file), Digest, StringComparer.OrdinalIgnoreCase);
-            var receipt = new Receipt(owner, script.Id, version.Version, blockedThrough, releasedFiles);
+            var receipt = new Receipt(owner, script.Id, version.Version, blockedThrough, releasedFiles, name);
 
             if (unmanaged)
             {
@@ -87,21 +103,42 @@ internal static class BgiJsInstall
             }
 
             if (current != null)
-                PreserveUserFiles(target, staging, current, releasedFiles, cancellationToken);
+                PreserveUserFiles(previous, staging, current, releasedFiles, cancellationToken);
             WriteReceipt(Path.Combine(staging, BgiJsArchive.ReceiptFile), receipt);
             cancellationToken.ThrowIfCancellationRequested();
             BgiJsArchive.CheckPath(scripts);
-            if (current != null) Directory.Move(target, backup);
+            if (current != null) Directory.Move(previous, backup);
             try { Directory.Move(staging, target); }
             catch
             {
-                if (current != null && !Path.Exists(target)) Directory.Move(backup, target);
+                if (current != null && !Path.Exists(previous)) Directory.Move(backup, previous);
                 throw;
             }
             TryDeleteTree(backup);
             return receipt;
         }
         finally { TryDeleteTree(staging); }
+    }
+
+    private static void RecoverBackup(string backup, string target, string owner, string scriptId)
+    {
+        if (!Path.Exists(backup)) return;
+        RequireReceipt(backup, owner, scriptId);
+        if (Path.Exists(target))
+        {
+            RequireReceipt(target, owner, scriptId);
+            DeleteTree(backup);
+        }
+        else Directory.Move(backup, target);
+    }
+
+    private static FileStream LockDirectory(DirectoryInfo workspace, string name, out DirectoryInfo work)
+    {
+        string key = Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(name.ToUpperInvariant())));
+        work = CreateDirectory(workspace.FullName, key);
+        string path = Path.Combine(work.FullName, "install.lock");
+        if (Path.Exists(path)) BgiJsArchive.CheckPath(new FileInfo(path));
+        return new FileStream(path, FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None);
     }
 
     private static DirectoryInfo CreateDirectory(string parent, string leaf)

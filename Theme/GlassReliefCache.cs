@@ -6,9 +6,9 @@ namespace SoulLink.Theme;
 
 internal sealed class GlassReliefCache
 {
-    internal readonly record struct Plate(Rect Bounds, double Radius, int Pattern);
+    internal readonly record struct Plate(Rect Bounds, double Radius, int Pattern, CornerRadius? Corners = null);
     internal sealed record Scene(DrawingBrush Brush, GeometryGroup Mask);
-    private readonly record struct MaterialKey(Size Size, double Radius, int Pattern);
+    private readonly record struct MaterialKey(Size Size, double Radius, int Pattern, CornerRadius? Corners);
 
     private const int MaterialLimit = 128;
     private readonly Dictionary<MaterialKey, DrawingGroup> _materials = new();
@@ -44,7 +44,7 @@ internal sealed class GlassReliefCache
             {
                 var plate = plates[i];
                 Draw(plate, context, palette);
-                var glass = new RectangleGeometry(plate.Bounds, plate.Radius, plate.Radius);
+                var glass = GlassMaterial.Outline(plate.Bounds, plate.Radius, plate.Corners);
                 mask.Children.Add(page.Contains(plate.Bounds) ? glass : new CombinedGeometry(GeometryCombineMode.Intersect, glass, pageMask));
             }
             context.Pop();
@@ -79,13 +79,13 @@ internal sealed class GlassReliefCache
 
     private void Draw(Plate plate, DrawingContext context, DesktopPalette palette)
     {
-        var key = new MaterialKey(plate.Bounds.Size, plate.Radius, plate.Pattern);
+        var key = new MaterialKey(plate.Bounds.Size, plate.Radius, plate.Pattern, plate.Corners);
         if (!_materials.TryGetValue(key, out var material))
         {
             // Resizing can generate many intermediate sizes. Bound the cache per window.
             if (_materials.Count >= MaterialLimit) _materials.Clear();
             material = new DrawingGroup();
-            using (var drawing = material.Open()) GlassMaterial.Draw(drawing, new Rect(key.Size), key.Radius, palette, key.Pattern);
+            using (var drawing = material.Open()) GlassMaterial.Draw(drawing, new Rect(key.Size), key.Radius, palette, key.Pattern, key.Corners);
             material.Freeze();
             _materials.Add(key, material);
         }

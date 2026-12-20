@@ -4,105 +4,248 @@
              xmlns:ctl="clr-namespace:SoulLink.Controls"
              FontFamily="{StaticResource UiFont}">
 
-    <Grid>
-        <Grid.RowDefinitions>
-            <RowDefinition Height="Auto" />
-            <RowDefinition Height="*" />
-        </Grid.RowDefinitions>
-        <DockPanel Margin="4,0,4,16">
-            <Button DockPanel.Dock="Right" x:Name="BtnRefresh" Style="{StaticResource DesktopLink}"
-                    VerticalAlignment="Top" Click="BtnRefresh_Click" Padding="10,5"
-                    ToolTip="刷新 Windows 账户与会话状态" AutomationProperties.Name="刷新账号与会话" Content="刷新" />
-            <StackPanel>
-                <TextBlock Text="账号与会话" FontSize="24" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
-                <TextBlock Text="Windows 用户 · 代理投送" FontSize="12" Margin="0,6,0,0"
-                           Foreground="{DynamicResource TextSecondary}" />
-                <TextBlock x:Name="SubTitle" FontSize="11" Margin="0,4,0,0" TextTrimming="CharacterEllipsis"
-                           Foreground="{DynamicResource TextSecondary}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
-            </StackPanel>
-        </DockPanel>
+    <UserControl.Resources>
+        <Style x:Key="AccountSection" TargetType="RadioButton">
+            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="Margin" Value="0,3,9,3" />
+            <Setter Property="FontSize" Value="13" />
+            <Setter Property="Cursor" Value="Hand" />
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="RadioButton">
+                        <Border x:Name="Surface" Background="{TemplateBinding Background}" Padding="10,8"
+                                CornerRadius="{DynamicResource GlassControlRadius}">
+                            <ContentPresenter VerticalAlignment="Center" />
+                        </Border>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource HoverFill}" />
+                            </Trigger>
+                            <Trigger Property="IsChecked" Value="True">
+                                <Setter TargetName="Surface" Property="Background" Value="{DynamicResource DesktopSelection}" />
+                                <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                                <Setter Property="FontWeight" Value="SemiBold" />
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
+        <Style x:Key="AccountRow" TargetType="Border">
+            <Setter Property="Padding" Value="20,17" />
+            <Setter Property="Background" Value="Transparent" />
+            <Setter Property="BorderBrush" Value="{DynamicResource StrokeSoft}" />
+            <Setter Property="BorderThickness" Value="0,1,0,0" />
+            <Style.Triggers>
+                <Trigger Property="IsMouseOver" Value="True">
+                    <Setter Property="Background" Value="{DynamicResource HoverFill}" />
+                </Trigger>
+            </Style.Triggers>
+        </Style>
+        <Style x:Key="AccountTitle" TargetType="TextBlock">
+            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+            <Setter Property="FontWeight" Value="SemiBold" />
+            <Setter Property="FontSize" Value="14" />
+        </Style>
+    </UserControl.Resources>
 
-        <ScrollViewer Grid.Row="1" x:Name="UserScroll" VerticalScrollBarVisibility="Auto"
-                      HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Windows 会话与账户管理"
-                      FocusVisualStyle="{StaticResource CompactKeyboardFocusVisual}">
-            <StackPanel Margin="0,0,5,12">
-                <Border Style="{StaticResource DesktopCard}" Padding="14,12">
-                    <StackPanel>
-                        <DockPanel Margin="3,0,1,8">
-                            <Button x:Name="BtnShowNewUser" DockPanel.Dock="Right" Style="{StaticResource DesktopButton}"
-                                    Content="添加用户" Click="BtnShowNewUser_Click" FontSize="12" Padding="12,6" />
-                            <TextBlock x:Name="UserSummary" DockPanel.Dock="Right" TextTrimming="CharacterEllipsis"
-                                       Margin="8,0,12,0" VerticalAlignment="Center" FontSize="11"
-                                       Foreground="{DynamicResource TextSecondary}" />
-                            <TextBlock Text="Windows 会话" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"
-                                       Foreground="{DynamicResource TextPrimary}" />
-                        </DockPanel>
-                        <Border x:Name="NewUserPanel" Visibility="Collapsed" Style="{StaticResource GlassCardStrong}"
-                                Padding="14,11" Margin="0,2,0,12">
-                            <StackPanel Width="420" HorizontalAlignment="Left">
-                                <TextBlock Text="添加 Windows 用户" FontSize="15" FontWeight="SemiBold"
-                                           Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,8" />
-                                <TextBlock Text="昵称（可留空，与用户名相同）" FontSize="11"
-                                           Foreground="{DynamicResource TextSecondary}" Margin="0,2,0,4" />
-                                <TextBox x:Name="NewNickBox" AutomationProperties.Name="昵称" Style="{StaticResource GlassTextBox}"
-                                         Padding="10,0" Height="34" FontSize="12" VerticalContentAlignment="Center"
-                                         TextChanged="NewField_TextChanged" />
-                                <TextBlock Text="Windows 用户名" FontSize="11"
-                                           Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,4" />
-                                <TextBox x:Name="NewUserBox" AutomationProperties.Name="Windows 用户名" Style="{StaticResource GlassTextBox}"
-                                         Padding="10,0" Height="34" FontSize="12" VerticalContentAlignment="Center"
-                                         FontFamily="{StaticResource MonoFont}" TextChanged="NewField_TextChanged" />
-                                <TextBlock Text="密码（至少 6 位，不含用户名）" FontSize="11"
-                                           Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,4" />
-                                <PasswordBox x:Name="NewPwdBox" AutomationProperties.Name="密码" Style="{StaticResource GlassPasswordBox}"
+    <DockPanel>
+        <DockPanel DockPanel.Dock="Top" Height="68">
+            <Button DockPanel.Dock="Right" x:Name="BtnRefresh" Style="{StaticResource DesktopButton}"
+                    VerticalAlignment="Center" Click="BtnRefresh_Click" Padding="12,7"
+                    ToolTip="刷新 Windows 账户与会话状态" AutomationProperties.Name="刷新账号与会话" Content="刷新" />
+            <TextBlock Text="账号与会话" Style="{StaticResource PageHeading}" />
+        </DockPanel>
+        <Border DockPanel.Dock="Top" Style="{StaticResource DesktopCard}" Padding="12,5,3,5" Margin="0,0,0,10">
+            <WrapPanel x:Name="SectionTabs" KeyboardNavigation.TabNavigation="Once">
+                <RadioButton x:Name="UsersTab" Content="Windows 账户" Style="{StaticResource AccountSection}" IsChecked="True" />
+                <RadioButton x:Name="SessionsTab" Content="Windows 会话" Style="{StaticResource AccountSection}" />
+                <RadioButton x:Name="ProfilesTab" Content="RDP 设置" ToolTip="管理已保存的连接、代理投送和 RDP Wrapper" Style="{StaticResource AccountSection}" />
+                <RadioButton x:Name="PolicyTab" Content="组策略" Style="{StaticResource AccountSection}" />
+                <RadioButton x:Name="LogsTab" Content="操作日志" Style="{StaticResource AccountSection}" />
+            </WrapPanel>
+        </Border>
+        <Grid>
+            <ScrollViewer x:Name="UserScroll" VerticalScrollBarVisibility="Auto"
+                          HorizontalScrollBarVisibility="Disabled" AutomationProperties.Name="Windows 会话与账户管理"
+                          FocusVisualStyle="{StaticResource CompactKeyboardFocusVisual}">
+                <StackPanel Margin="0,0,0,12">
+                    <Border x:Name="UsersSection" Style="{StaticResource DesktopCard}" Padding="0">
+                        <StackPanel>
+                            <DockPanel Margin="20,17" MinHeight="44">
+                                <Button x:Name="BtnShowNewUser" DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}"
+                                        Content="添加用户" Click="BtnShowNewUser_Click" FontSize="13" Padding="13,7" VerticalAlignment="Center" />
+                                <Button DockPanel.Dock="Right" Style="{StaticResource DesktopButton}" Margin="0,0,9,0"
+                                        VerticalAlignment="Center" Content="导入用户" Click="ImportUsers_Click" />
+                                <StackPanel>
+                                    <TextBlock x:Name="AccountsHeading" Text="本机 Windows 账户" Style="{StaticResource AccountTitle}" />
+                                    <TextBlock x:Name="UserSummary" ToolTip="{Binding Text, ElementName=SubTitle}" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" FontSize="12" Margin="0,4,0,0" />
+                                    <TextBlock x:Name="SubTitle" Visibility="Collapsed" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" FontSize="12" Margin="0,3,0,0" />
+                                </StackPanel>
+                            </DockPanel>
+                            <Border x:Name="NewUserPanel" Visibility="Collapsed" Style="{StaticResource GlassCardStrong}"
+                                    Padding="14,11" Margin="20,2,20,12">
+                                <StackPanel Width="420" HorizontalAlignment="Left">
+                                    <TextBlock Text="添加 Windows 用户" FontSize="15" FontWeight="SemiBold"
+                                               Foreground="{DynamicResource TextPrimary}" Margin="0,0,0,8" />
+                                    <TextBlock Text="昵称（可留空，与用户名相同）" FontSize="11"
+                                               Foreground="{DynamicResource TextSecondary}" Margin="0,2,0,4" />
+                                    <TextBox x:Name="NewNickBox" AutomationProperties.Name="昵称" Style="{StaticResource GlassTextBox}"
                                              Padding="10,0" Height="34" FontSize="12" VerticalContentAlignment="Center"
-                                             PasswordChanged="NewPassword_Changed" />
-                                <TextBlock Text="再次输入密码" FontSize="11"
-                                           Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,4" />
-                                <PasswordBox x:Name="NewPwd2Box" AutomationProperties.Name="再次输入密码" Style="{StaticResource GlassPasswordBox}"
+                                             TextChanged="NewField_TextChanged" />
+                                    <TextBlock Text="Windows 用户名" FontSize="11"
+                                               Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,4" />
+                                    <TextBox x:Name="NewUserBox" AutomationProperties.Name="Windows 用户名" Style="{StaticResource GlassTextBox}"
                                              Padding="10,0" Height="34" FontSize="12" VerticalContentAlignment="Center"
-                                             PasswordChanged="NewPassword_Changed" />
-                                <TextBlock x:Name="NewValidText" FontSize="11" Foreground="{DynamicResource RoseBrush}"
-                                           TextWrapping="Wrap" Margin="0,6,0,4" MinHeight="13" />
-                                <CheckBox x:Name="NewRemoteCheck" Style="{StaticResource GlassCheckBox}" Content="允许远程登录"
-                                          IsChecked="True" FontSize="12" Margin="0,2" />
-                                <CheckBox x:Name="NewAdminCheck" Style="{StaticResource GlassCheckBox}" Content="管理员权限"
-                                          FontSize="12" Margin="0,2" />
-                                <CheckBox x:Name="NewNeverExpireCheck" Style="{StaticResource GlassCheckBox}" Content="密码永不过期"
-                                          IsChecked="True" FontSize="12" Margin="0,2" />
-                                <CheckBox x:Name="NewHideCheck" Style="{StaticResource GlassCheckBox}" Content="登录界面隐藏"
-                                          FontSize="12" Margin="0,2" />
-                                <CheckBox x:Name="NewConfigCheck" Style="{StaticResource GlassCheckBox}" Content="同时创建 SoulLink 连接配置"
-                                          IsChecked="True" FontSize="12" Margin="0,2,0,4" />
-                                <TextBlock x:Name="NewHostText" FontSize="11" Foreground="{DynamicResource TextSecondary}"
-                                           TextWrapping="Wrap" Margin="0,0,0,5" />
-                                <ctl:HintButton x:Name="BtnCreateUser" Style="{StaticResource HintPrimaryButton}" Padding="12,6"
-                                                HorizontalAlignment="Stretch" Click="CreateUser_Click" Content="创建用户"
-                                                FontSize="12" Margin="0,4,0,2" />
+                                             FontFamily="{StaticResource MonoFont}" TextChanged="NewField_TextChanged" />
+                                    <TextBlock Text="密码（至少 6 位，不含用户名）" FontSize="11"
+                                               Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,4" />
+                                    <PasswordBox x:Name="NewPwdBox" AutomationProperties.Name="密码" Style="{StaticResource GlassPasswordBox}"
+                                                 Padding="10,0" Height="34" FontSize="12" VerticalContentAlignment="Center"
+                                                 PasswordChanged="NewPassword_Changed" />
+                                    <TextBlock Text="再次输入密码" FontSize="11"
+                                               Foreground="{DynamicResource TextSecondary}" Margin="0,8,0,4" />
+                                    <PasswordBox x:Name="NewPwd2Box" AutomationProperties.Name="再次输入密码" Style="{StaticResource GlassPasswordBox}"
+                                                 Padding="10,0" Height="34" FontSize="12" VerticalContentAlignment="Center"
+                                                 PasswordChanged="NewPassword_Changed" />
+                                    <TextBlock x:Name="NewValidText" FontSize="11" Foreground="{DynamicResource RoseBrush}"
+                                               TextWrapping="Wrap" Margin="0,6,0,4" MinHeight="13" />
+                                    <CheckBox x:Name="NewRemoteCheck" Style="{StaticResource GlassCheckBox}" Content="允许远程登录"
+                                              IsChecked="True" FontSize="12" Margin="0,2" />
+                                    <CheckBox x:Name="NewAdminCheck" Style="{StaticResource GlassCheckBox}" Content="管理员权限"
+                                              FontSize="12" Margin="0,2" />
+                                    <CheckBox x:Name="NewNeverExpireCheck" Style="{StaticResource GlassCheckBox}" Content="密码永不过期"
+                                              IsChecked="True" FontSize="12" Margin="0,2" />
+                                    <CheckBox x:Name="NewHideCheck" Style="{StaticResource GlassCheckBox}" Content="登录界面隐藏"
+                                              FontSize="12" Margin="0,2" />
+                                    <CheckBox x:Name="NewConfigCheck" Style="{StaticResource GlassCheckBox}" Content="同时创建 SoulLink 连接配置"
+                                              IsChecked="True" FontSize="12" Margin="0,2,0,4" />
+                                    <TextBlock x:Name="NewHostText" FontSize="11" Foreground="{DynamicResource TextSecondary}"
+                                               TextWrapping="Wrap" Margin="0,0,0,5" />
+                                    <ctl:HintButton x:Name="BtnCreateUser" Style="{StaticResource HintPrimaryButton}" Padding="12,6"
+                                                    HorizontalAlignment="Stretch" Click="CreateUser_Click" Content="创建用户"
+                                                    FontSize="12" Margin="0,4,0,2" />
+                                </StackPanel>
+                            </Border>
+                            <StackPanel x:Name="UserList" />
+                            <TextBlock x:Name="NoUserHint" Text="正在读取用户列表…" Style="{StaticResource Caption}"
+                                       Margin="8,8" />
+                        </StackPanel>
+                    </Border>
+                    <Border x:Name="OthersSection" Visibility="Collapsed" Style="{StaticResource DesktopCard}" Padding="20,17" Margin="0,15,0,0">
+                            <Expander x:Name="OtherUsersPanel" Visibility="Collapsed" Margin="0"
+                                      Header="其他 Windows 账户" Style="{StaticResource DesktopExpander}">
+                                <StackPanel Margin="0,7,0,0">
+                                    <TextBlock Text="系统内置账户仅供查看。" FontSize="11"
+                                               Foreground="{DynamicResource TextSecondary}" Margin="4,0,0,6"/>
+                                    <StackPanel x:Name="OtherUserList" />
+                                </StackPanel>
+                            </Expander>
+                    </Border>
+
+                    <Border x:Name="SessionsSection" Visibility="Collapsed" Style="{StaticResource DesktopCard}" Padding="0">
+                        <StackPanel>
+                            <DockPanel Margin="20,17">
+                                <CheckBox DockPanel.Dock="Right" x:Name="AutoSessions" Content="自动刷新" IsChecked="True"
+                                          VerticalAlignment="Center" Style="{StaticResource GlassCheckBox}" />
+                                <StackPanel>
+                                    <TextBlock x:Name="SessionCount" Text="Windows 会话" Style="{StaticResource AccountTitle}" />
+                                    <TextBlock x:Name="SessionTime" Margin="0,4,0,0" TextWrapping="Wrap" Style="{StaticResource Caption}" />
+                                </StackPanel>
+                            </DockPanel>
+                            <StackPanel x:Name="SessionRows" />
+                        </StackPanel>
+                    </Border>
+                    <Grid x:Name="ProfilesSection" Visibility="Collapsed">
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition Width="*" />
+                            <ColumnDefinition x:Name="DeliveryColumn" Width="0" />
+                        </Grid.ColumnDefinitions>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Border VerticalAlignment="Top" Style="{StaticResource DesktopCard}" Padding="0">
+                            <StackPanel>
+                                <DockPanel Margin="16,12">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource DesktopButton}" Content="连接设置" VerticalAlignment="Center" Click="GeneralSettings_Click" />
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource DesktopLink}" Content="导入用户" Margin="0,0,9,0" VerticalAlignment="Center" Click="ImportUsers_Click" />
+                                    <StackPanel>
+                                        <TextBlock Text="已保存连接" Style="{StaticResource AccountTitle}" />
+                                        <TextBlock Text="断开画面后 Windows 会话仍可保留。" Margin="0,4,0,0" TextWrapping="Wrap" Style="{StaticResource Caption}" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <StackPanel x:Name="ProfileRows" />
                             </StackPanel>
                         </Border>
-                        <StackPanel x:Name="UserList" />
-                        <TextBlock x:Name="NoUserHint" Text="正在读取用户列表…" Style="{StaticResource Caption}"
-                                   Margin="8,8" />
-                        <Expander x:Name="OtherUsersPanel" Visibility="Collapsed" Margin="0,8,0,0"
-                                  Header="其他 Windows 账户" Style="{StaticResource DesktopExpander}">
-                            <StackPanel Margin="0,7,0,0">
-                                <TextBlock Text="系统内置账户仅供查看。" FontSize="11"
-                                           Foreground="{DynamicResource TextSecondary}" Margin="4,0,0,6"/>
-                                <StackPanel x:Name="OtherUserList" />
+                        <Border x:Name="AgentSection" Grid.Row="1" VerticalAlignment="Top" Margin="0,12,0,0" Style="{StaticResource DesktopCard}" Padding="0">
+                            <StackPanel>
+                                <DockPanel Margin="16,12">
+                                    <Button DockPanel.Dock="Right" Style="{StaticResource PrimaryButton}" Content="全部重投" Padding="13,7"
+                                            VerticalAlignment="Center" Click="RedeployAll_Click" ToolTip="重新扫描自动连接账号并投送代理" />
+                                    <StackPanel>
+                                        <TextBlock Text="代理投送" Style="{StaticResource AccountTitle}" />
+                                        <TextBlock Text="命令通道和远程画面分别连接。" TextWrapping="Wrap" Margin="0,4,0,0" Style="{StaticResource Caption}" />
+                                    </StackPanel>
+                                </DockPanel>
+                                <StackPanel x:Name="AgentRows" />
                             </StackPanel>
-                        </Expander>
-                    </StackPanel>
-                </Border>
+                        </Border>
+                        <Expander x:Name="WrapperSection" Grid.Row="2" Grid.ColumnSpan="2" Header="RDP Wrapper" Style="{StaticResource DesktopExpander}" Margin="0,11,0,0">
+                            <Border Style="{StaticResource DesktopCard}" Padding="12,8" Margin="0,6,0,0">
+                                <Grid>
+                                    <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
+                                    <Grid>
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <TextBlock Text="安装目录" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}" />
+                                        <TextBox Grid.Column="1" x:Name="WrapDirBox" Style="{StaticResource GlassTextBox}" Margin="6,0,4,0" Height="22" Padding="6,0" FontSize="10" FontFamily="{StaticResource MonoFont}" VerticalContentAlignment="Center" AutomationProperties.Name="RDP Wrapper 安装目录" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                        <Button Grid.Column="2" x:Name="BtnBrowseWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Click="BtnBrowseWrap_Click" Content="选择目录" />
+                                    </Grid>
+                                    <Grid Grid.Row="1" Margin="0,2,0,0">
+                                        <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
+                                        <Grid Margin="0,0,6,0">
+                                            <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" MaxWidth="98" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
+                                            <TextBlock x:Name="WrapStatusText" Text="检测中…" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextSecondary}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                            <TextBlock Grid.Column="1" x:Name="WrapDetail" FontSize="9" Margin="5,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextMuted}" FontFamily="{StaticResource MonoFont}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
+                                        </Grid>
+                                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                                            <Button x:Name="BtnRestoreWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Click="BtnRestoreWrap_Click" Content="恢复" />
+                                            <Button x:Name="BtnInstallWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Margin="4,0,0,0" Click="BtnInstallWrap_Click" Content="安装并重启服务" />
+                                        </StackPanel>
+                                    </Grid>
+                                </Grid>
+                            </Border>
 
-                <Expander x:Name="RdpPolicyEditor" Header="远程桌面组策略（本机全局）" Style="{StaticResource DesktopExpander}"
-                          Margin="0,11,0,0" Expanded="RdpPolicyEditor_Expanded">
-                    <Border Style="{StaticResource DesktopCard}" Padding="12,10" Margin="0,6,0,0">
+                        </Expander>
+                    </Grid>
+                    <Expander x:Name="OperationsPanel" Visibility="Collapsed" Header="操作日志" Style="{StaticResource DesktopExpander}" Margin="0,8,0,0">
+                        <Border Style="{StaticResource DesktopCard}" Padding="12,8" Margin="0,6,0,0">
+                            <DockPanel>
+                                <Button DockPanel.Dock="Top" HorizontalAlignment="Right" Style="{StaticResource DesktopLink}"
+                                        Padding="8,4" Click="BtnClearLog_Click" Content="清空" FontSize="11" />
+                                <ScrollViewer x:Name="LogScroll" VerticalScrollBarVisibility="Auto" MaxHeight="520"
+                                              AutomationProperties.Name="账号与会话操作日志">
+                                    <TextBlock x:Name="LogText" FontSize="11" LineHeight="16" FontFamily="{StaticResource MonoFont}"
+                                               Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
+                                </ScrollViewer>
+                            </DockPanel>
+                        </Border>
+                    </Expander>
+                </StackPanel>
+            </ScrollViewer>
+            <Expander x:Name="RdpPolicyEditor" Visibility="Collapsed" Header="远程桌面组策略（本机全局）" Style="{StaticResource DesktopExpander}"
+                      Margin="0" Expanded="RdpPolicyEditor_Expanded">
+                <Border Style="{StaticResource DesktopCard}" Padding="12,10" Margin="0,6,0,0">
+                    <Grid>
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="*" />
+                        </Grid.RowDefinitions>
                         <StackPanel>
-                            <TextBlock Text="适用于本机所有用户的 RDP 会话，无法按单个用户设置。"
+                            <TextBlock Text="适用于本机所有用户。预设仅调整画质、图形优化、压缩和 AVC 444，可逐项修改。同步需管理员确认，不会自动重启。"
                                        FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
-                            <TextBlock Text="预设只调整画质、图形优化、压缩和 AVC 444。同步前可逐项修改，需管理员确认，不会自动重启。"
-                                       Margin="0,3,0,0" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
                             <TextBlock Text="长期挂机建议保留自动重连，不设会话时限。无人观看时可在远控工具栏选自动模式。"
                                        Margin="0,3,0,0" FontSize="11" TextWrapping="Wrap" Foreground="{DynamicResource TextSecondary}" />
                             <WrapPanel Margin="0,8,0,0">
@@ -138,56 +281,16 @@
                             <TextBlock x:Name="RdpPolicyDraftStatusText" FontSize="11" TextWrapping="Wrap" Margin="0,2,0,0"
                                        Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite"
                                        Visibility="Collapsed" />
-                            <ScrollViewer x:Name="RdpPolicyList" MaxHeight="350" Margin="0,7,0,0" Visibility="Collapsed"
-                                          VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="True"
-                                          FocusVisualStyle="{StaticResource CompactKeyboardFocusVisual}"
-                                          AutomationProperties.Name="逐项远程桌面设置">
-                                <StackPanel x:Name="RdpPolicyRows" Margin="0,0,6,0" />
-                            </ScrollViewer>
                         </StackPanel>
-                    </Border>
-                </Expander>
-
-                <Expander Header="RDP Wrapper" Style="{StaticResource DesktopExpander}" Margin="0,11,0,0">
-                    <Border Style="{StaticResource DesktopCard}" Padding="12,8" Margin="0,6,0,0">
-                        <Grid>
-                            <Grid.RowDefinitions><RowDefinition Height="Auto" /><RowDefinition Height="Auto" /></Grid.RowDefinitions>
-                            <Grid>
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" /><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <TextBlock Text="安装目录" FontSize="11" FontWeight="SemiBold" VerticalAlignment="Center" Foreground="{DynamicResource TextPrimary}" />
-                                <TextBox Grid.Column="1" x:Name="WrapDirBox" Style="{StaticResource GlassTextBox}" Margin="6,0,4,0" Height="22" Padding="6,0" FontSize="10" FontFamily="{StaticResource MonoFont}" VerticalContentAlignment="Center" AutomationProperties.Name="RDP Wrapper 安装目录" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
-                                <Button Grid.Column="2" x:Name="BtnBrowseWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Click="BtnBrowseWrap_Click" Content="选择目录" />
-                            </Grid>
-                            <Grid Grid.Row="1" Margin="0,2,0,0">
-                                <Grid.ColumnDefinitions><ColumnDefinition Width="*" /><ColumnDefinition Width="Auto" /></Grid.ColumnDefinitions>
-                                <Grid Margin="0,0,6,0">
-                                    <Grid.ColumnDefinitions><ColumnDefinition Width="Auto" MaxWidth="98" /><ColumnDefinition Width="*" /></Grid.ColumnDefinitions>
-                                    <TextBlock x:Name="WrapStatusText" Text="检测中…" FontSize="10" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextSecondary}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
-                                    <TextBlock Grid.Column="1" x:Name="WrapDetail" FontSize="9" Margin="5,0,0,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextMuted}" FontFamily="{StaticResource MonoFont}" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
-                                </Grid>
-                                <StackPanel Grid.Column="1" Orientation="Horizontal">
-                                    <Button x:Name="BtnRestoreWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Click="BtnRestoreWrap_Click" Content="恢复" />
-                                    <Button x:Name="BtnInstallWrap" Style="{StaticResource GhostButton}" FontSize="10.5" Padding="7,2" Margin="4,0,0,0" Click="BtnInstallWrap_Click" Content="安装并重启服务" />
-                                </StackPanel>
-                            </Grid>
-                        </Grid>
-                    </Border>
-
-                </Expander>
-                <Expander x:Name="OperationsPanel" Header="操作日志" Style="{StaticResource DesktopExpander}" Margin="0,8,0,0">
-                    <Border Style="{StaticResource DesktopCard}" Padding="12,8" Margin="0,6,0,0">
-                        <DockPanel>
-                            <Button DockPanel.Dock="Top" HorizontalAlignment="Right" Style="{StaticResource DesktopLink}"
-                                    Padding="8,4" Click="BtnClearLog_Click" Content="清空" FontSize="11" />
-                            <ScrollViewer x:Name="LogScroll" VerticalScrollBarVisibility="Auto" MaxHeight="178"
-                                          AutomationProperties.Name="账号与会话操作日志">
-                                <TextBlock x:Name="LogText" FontSize="11" LineHeight="16" FontFamily="{StaticResource MonoFont}"
-                                           Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" />
-                            </ScrollViewer>
-                        </DockPanel>
-                    </Border>
-                </Expander>
-            </StackPanel>
-        </ScrollViewer>
-    </Grid>
+                        <ScrollViewer x:Name="RdpPolicyList" Grid.Row="1" Margin="0,7,0,0" Visibility="Collapsed"
+                                      VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled" Focusable="True"
+                                      FocusVisualStyle="{StaticResource CompactKeyboardFocusVisual}"
+                                      AutomationProperties.Name="逐项远程桌面设置">
+                            <StackPanel x:Name="RdpPolicyRows" Margin="0,0,6,0" />
+                        </ScrollViewer>
+                    </Grid>
+                </Border>
+            </Expander>
+        </Grid>
+    </DockPanel>
 </UserControl>

@@ -15,6 +15,7 @@ public sealed class TrustedBgiPlugin : IDesktopSidebarModule
     private Task _work = Task.CompletedTask;
     private Task _presence = Task.CompletedTask;
     private string _device = "";
+    private string? _lastPresence;
     private object? _session;
     public string Id => BgiTrust.ModuleId;
 
@@ -68,9 +69,17 @@ public sealed class TrustedBgiPlugin : IDesktopSidebarModule
         {
             await RemoteLink.TrustRequestAsync((online ? "pulse/" : "offline/") + _device, new { }, timeout.Token)
                 .ConfigureAwait(false);
+            Record("ok");
         }
-        catch (OperationCanceledException) { }
-        catch (Exception ex) { App.AppendErrorLog("BgiTrust.Presence", ex); }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (OperationCanceledException) { Record("timeout"); }
+        catch (Exception ex) { Record("failed reason=" + ex.GetType().Name); }
+
+        void Record(string result)
+        {
+            string status = $"operation=presence online={online} result={result}";
+            if (Interlocked.Exchange(ref _lastPresence, status) != status) ApplicationLog.Write(Id, status);
+        }
     }
 
     public FrameworkElement CreateLobbyView() => new BgiTrustPage();

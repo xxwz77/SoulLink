@@ -4,7 +4,7 @@ namespace SoulLink.CoopSeat;
 
 internal enum SeatMotion { Normal, Climbing, Flying }
 
-internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
+internal sealed partial class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
 {
     internal static readonly Rect MiniMap = new(62, 19, 212, 212);
     internal static readonly Point MiniMapCenter = new(MiniMap.X + MiniMap.Width / 2, MiniMap.Y + MiniMap.Height / 2);
@@ -21,32 +21,52 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
         ambiguous = false;
         if (frame.Width != 1920 || frame.Height != 1080 || Slider(frame) == null) return null;
         string icon = kind == "Goddess" ? "StatueOfTheSeven.png" : "TeleportWaypoint.png";
-        if (Find(frame, icon, MapPointList, minimum: .83) is not { } hit ||
-            !ChoiceLabel(frame, hit)) return null;
-        var rows = new List<Point> { hit };
-        var pending = new Stack<(int Top, int Bottom)>();
-        pending.Push((MapPointList.Top, hit.Y - 33));
-        pending.Push((hit.Y + 33, MapPointList.Bottom));
-        while (pending.TryPop(out var range))
+        bool checkLayer = layered.HasValue && kind == "TeleportWaypoint";
+        Point? first = null, second = null;
+        if (!Scan(MapPointList.Top, MapPointList.Bottom))
         {
-            if (range.Item2 - range.Item1 < 40) continue;
-            var strip = new Rect(MapPointList.X, range.Item1, MapPointList.Width, range.Item2 - range.Item1);
-            if (Find(frame, icon, strip, minimum: .83) is not { } other || !ChoiceLabel(frame, other)) continue;
             ambiguous = true;
-            if (layered == null || kind != "TeleportWaypoint" || rows.Count >= 2) return null;
-            rows.Add(other);
-            pending.Push((range.Top, other.Y - 33));
-            pending.Push((other.Y + 33, range.Bottom));
+            return null;
         }
-        if (rows.Count == 2)
+        if (first is not { } hit) return null;
+        if (checkLayer)
         {
-            var a = MenuLayer(rows[0]);
-            var b = MenuLayer(rows[1]);
-            if (!a.HasValue || !b.HasValue || a == b) return null;
-            hit = a == layered ? rows[0] : rows[1];
-            ambiguous = false;
+            var a = MenuLayer(hit);
+            if (second is { } other)
+            {
+                var b = MenuLayer(other);
+                if (!a.HasValue || !b.HasValue || a == b)
+                {
+                    ambiguous = true;
+                    return null;
+                }
+                if (a != layered) hit = other;
+            }
+            else if (a.HasValue && a != layered)
+            {
+                ambiguous = true;
+                return null;
+            }
         }
         return new Point(hit.X + 86, hit.Y);
+
+        bool Scan(int top, int bottom)
+        {
+            if (bottom - top < 40) return true;
+            var strip = new Rect(MapPointList.X, top, MapPointList.Width, bottom - top);
+            if (Find(frame, icon, strip, minimum: .83) is not { } p) return true;
+            // A bare map pin can outscore a menu row. Split at its centre
+            // so a nearby label still gets its own template match.
+            bool row = ChoiceLabel(frame, p);
+            if (row)
+            {
+                if (first == null) first = p;
+                else if (checkLayer && second == null) second = p;
+                else return false;
+            }
+            int gap = row ? 33 : 0;
+            return Scan(top, p.Y - gap) && Scan(p.Y + gap, bottom);
+        }
 
         bool? MenuLayer(Point p)
         {
@@ -90,7 +110,7 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
             label = new Point((words.Min(w => w.X) + words.Max(w => w.X + w.Width)) / 2,
                 (words.Min(w => w.Y) + words.Max(w => w.Y + w.Height)) / 2);
         }
-        return Math.Abs(label.Value.Y - pin.Y) <= 20 ? label : null;
+        return Math.Abs(label.Value.Y - pin.Y) <= 20 && PlainTeleportCaption(frame, label.Value) ? label : null;
     }
 
     internal Point? WaypointBesidePlayer(Mat frame, Point projected)
@@ -170,20 +190,20 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
 
     // Keep both ends outside the quest list and map controls. Once the map follows
     // a held drag, the terrain under the initial contact follows the pointer too.
-    internal Point? InteriorPan(Mat frame, ref (int X, int Y) move, bool retry)
+    internal Point? InteriorPan(Mat frame, ref (int X, int Y) move, bool retry, SeatMapDrag? drag = null)
     {
         double factor = SeatMapDrag.InteriorScale(move.X, move.Y, retry);
         for (int i = 0; i < 3; i++, factor *= 0.75)
         {
             int dx = (int)Math.Round(move.X * factor), dy = (int)Math.Round(move.Y * factor);
-            if (PanStart(frame, dx, dy, retry, interior: true) is not { } start) continue;
+            if (PanStart(frame, dx, dy, retry, interior: true, drag: drag) is not { } start) continue;
             move = (dx, dy);
             return start;
         }
         return null;
     }
 
-    internal Point? PanStart(Mat frame, int dx, int dy, bool retry, bool interior = false)
+    internal Point? PanStart(Mat frame, int dx, int dy, bool retry, bool interior = false, SeatMapDrag? drag = null)
     {
         int left = 445 + Math.Max(0, -dx), right = 1755 - Math.Max(0, dx);
         int top = 150 + Math.Max(0, -dy), bottom = 930 - Math.Max(0, dy);
@@ -212,6 +232,7 @@ internal sealed class SeatVision(string bgiRoot) : GameTemplates(bgiRoot)
         foreach (int column in order)
         {
             int x = left + (right - left) * column / 4, y = top + (bottom - top) * row / 4;
+            if (drag != null && !drag.AllowsStart(x, y)) continue;
             if (Clear(x, y) && Clear(x + dx, y + dy)) return new Point(x, y);
         }
         return null;

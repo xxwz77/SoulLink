@@ -130,6 +130,8 @@ public sealed class RdpExplorerPlugin : IDesktopSidebarModule
                     {
                         if (_leases.GetValueOrDefault(id) != lease) return;
                         lease.Ready = result.Ok;
+                        if (!result.Ok && !lease.Token.IsCancellationRequested)
+                            ApplicationLog.Write("RDP", $"资源管理器右键菜单未就绪 · {(remote == null ? "本机" : "会话")}");
                         _view?.SetStatus(result.Message);
                         Refresh();
                     }), path => _ = dispatcher.InvokeAsync(() => Receive(lease, path)), lease.Token)
@@ -138,6 +140,8 @@ public sealed class RdpExplorerPlugin : IDesktopSidebarModule
             catch (OperationCanceledException) when (lease.Token.IsCancellationRequested) { }
             catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
             {
+                if (!lease.Token.IsCancellationRequested)
+                    ApplicationLog.Write("RDP", $"资源管理器菜单通道失败 · {(remote == null ? "本机" : "会话")} · {ex.GetType().Name}");
                 if (!dispatcher.HasShutdownStarted)
                     _ = dispatcher.InvokeAsync(() => _view?.SetStatus("无法添加资源管理器右键菜单。"));
             }
@@ -219,9 +223,15 @@ public sealed class RdpExplorerPlugin : IDesktopSidebarModule
             if (dialog.ShowDialog() != true || picker.SelectedItem is not SessionExplorerService.MenuSession target) return;
             var result = await SessionExplorerService.OpenInSessionAsync(target.Account, target.SessionId, path, ct);
             ct.ThrowIfCancellationRequested();
+            if (!result.Ok) ApplicationLog.Write("RDP", "资源管理器投送失败 · 本机到会话");
             ShowLocalMessage(result.Message);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            ApplicationLog.Write("RDP", $"资源管理器投送失败 · 本机到会话 · {error.GetType().Name}");
+            ShowLocalMessage("投送失败，请检查接收会话是否仍然可用。");
+        }
         finally { _selectionDialog = null; _confirmingLocal = false; }
     }
 
@@ -247,9 +257,15 @@ public sealed class RdpExplorerPlugin : IDesktopSidebarModule
             var result = await SessionExplorerService.OpenOnThisDesktopAsync(request.Source.Account,
                 request.Source.SessionId, request.Path, ct);
             ct.ThrowIfCancellationRequested();
+            if (!result.Ok) ApplicationLog.Write("RDP", "资源管理器投送失败 · 会话到本机");
             _view?.SetStatus(result.Message);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            ApplicationLog.Write("RDP", $"资源管理器投送失败 · 会话到本机 · {error.GetType().Name}");
+            _view?.SetStatus("投送失败，请检查来源会话是否仍然可用。");
+        }
     }
 
     private static TextBlock Text(string value)

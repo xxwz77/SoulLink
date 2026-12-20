@@ -84,6 +84,7 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
         {
             RequireForeground();
             if (saveDebugScreenshot) Shots?.Observe(frame);
+            ActionFrames.Offer(frame, receivedAt);
             return frame;
         }
         catch

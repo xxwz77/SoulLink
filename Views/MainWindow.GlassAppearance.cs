@@ -22,7 +22,7 @@ public partial class MainWindow
     {
         if (!AllowGlassMotion) GlassResponseLayer.Clear();
         var settings = App.Config?.Settings;
-        int radius = ThemeManager.Palette.IsPlain ? 0 : settings?.GlassFrost ?? 0;
+        int radius = ThemeManager.Palette.IsPlain || ThemeManager.Palette.IsBanner ? 0 : settings?.GlassFrost ?? 0;
         if (radius == 0 || RenderCapability.Tier == 0)
         {
             FrostedArtwork.Visibility = Visibility.Collapsed;
@@ -96,10 +96,11 @@ public partial class MainWindow
                     node is TextBlock or TextBoxBase or PasswordBox or System.Windows.Interop.HwndHost) return;
                 if (node is FrameworkElement box && IsGlassPlate(node))
                 {
-                    double radius = node is Border border ? border.CornerRadius.TopLeft : palette.Radius;
+                    var corners = node is Border border ? border.CornerRadius :
+                        (CornerRadius)FindResource("DesktopCardRadius");
                     var rect = box.TransformToVisual(Backdrop).TransformBounds(new Rect(box.RenderSize));
                     if (!rect.IntersectsWith(pageRect)) return;
-                    _glassPlates.Add(new(rect, radius, pattern++ % 3));
+                    _glassPlates.Add(new(rect, corners.TopLeft, pattern++ % 3, corners));
                     return;
                 }
                 if (node is ItemsControl and not TabControl) return;

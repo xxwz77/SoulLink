@@ -9,7 +9,7 @@ using SoulLink.Views;
 
 namespace SoulLink.Plugins.CoopDogfood;
 
-internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, CoopLaunchSettings launchSettings, CoopManualHostTasks manualHostTasks) :
+internal sealed partial class CoopRideRules(CoopLaunchSettings launchSettings, CoopManualHostTasks manualHostTasks) :
     ICoopRideRules, ICoopScheduledSessionRules, ICoopMainRoleWindowSource, IServiceProvider
 {
     private static readonly Func<CoopPresenceAccess, CoopSelection, bool>? ReadGuestPause =
@@ -170,18 +170,18 @@ internal sealed partial class CoopRideRules(IBetterGiGroupLaunchHost groups, Coo
 
         bool Track(int sessionId, string sid, DateTimeOffset requested, SoulLink.Models.FlowBgiRunReceipt receipt)
         {
+            if (ct.IsCancellationRequested || !Authorized()) return false;
             if (host && !manualHostTasks.RecordDispatch(Presence, ride, sessionId, sid, requested, receipt, retry?.Receipt))
                 return false;
             attempt.Bind(sessionId, sid, requested, receipt);
             return true;
         }
-        var result = host || attempt.Policy != null
-            ? await new TrackedGroupLaunch(Track, attempt.Policy == null ? null : attempt.PrepareAsync,
-                    retry == null ? null : retry.StopFailedAsync)
-                .LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress, Authorized, ct, closeGame)
-                .ConfigureAwait(false)
-            : await groups.LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress,
-                current, ct, closeGame).ConfigureAwait(false);
+        // A guest without world recovery is still starting this ride. The
+        // general automation launcher deliberately blocks competing tasks.
+        var result = await new TrackedGroupLaunch(Track, attempt.Policy == null ? null : attempt.PrepareAsync,
+                retry == null ? null : retry.StopFailedAsync)
+            .LaunchAsync(ride.AccountId, ride.Group, Script, Match, _launchQueue.WaitAsync, Progress, Authorized, ct, closeGame)
+            .ConfigureAwait(false);
         if (attempt.Receipt != null || attempt.Policy != null && !result.Started && current() && !ct.IsCancellationRequested)
         {
             // Make a failed preparation observable through the existing host-stopped path.

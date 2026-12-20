@@ -37,14 +37,13 @@ internal static class GlassMaterial
             "umbrella" => "M2,13 A10,10 0 0 1 22,13 Q17,10 12,13 Q7,10 2,13 M12,1 V3 M12,13 V20 Q11,25 7,21",
             "P6" or "P8" => "M12,1 L15,9 23,9 16.5,14 19,22 12,17.2 5,22 7.5,14 1,9 9,9Z",
             "P7" => "M1,19 H23 M3,16 H21 M6,13 V16 M12,13 V16 M18,13 V16 M2,11 Q8,10 12,6 Q16,10 22,11 Z",
-            "fox" => "M3,2 L9,7 Q12,6 15,7 L21,2 20,12 Q20,18 12,22 Q4,18 4,12Z M6,12 L10,14 M18,12 L14,14 M11,18 H13",
             "rose" => "M12,21 Q0,19 3,8 Q6,2 14,3 Q22,3 21,12 Q21,19 12,21Z M3,8 Q8,8 12,14 Q17,9 21,12 M7,6 Q13,1 18,8 Q14,6 12,11 Q8,7 7,6 M12,14 L12,21",
             "heart" => "M12,21 C-7,8 5,-3 12,7 C19,-3 31,8 12,21Z",
             "wing" => "M21,4 Q15,12 2,10 Q4,14 9,14 L5,15 Q7,18 13,17 L10,20 Q22,21 21,4Z",
             "bird" => "M1,2 Q10,6 12,13 Q13,4 23,3 Q20,12 15,13 L19,15 14,16 Q11,23 3,22 Q9,19 9,15 Q3,13 1,2Z",
             "crown" => "M2,6 L7,12 12,3 17,12 22,6 20,18 H4Z M5,21 H19 M11,14 L12,13 13,14 12,15Z",
             "swan" => "M21,14 Q14,21 10,15 C7,11 14,4 8,3 Q3,2 4,8 L1,9 M4,8 C10,4 5,11 5,15 Q5,24 18,20Z",
-            "P1" => "M1,23 L16,8 M6,18 C4,10 10,2 23,1 L19,11 14,12 16,14 Q12,19 6,18",
+            "P1" => "M12,2 V4 M5,16 C8,11 4,5 12,5 C20,5 16,11 19,16 Q12,19 5,16 Z M10,19 Q12,23 14,19 M7,13 H17",
             "P2" => "M12,11 C-4,-4 -4,25 12,13 C28,25 28,-4 12,11Z M11,13 Q10,20 5,22 M13,13 Q14,20 19,22",
             "P3" => "M1,18 Q7,20 12,11 T23,4 M1,21 Q7,23 14,14 T23,7 M3,13 Q9,13 14,4",
             "P5" => "M9,17 V5 L21,2 V15 M9,17 A4,3 0 1 1 1,17 A4,3 0 1 1 9,17 M21,15 A4,3 0 1 1 13,15 A4,3 0 1 1 21,15",
@@ -55,19 +54,47 @@ internal static class GlassMaterial
         return Marks[id] = shape;
     }
 
-    internal static void Draw(DrawingContext dc, Rect rect, double radius, DesktopPalette palette, int index)
+    internal static Geometry Outline(Rect rect, double radius, CornerRadius? corners)
+    {
+        if (corners is not { } c || c.TopLeft == c.TopRight && c.TopLeft == c.BottomLeft && c.TopLeft == c.BottomRight)
+            return new RectangleGeometry(rect, radius, radius);
+        double max = Math.Min(rect.Width, rect.Height) / 2;
+        double tl = Math.Min(max, c.TopLeft), tr = Math.Min(max, c.TopRight);
+        double bl = Math.Min(max, c.BottomLeft), br = Math.Min(max, c.BottomRight);
+        var path = new StreamGeometry();
+        using (var g = path.Open())
+        {
+            void Arc(double x, double y, double r) =>
+                g.ArcTo(new Point(x, y), new Size(r, r), 0, false, SweepDirection.Clockwise, true, true);
+            g.BeginFigure(new Point(rect.Left + tl, rect.Top), true, true);
+            g.LineTo(new Point(rect.Right - tr, rect.Top), true, true);
+            Arc(rect.Right, rect.Top + tr, tr);
+            g.LineTo(new Point(rect.Right, rect.Bottom - br), true, true);
+            Arc(rect.Right - br, rect.Bottom, br);
+            g.LineTo(new Point(rect.Left + bl, rect.Bottom), true, true);
+            Arc(rect.Left, rect.Bottom - bl, bl);
+            g.LineTo(new Point(rect.Left, rect.Top + tl), true, true);
+            Arc(rect.Left + tl, rect.Top, tl);
+        }
+        path.Freeze();
+        return path;
+    }
+
+    internal static void Draw(DrawingContext dc, Rect rect, double radius, DesktopPalette palette, int index,
+        CornerRadius? corners = null)
     {
         bool dark = palette.Dark;
-        var edge = new RectangleGeometry(rect, radius, radius);
+        var edge = Outline(rect, radius, corners);
         var outer = rect;
         outer.Inflate(14, 15);
         dc.PushClip(new CombinedGeometry(GeometryCombineMode.Exclude, new RectangleGeometry(outer), edge));
         var shadow = dark ? Color.FromRgb(5,7,29) : Color.FromRgb(91,53,101);
         var shadowBounds = rect;
         shadowBounds.Offset(0, 3);
+        var shadowEdge = Outline(shadowBounds, radius, corners);
         for (int i = 1; i <= 5; ++i)
-            dc.DrawRoundedRectangle(null, new Pen(new SolidColorBrush(DesktopPalette.WithAlpha(shadow,
-                (byte)((dark ? 19 : 12) - i * 2))), i * 4), shadowBounds, radius, radius);
+            dc.DrawGeometry(null, new Pen(new SolidColorBrush(DesktopPalette.WithAlpha(shadow,
+                (byte)((dark ? 19 : 12) - i * 2))), i * 4), shadowEdge);
         dc.Pop();
         dc.PushClip(edge);
         Color Shine(byte a) => Color.FromArgb(a,255,255,255);
@@ -81,8 +108,16 @@ internal static class GlassMaterial
         var lip = new LinearGradientBrush(Shine((byte)(dark ? 135 : 242)), Shine(0), new Point(0,0), new Point(.22,.85));
         var rim = rect;
         rim.Inflate(-1.05,-1.05);
-        dc.DrawRoundedRectangle(null, new Pen(lip, 1.65), rim, radius - 1, radius - 1);
-        if (index >= 0 && rect.Width > 245 && rect.Height > 70)
+        dc.DrawGeometry(null, new Pen(lip, 1.65), Outline(rim, Math.Max(0, radius - 1), corners));
+        if (palette.CornerArt is { } art && index >= 0 && rect.Width > 245 && rect.Height > 70)
+        {
+            double h = palette.IsPortrait ? 23 : 34;
+            double w = h * art.Width / art.Height;
+            dc.PushOpacity(.56);
+            dc.DrawImage(art, new Rect(rect.Right - w - 15, rect.Bottom - h - 5, w, h));
+            dc.Pop();
+        }
+        else if (palette.Trim == null && index >= 0 && rect.Width > 245 && rect.Height > 70)
         {
             // Keep the brightest part on the lower margin, away from numbers and toolbar targets.
             var accent = DesktopPalette.Mix(palette.Accent, palette.Motif, .27);
@@ -95,7 +130,7 @@ internal static class GlassMaterial
             dc.PushTransform(new ScaleTransform(.86,.86));
             var symbol = (palette.Id, index % 3) switch
             {
-                ("P1",0) => "fox", ("P1",2) => "P4", ("P2",0) => "D1", ("P2",1) => "heart",
+                ("P1",2) => "P4", ("P2",0) => "D1", ("P2",1) => "heart",
                 ("P3",0) => "L3", ("P3",1) => "sea", ("P4",0) => "crown", ("P4",1) => "D1", ("P4",2) => "rose",
                 ("P5",0) => "swan", ("P5",2) => "wing", ("berry",1) => "heart", ("berry",2) => "P2",
                 ("D2",1) => "D1", ("D2",2) => "spark", ("D8",1) => "D1",

@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Net;
 using System.Text;
+using System.Text.Json;
 using Microsoft.Data.Sqlite;
 using SoulLink.RemoteProtocol;
 using SoulLink.Services;
@@ -71,6 +72,7 @@ try
           profiles.Single(p => p.Id == profile).HasRecords && profiles.Single(p => p.Id == otherProfile).HasRecords,
           "档案摘要应复用当前记录索引及显示顺序");
     Check(initial.Records.Count == 2 && initial.ClearToken is { Length: 64 }, "历史源未导入");
+    await CheckArchiveProvider();
     await BgiDataCenter.SetInventoryRetentionAsync(account, profile, "7d", confirmed: true);
     await BgiDataCenter.SetInventoryFollowAsync(account, category, item, followed: true);
     Check(CountRows("inventory_protected_counts", account, profile) == 1, "应有归档的受保护趋势点");
@@ -254,6 +256,153 @@ try
         }
     }
 
+    async Task CheckArchiveProvider()
+    {
+        const string archive = "archive:123456789";
+        const string alternate = "archive:1234567890";
+        const string archiveOnly = "inventory-unbound";
+        const string special = "归档材料";
+        const string scanOne = "0123456789abcdef0123456789abcdef";
+        const string scanTwo = "abcdef0123456789abcdef0123456789";
+        BgiPathResolver.Unbound(archiveOnly);
+
+        BgiDataCenter.InventoryScan Snapshot(string id, DateTime at, long? quantity) =>
+            new(id, "游戏档案", at, 0, [new(category, 1, 1, [new(special, quantity)])]);
+        var first = Snapshot(scanOne, today, 31);
+        var previous = Snapshot(scanTwo, today.AddDays(-1), null);
+        BgiDataCenter.InventoryFeed Feed(string user, string uid = archive, bool preferred = true) =>
+            new(1, "id-" + user, new(uid, "游戏档案 · " + uid[8..]), preferred, [first, previous]);
+        void Provide(BgiDataCenter.InventoryFeed data) =>
+            DesktopPlugins.Source = new TestArchive(id => JsonSerializer.SerializeToUtf8Bytes(data));
+        var original = await BgiDataCenter.GetInventoryAsync(account, profile, null);
+        var originalCount = original.Record!.Categories[0].Items[0].Count;
+        try
+        {
+            RemoteLink.DesktopPluginSession = new();
+            Provide(Feed(account));
+            Check((await BgiDataCenter.GetInventoryAsync(account, null, null)).Profile != archive,
+                "未登录不应使用游戏档案");
+            RemoteLink.State.SignedIn = true;
+            var result = await BgiDataCenter.GetInventoryAsync(account.ToUpperInvariant(), null, null);
+            var summary = await BgiDataCenter.GetInventoryProfilesAsync(account);
+            Check(result is { User: account, Profile: archive, CanChangeRetention: false, ClearToken: null } &&
+                result.Record?.Id == scanOne && result.Records.Count == 2 && summary[0] is { Id: archive, HasRecords: true } &&
+                summary.Select(p => p.Id).SequenceEqual(result.Profiles.Select(p => p.Id)),
+                "档案摘要、默认档案、记录顺序、规范账号或只读能力错误");
+            var local = await BgiDataCenter.GetInventoryAsync(account, profile, null);
+            Check(local.Profile == profile && local.ClearToken == original.ClearToken && local.CanChangeRetention &&
+                local.Record?.Categories[0].Items[0].Count == originalCount &&
+                local.Profiles.Select(p => p.Id).SequenceEqual(summary.Select(p => p.Id)),
+                "显式切回扫描源失败");
+            Check((await BgiDataCenter.GetInventoryAsync(account, null, original.Record.Id)).Profile == profile &&
+                (await BgiDataCenter.GetInventoryAsync(account, null, scanTwo)).Record?.Id == scanTwo &&
+                (await BgiDataCenter.GetInventoryAsync(account, archive, scanTwo)).Record!.Categories[0].Items[0].Count == null &&
+                BgiDataCenter.GetInventoryHistory(account, archive, category, special) is [{ Count: null }, { Count: 31 }],
+                "按记录切换、历史顺序或未知数量错误");
+            await ExpectFault(404, () => BgiDataCenter.GetInventoryAsync(account, archive, original.Record.Id));
+            await ExpectFault(404, () => BgiDataCenter.GetInventoryAsync(account, profile, scanOne));
+            await ExpectFault(404, () => BgiDataCenter.SetInventoryRetentionAsync(account, archive, "7d", true));
+            await ExpectFault(404, () => BgiDataCenter.ClearInventoryScansAsync(account, archive, original.ClearToken!, true));
+            Check((await BgiDataCenter.GetInventoryAsync(account, profile, null)).ClearToken == original.ClearToken &&
+                await ReadCount(account, profile) == originalCount, "档案清理请求误伤扫描历史");
+            Provide(Feed(account, alternate, false));
+            Check((await BgiDataCenter.GetInventoryAsync(account, null, null)).Profile != alternate &&
+                (await BgiDataCenter.GetInventoryAsync(account, alternate, null)).Record?.Id == scanOne,
+                "非默认档案抢占扫描或十位 UID 无法选择");
+            await ExpectFault(404, () => BgiDataCenter.GetInventoryAsync(account, archive, null));
+            await ExpectFault(404, () => Task.FromResult(BgiDataCenter.GetInventoryHistory(account, archive, category, special)));
+            Console.WriteLine("PASS 档案与扫描源切换、记录定位、历史、摘要、只读档案与清理隔离");
+
+            Provide(Feed(archiveOnly));
+            var withoutBgi = await BgiDataCenter.GetInventoryAsync(archiveOnly, null, null);
+            Check(withoutBgi.Profile == archive &&
+                await BgiDataCenter.GetInventoryProfilesAsync(archiveOnly) is [{ Id: archive, HasRecords: true }],
+                "未绑定 BGI 时无法单独使用游戏档案");
+            await ExpectFault(409, () => BgiDataCenter.SetInventoryRetentionAsync(archiveOnly, archive, "7d", true));
+            await ExpectFault(409, () => BgiDataCenter.ClearInventoryScansAsync(archiveOnly, archive, original.ClearToken!, true));
+            var follow = WebServer.ReadInventoryFollow(JsonSerializer.SerializeToUtf8Bytes(
+                new { user = archiveOnly, category, name = special, followed = true }));
+            await BgiDataCenter.SetInventoryFollowAsync(follow.User, follow.Category, follow.Name, follow.Followed);
+            Check((await BgiDataCenter.SetInventoryFollowAsync(archiveOnly, category, special, true)) is [{ Name: special }] &&
+                (await BgiDataCenter.GetInventoryAsync(archiveOnly, null, null)).Followed is [{ Name: special }],
+                "档案物品星标未保存或重复保存");
+            Provide(Feed(account));
+            Check(!(await BgiDataCenter.GetInventoryAsync(account, archive, null)).Followed.Any(i => i.Name == special),
+                "档案星标跨账号");
+            Provide(Feed(archiveOnly));
+            Check((await BgiDataCenter.SetInventoryFollowAsync(archiveOnly, category, special, false)).Count == 0,
+                "未绑定 BGI 时无法取消星标");
+            Console.WriteLine("PASS 未绑定 BGI 时的独立显示、星标去重、账号隔离与取消");
+
+            foreach (var bad in new[]
+            {
+                Feed(otherAccount), Feed(account, "archive:12345678"), Feed(account, "archive:12345678901"),
+                Feed(account, "archive:１２３４５６７８９"), Feed(account, "file:123456789"),
+                Feed(account) with { Version = 2 }, Feed(account) with { Scans = [] },
+                Feed(account) with { Scans = [first with { Id = new string('g',32) }] },
+                Feed(account) with { Scans = [first with { Id = scanOne[..31] }] },
+                Feed(account) with { Scans = [first,first] }, Feed(account) with { Scans = [previous,first] },
+                Feed(account) with { Scans = [Snapshot(scanOne,today,-1)] },
+                Feed(account) with { Scans = [first with { Categories = null! }] }
+            })
+            {
+                Provide(bad);
+                await ExpectFault(503, () => BgiDataCenter.GetInventoryAsync(account, archive, null));
+            }
+            DesktopPlugins.Source = new TestArchive(_ => "{"u8.ToArray());
+            await ExpectFault(503, () => BgiDataCenter.GetInventoryAsync(account, archive, null));
+            Check(await ReadCount(account, profile) == originalCount, "损坏的可选档案阻断旧扫描");
+            foreach (Action invalidate in new Action[]
+            {
+                () => RemoteLink.DesktopPluginSession = new(),
+                () => DesktopPlugins.Source = null,
+                () => AccountScope.Duplicate = account,
+                () => RemoteLink.State.SignedIn = false
+            })
+            {
+                DesktopPlugins.Source = new TestArchive(_ =>
+                {
+                    invalidate();
+                    return JsonSerializer.SerializeToUtf8Bytes(Feed(account));
+                });
+                await ExpectFault(409, () => BgiDataCenter.SetInventoryFollowAsync(account, category, special, true));
+                RemoteLink.State.SignedIn = true;
+                AccountScope.Duplicate = null;
+                Provide(Feed(account));
+                Check(!(await BgiDataCenter.GetInventoryAsync(account, archive, null)).Followed.Any(i => i.Name == special),
+                    "失效来源仍可写入星标");
+            }
+            foreach (var source in new TestArchive?[] { null, new(_ => []), new(_ => throw new NotSupportedException()) })
+            {
+                DesktopPlugins.Source = source;
+                var fallback = await BgiDataCenter.GetInventoryAsync(account, profile, null);
+                Check(fallback.Profile == profile && fallback.Record?.Id == original.Record.Id &&
+                    fallback.ClearToken == original.ClearToken && !fallback.Profiles.Any(p => p.Id == archive),
+                    "缺少档案、未选择或不支持时未保留旧路径");
+                await ExpectFault(404, () => BgiDataCenter.GetInventoryAsync(archiveOnly, archive, null));
+            }
+            Check(RemoteFeatureRoutes.TryMatch("GET", "/api/bgi/inventory", out var read) && !read.RequiresControl &&
+                RemoteFeatureRoutes.TryNormalizeQuery(read, $"?user={account}&profile=archive%3A123456789&record={scanOne}",
+                    out _, out var values) && values["profile"] == archive && values["record"] == scanOne &&
+                RemoteFeatureRoutes.TryMatch("GET", "/api/bgi/inventory/history", out var trend) && !trend.RequiresControl &&
+                RemoteFeatureRoutes.TryNormalizeQuery(trend, $"?user={account}&profile=archive%3A123456789&category={Uri.EscapeDataString(category)}&name={Uri.EscapeDataString(special)}",
+                    out _, out var historyValues) && historyValues["category"] == category &&
+                new[] { "follow", "retention", "clear" }.All(action =>
+                    RemoteFeatureRoutes.TryMatch("POST", "/api/bgi/inventory/" + action, out var write) &&
+                    write.RequiresControl && write.BodyLimit == 4096),
+                "档案查询、历史或写操作的远程路由范围不一致");
+            Console.WriteLine("PASS 档案来源失效、身份校验、无效数据、旧源回退与 API 权限范围");
+        }
+        finally
+        {
+            DesktopPlugins.Source = null;
+            RemoteLink.State.SignedIn = false;
+            RemoteLink.DesktopPluginSession = null;
+            AccountScope.Duplicate = null;
+        }
+    }
+
+
     async Task CheckCleared()
     {
         var empty = await BgiDataCenter.GetInventoryAsync(account, profile, null);
@@ -353,14 +502,44 @@ namespace SoulLink.Services
     internal static class App { internal static object Config { get; } = new(); }
     internal static class AccountScope
     {
-        internal sealed record Account(string UserName);
-        internal static IEnumerable<Account> Accounts(object config) => BgiPathResolver.Users.Select(user => new Account(user));
+        internal sealed record Account(string UserName, string Id);
+        internal static string? Duplicate;
+        internal static IEnumerable<Account> Accounts(object config)
+        {
+            foreach (var user in BgiPathResolver.Users)
+                yield return new Account(user, "id-" + user);
+            if (Duplicate != null) yield return new Account(Duplicate, "ambiguous");
+        }
     }
+    internal static class DesktopPlugins
+    {
+        internal const string GameArchiveId = "game-archive";
+        internal static Plugins.IDesktopDataSource? Source;
+        internal static object? GetActive(string id) => id == GameArchiveId ? Source : null;
+    }
+    internal static class RemoteLink
+    {
+        internal static object? DesktopPluginSession;
+        internal static readonly Login State = new();
+        internal sealed class Login { internal bool SignedIn; }
+    }
+    internal sealed class TestArchive(Func<string,byte[]> read) : Plugins.IDesktopDataSource
+    {
+        public byte[] Snapshot(string operation, string accountId) =>
+            operation == "inventory-v1" ? read(accountId) : throw new NotSupportedException();
+    }
+    internal static class ModuleMessaging
+    {
+        internal static byte[] ModuleData(string moduleId, string operation, string accountId) =>
+            ((Plugins.IDesktopDataSource)DesktopPlugins.GetActive(moduleId)!).Snapshot(operation, accountId);
+    }
+
     internal static class BgiPathResolver
     {
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> Paths = new();
         internal static IEnumerable<string> Users => Paths.Keys;
         internal static void Bind(string user, string root) => Paths[user] = Path.Combine(root, "BetterGI.exe");
+        internal static void Unbound(string user) => Paths[user] = "";
         internal static string GetBoundPath(string user) => Paths[user];
         internal static bool HasSharedBoundDirectory(string user, string exe) => Paths.Any(pair => pair.Key != user && pair.Value == exe);
     }
@@ -383,4 +562,9 @@ namespace SoulLink.Services
         private static bool EditorSameOrigin(HttpListenerContext ctx) => throw new NotSupportedException();
         private static Task WriteJson(HttpListenerContext ctx, object data, int status = 200) => throw new NotSupportedException();
     }
+}
+
+namespace SoulLink.Plugins
+{
+    internal interface IDesktopDataSource { byte[] Snapshot(string operation, string accountId); }
 }

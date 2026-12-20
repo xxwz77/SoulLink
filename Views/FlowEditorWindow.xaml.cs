@@ -662,7 +662,9 @@ namespace SoulLink.Views
                 });
 
             // 参数
-            if (def != null)
+            if (def != null && !StandalonePlanEditor && FlowNodeCatalog.IsRecording(node.Type))
+                AddRecordingEditors(node, def);
+            else if (def != null)
             {
                 foreach (var p in def.Params.Where(p => p.Key != FlowNodeCatalog.BgiQueueResumeKey
                         && (!StandalonePlanEditor || IsStandalonePlanParameter(node, p.Key))
@@ -1374,7 +1376,8 @@ namespace SoulLink.Views
                     if (coopRole)
                     {
                         string id = FlowActionBinding.ResolveTarget(node, _flow.AccountId, _cfg, out _)?.Id ?? "";
-                        opts = opts.Concat(CoopMainOnlineRuntime.RoleOptions(id, node.Type == FlowNodeType.ActCoopWaitRoomOffline)).ToList();
+                        curVal = FlowNodeCatalog.ReadCoopRole(node);
+                        opts = opts.Concat(CoopMainOnlineRuntime.RoleOptions(id)).ToList();
                         if (CoopMainOnlineRuntime.IsGenerated(_flow) && node.Id == CoopMainOnlinePlan.Join ||
                             CoopAlternateOnlinePlan.IsGenerated(_flow) && node.Id == CoopAlternateOnlinePlan.Join)
                             combo.IsEnabled = false;
@@ -1445,9 +1448,13 @@ namespace SoulLink.Views
 
                     string selfUser = _account.UserName;
                     bool unbound = needsBound && !IsDraftBgiBound(selfUser);
-                    combo.Items.Add(new ComboBoxItem { Content = $"所属会话 · {selfUser}", Tag = "" });
+                    bool recording = FlowNodeCatalog.IsRecording(node.Type);
+                    bool Selectable(Account a) => !recording ||
+                        (AccountScope.UsesLocalDelivery(a) && !AccountScope.IsPrimaryUser(a, _cfg));
+                    combo.Items.Add(new ComboBoxItem { Content = $"所属会话 · {selfUser}", Tag = "",
+                        IsEnabled = Selectable(_account) });
                     var candidates = AccountScope.Accounts(_cfg).Where(a => !needsBound || IsDraftBgiBound(a.UserName));
-                    foreach (var a in candidates)
+                    foreach (var a in candidates.Where(Selectable))
                         combo.Items.Add(new ComboBoxItem
                         {
                             Content = a.UserName + (string.IsNullOrWhiteSpace(a.DisplayName) ? "" : "　" + a.DisplayName),
@@ -1459,7 +1466,7 @@ namespace SoulLink.Views
                         string.Equals(item.Tag as string, cur, StringComparison.OrdinalIgnoreCase));
                     if (saved == null)
                     {
-                        saved = new ComboBoxItem { Content = cur + "（当前不可选）", Tag = cur };
+                        saved = new ComboBoxItem { Content = cur + "（当前不可选）", Tag = cur, IsEnabled = !recording };
                         combo.Items.Add(saved);
                     }
                     combo.SelectedItem = saved;
@@ -1888,7 +1895,7 @@ namespace SoulLink.Views
                 if (selected != null && selected.Get("user").Length > 0
                     && !selected.Get("user").Equals(userName, StringComparison.OrdinalIgnoreCase)) return;
                 if (selected == null && !_account.UserName.Equals(userName, StringComparison.OrdinalIgnoreCase)) return;
-                if (selected != null) ShowPropPanel(selected);
+                if (selected != null && !FlowNodeCatalog.IsRecording(selected.Type)) ShowPropPanel(selected);
                 RefreshValidateHint();
             });
         }

@@ -1,7 +1,6 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Security.Cryptography;
 using System.Windows.Media;
 using System.Windows.Media.Imaging;
 
@@ -11,23 +10,6 @@ internal static class CustomArtworkStore
 {
     private const int MaximumEdge = 4096;
     private const long MaximumBytes = 128 * 1024 * 1024;
-    private static string DirectoryPath => Path.Combine(ConfigStore.ConfigDir, "custom-artwork");
-
-    internal static string? PathFor(string? key)
-    {
-        if (key is not { Length: 64 }) return null;
-        foreach (char digit in key)
-            if (!Uri.IsHexDigit(digit)) return null;
-        return Path.Combine(DirectoryPath, key.ToLowerInvariant() + ".png");
-    }
-
-    internal static BitmapSource? TryLoad(string? key)
-    {
-        var path = PathFor(key);
-        if (path == null) return null;
-        try { return LoadImage(path); }
-        catch (Exception ex) when (IsFileError(ex)) { return null; }
-    }
 
     internal static bool IsFileError(Exception ex) => ex is IOException or InvalidDataException or UnauthorizedAccessException
         or NotSupportedException or InvalidOperationException or ArgumentException or FormatException or COMException;
@@ -90,33 +72,5 @@ internal static class CustomArtworkStore
         }
         catch (Exception ex) when (IsFileError(ex)) { }
         return 1;
-    }
-
-    internal static string Save(BitmapSource image)
-    {
-        Directory.CreateDirectory(DirectoryPath);
-        var temporary = Path.Combine(DirectoryPath, $"{Guid.NewGuid():N}.tmp");
-        try
-        {
-            string key;
-            using (var stream = new FileStream(temporary, FileMode.CreateNew, FileAccess.ReadWrite, FileShare.None))
-            {
-                var encoder = new PngBitmapEncoder();
-                // Persist pixels without original file metadata, including EXIF location or orientation tags.
-                var pixels = new FormatConvertedBitmap(image, PixelFormats.Bgra32, null, 0);
-                encoder.Frames.Add(BitmapFrame.Create(pixels, null, null, null));
-                encoder.Save(stream);
-                stream.Position = 0;
-                key = Convert.ToHexStringLower(SHA256.HashData(stream));
-            }
-            // Promote a complete file atomically. Re-choosing a picture also repairs a damaged copy.
-            File.Move(temporary, PathFor(key)!, overwrite: true);
-            return key;
-        }
-        finally
-        {
-            try { File.Delete(temporary); }
-            catch (Exception ex) when (IsFileError(ex)) { }
-        }
     }
 }

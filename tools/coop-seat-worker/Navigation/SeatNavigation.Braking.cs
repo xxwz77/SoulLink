@@ -196,6 +196,6 @@ internal sealed partial class SeatNavigation
                 prior.Memory.ForgetSpeed();
             return true;
         }
-        throw new NavigationFailure("松键后仍在移动，未确认停稳", stuck: !precise);
+        throw new NavigationFailure("松键后仍在移动，未确认停稳", stuck: !precise) { RetryMotion = true };
     }
 }

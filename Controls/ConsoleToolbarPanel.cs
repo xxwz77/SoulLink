@@ -90,11 +90,21 @@ public sealed class ConsoleToolbarActions : Panel
         codec.Measure(new Size(Math.Max(0, inlineCodecWidth), available.Height));
         _showMore = inlineCodecWidth < 0 || (codec.Visibility != Visibility.Collapsed && !codec.FitsAvailableWidth);
         var extra = _showMore ? more : inline;
-        RequiresOwnRow = frequent.DesiredSize.Width + extra.DesiredSize.Width > available.Width;
-        if (RequiresOwnRow)
-            frequent.Measure(new Size(Math.Max(0, available.Width - extra.DesiredSize.Width), available.Height));
+        double remaining = Math.Max(0, available.Width - extra.DesiredSize.Width);
         if (_showMore)
-            codec.Measure(new Size(Math.Max(0, available.Width - frequent.DesiredSize.Width - extra.DesiredSize.Width), available.Height));
+            codec.Measure(new Size(Math.Max(0, remaining - frequent.DesiredSize.Width), available.Height));
+
+        // A visible codec label must still have room for its compact form after
+        // moving secondary actions into the overflow menu. Let the buttons wrap first.
+        double reserve = _showMore && codec.Visibility == Visibility.Visible && !codec.FitsAvailableWidth
+            ? Math.Min(96, remaining / 4) : 0;
+        RequiresOwnRow = frequent.DesiredSize.Width + extra.DesiredSize.Width + reserve > available.Width;
+        if (RequiresOwnRow)
+        {
+            frequent.Measure(new Size(Math.Max(0, remaining - reserve), available.Height));
+            if (_showMore)
+                codec.Measure(new Size(Math.Max(0, remaining - frequent.DesiredSize.Width), available.Height));
+        }
         return new Size(frequent.DesiredSize.Width + codec.DesiredSize.Width + extra.DesiredSize.Width,
             Math.Max(codec.DesiredSize.Height, Math.Max(frequent.DesiredSize.Height, extra.DesiredSize.Height)));
     }

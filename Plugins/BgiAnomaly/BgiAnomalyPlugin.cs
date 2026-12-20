@@ -151,6 +151,7 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin, IDesktopModuleUpd
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
         }
+        ApplicationLog.Write(Id, $"operation=save result=ok rules={config.Rules.Count}");
         Report("设置已保存，等待调用。");
     }
 
@@ -176,7 +177,8 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin, IDesktopModuleUpd
     internal Task<string> AnalyzeAsync(byte[] image, CancellationToken ct = default) =>
         RunOnce(token => Task.FromResult(ScreenInfo.Advice(ScreenAnalysis.Analyze(image, token))), ct);
 
-    private Task<T> RunOnce<T>(Func<CancellationToken, Task<T>> run, CancellationToken ct = default)
+    private Task<T> RunOnce<T>(Func<CancellationToken, Task<T>> run, CancellationToken ct = default,
+        [System.Runtime.CompilerServices.CallerMemberName] string operation = "")
     {
         lock (_gate)
         {
@@ -187,7 +189,18 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin, IDesktopModuleUpd
             {
                 using var linked = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token, ct);
                 linked.Token.ThrowIfCancellationRequested();
-                return await run(linked.Token).ConfigureAwait(false);
+                try
+                {
+                    var result = await run(linked.Token).ConfigureAwait(false);
+                    if (result is Trial trial)
+                        ApplicationLog.Write(Id, $"operation={operation} result=ok matched={trial.Match != null}");
+                    return result;
+                }
+                catch (Exception error) when (!linked.IsCancellationRequested)
+                {
+                    ApplicationLog.Write(Id, $"operation={operation} result=failed reason={error.GetType().Name}");
+                    throw;
+                }
             });
             _work = task;
             return task;
@@ -222,7 +235,7 @@ public sealed class BgiAnomalyPlugin : ISoulLinkDesktopPlugin, IDesktopModuleUpd
         await Task.Delay(450, token).ConfigureAwait(false);
         var after = await session.CaptureAsync(Armed, token).ConfigureAwait(false);
         bool cleared = AnomalyTemplateMatcher.Find(FramePixels(after), template, rule.Threshold, token) == null;
-        ApplicationLog.Write(Id, $"规则 {id} 单次执行完成 · 模板消失={cleared}", rule.AccountId);
+        ApplicationLog.Write(Id, $"operation=handle-once result=completed cleared={cleared}", rule.AccountId);
         return cleared ? "已执行一次，复核时异常模板已消失。" : "异常模板仍可见，已停止，请手动检查。";
     });
 

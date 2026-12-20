@@ -20,7 +20,8 @@ public partial class OverviewPage : UserControl
 
     private sealed record AccountSummary(string Caption, string Session, AgentDelivery Delivery, string Bgi, bool BgiRunning, string Group,
         string Ending = "—", string DogfoodExp = "—", string DogfoodMora = "—", string MoraIncome = "—",
-        string Primogems = "—", string Rdp = "未连接", string SignIn = "—", bool CanOpenGroup = false, string UserName = "")
+        string Primogems = "—", string Rdp = "未连接", string SignIn = "—", bool CanOpenGroup = false, string UserName = "",
+        bool Online = false, bool Executing = false, bool NeedsAttention = false, bool HasIncome = false)
     {
         public string DeliveryText => Delivery switch
         {
@@ -35,7 +36,8 @@ public partial class OverviewPage : UserControl
             : $"Windows 会话{Session} · {DeliveryText} · 画面 {Rdp}";
         public string Nickname => Caption.Equals(UserName, StringComparison.OrdinalIgnoreCase) ? "" : Caption;
         public string AccountLabel => Nickname.Length == 0 ? UserName : $"{UserName} · {Nickname}";
-        public string AccessibleName => $"{AccountLabel}，{SessionDescription}，BetterGI {Bgi}，当前配置组 {Group}，"
+        public string MonitorName => $"{AccountLabel}，{SessionDescription}，BetterGI {Bgi}，当前配置组 {Group}";
+        public string AccessibleName => MonitorName + "，"
             + $"米游社签到 {SignIn}，今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日原石 {Primogems}，今日摩拉总收益 {MoraIncome}";
         public string DogfoodTotals => DogfoodExp == "—" && DogfoodMora == "—" ? "—" : $"{DogfoodExp} / {DogfoodMora}";
         public string MoraAccessibleName => $"{Caption}，今日摩拉总收益 {MoraIncome}，聚焦查看收益构成与明细";
@@ -45,7 +47,15 @@ public partial class OverviewPage : UserControl
     {
         public string Id { get; } = id;
         public AccountSummary Summary { get; private set; } = new("", "检测中", AgentDelivery.Checking, "—", false, "—");
+        public RowShortcut[] Shortcuts { get; private set; } = [];
         public event PropertyChangedEventHandler? PropertyChanged;
+
+        public void SetShortcuts(RowShortcut[] shortcuts)
+        {
+            if (Shortcuts.SequenceEqual(shortcuts)) return;
+            Shortcuts = shortcuts;
+            PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Shortcuts)));
+        }
 
         public void Update(AccountSummary summary)
         {
@@ -53,6 +63,11 @@ public partial class OverviewPage : UserControl
             Summary = summary;
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(Summary)));
         }
+    }
+
+    private sealed record RowShortcut(ActionItem Model, string OwnerId, string Name)
+    {
+        public string AccessibleName => $"执行快捷动作，{Name}";
     }
 
     private sealed record QuickAction(ActionItem Model, string Name, string Icon, string Detail)
@@ -79,12 +94,41 @@ public partial class OverviewPage : UserControl
     public OverviewPage()
     {
         InitializeComponent();
+        AccountsList.Resources["AccountLineHeight"] = 53d;
         var state = ConfigStore.LoadState();
         RestoreLogLevels(state);
         RestoreSplitterPosition(LogRow, AccountsRow, state.OverviewLogHeightFraction);
         InitializeAccountColumns(state.OverviewAccountColumnWeights);
         _ready = true;
+        ApplyOverviewMode();
         Unloaded += (_, _) => OnPageDeactivated();
+    }
+
+    private void OverviewMode_Checked(object sender, RoutedEventArgs e)
+    {
+        if (!_ready) return;
+        ApplyOverviewMode();
+        RefreshOverview();
+    }
+
+    private void ApplyOverviewMode()
+    {
+        CloseMoraComposition(restoreFocus: false);
+        bool income = IncomeMode.IsChecked == true;
+        LiveMetrics.Visibility = LiveFilters.Visibility = income ? Visibility.Collapsed : Visibility.Visible;
+        IncomeMetrics.Visibility = IncomeFilters.Visibility = income ? Visibility.Visible : Visibility.Collapsed;
+        OverviewFooter.Visibility = HideLogButton.Visibility = FollowLog.Visibility = LiveMetrics.Visibility;
+        LogContent.Visibility = income || _logHidden ? Visibility.Collapsed : Visibility.Visible;
+        if (_logHidden)
+        {
+            LogRow.MinHeight = income ? 190 : 0;
+            LogRow.Height = income ? _visibleLogHeight : GridLength.Auto;
+        }
+        AccountSectionTitle.Text = income ? "账号收益" : "账号状态";
+        AccountColumns.Visibility = income ? Visibility.Visible : Visibility.Collapsed;
+        MonitorColumns.Visibility = income ? Visibility.Collapsed : Visibility.Visible;
+        AccountsList.ItemTemplate = (DataTemplate)AccountsList.FindResource(income ? "IncomeAccountRow" : "MonitorAccountRow");
+        UpdateAccountHeightLimit();
     }
 
     internal void OnPageActivated()
@@ -124,6 +168,7 @@ public partial class OverviewPage : UserControl
         {
             RefreshAccountPictures();
             RefreshFlows(App.Config);
+            RefreshFlowSummary();
         }
         _refreshAll = !_refreshAll;
     }
@@ -180,6 +225,8 @@ public partial class OverviewPage : UserControl
 
     private void RefreshOverview(bool forceMora = false)
     {
+        // Editors can complete after navigation or minimization. Activation reads a fresh snapshot.
+        if (!_refresh.Visible) return;
         var config = App.Config;
         var accounts = GetOverviewAccounts(config);
         var now = DateTime.Now;
@@ -190,6 +237,7 @@ public partial class OverviewPage : UserControl
 
         RefreshQuickActions(config, selected);
         RefreshFlows(config);
+        RefreshFlowSummary();
         RefreshOverviewHistory(accounts, force: forceMora);
     }
 
@@ -201,6 +249,20 @@ public partial class OverviewPage : UserControl
     private void RefreshQuickActions(AppConfig config, Account? selected)
     {
         var owners = GetActionOwners(config);
+        // Reuse the allowed owner set. Batch actions stay in the full action list with their target count.
+        if (MonitorMode.IsChecked == true && AccountsList.ItemsSource is AccountRow[] rows)
+        {
+            var primary = QuickActionPlan.ConfiguredPrimaryAccount(config);
+            var byOwner = config.Actions.Where(item => item != null && !QuickActionPlan.IsBatch(item))
+                .ToLookup(item => item.AccountId == QuickActionPlan.PrimaryId ? primary?.Id ?? item.AccountId : item.AccountId);
+            foreach (var row in rows)
+            {
+                var owner = owners.FirstOrDefault(account => account.Id == row.Id);
+                row.SetShortcuts(owner == null ? [] : byOwner[row.Id]
+                    .Where(item => ActionEditorWindow.TargetsOwner(item, owner, config))
+                    .Select(item => new RowShortcut(item, row.Id, item.Name)).ToArray());
+            }
+        }
         var actions = config.Actions.Where(action => action != null && VisibleQuickAction(action, selected, owners, config))
             .Select(action =>
             {
@@ -236,7 +298,12 @@ public partial class OverviewPage : UserControl
             previous.Where((group, index) => group.Owner != groups[index].Owner ||
                 group.OwnerCaption != groups[index].OwnerCaption || !group.Actions.SequenceEqual(groups[index].Actions)).Any())
             QuickActionsList.ItemsSource = groups;
-        NoActions.Text = "暂无快捷动作";
+        var batch = actions.Where(entry => QuickActionPlan.IsBatch(entry.Action.Model)).Select(entry => entry.Action).ToArray();
+        ShowRows(BatchActions, batch);
+        BatchBar.Visibility = batch.Length != 0 && MonitorMode.IsChecked == true && FilterAll.IsChecked == true
+            ? Visibility.Visible : Visibility.Collapsed;
+        ActionCount.Text = actions.Length == 0 ? "" : actions.Length.ToString();
+        NoActions.Text = selected == null ? "暂无快捷动作" : "当前账号暂无快捷动作";
         NoActions.Visibility = actions.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         NewActionButton.IsEnabled = true;
         ManageActionsButton.IsEnabled = true;
@@ -257,20 +324,26 @@ public partial class OverviewPage : UserControl
     private void UpdateAccountRows(Account[] accounts, DateTime gameDay)
     {
         // Keep containers and keyboard focus when only live status changes.
-        var previous = AccountsList.ItemsSource as AccountRow[];
-        var rows = previous != null && previous.Select(row => row.Id).SequenceEqual(accounts.Select(account => account.Id))
+        var previous = _accountSnapshot;
+        var rows = previous.Select(row => row.Id).SequenceEqual(accounts.Select(account => account.Id))
             ? previous : accounts.Select(account => new AccountRow(account.Id)).ToArray();
         var primary = QuickActionPlan.ConfiguredPrimaryAccount(App.Config);
+        var income = IncomeMode.IsChecked == true ? new IncomeTotals() : null;
+        var focusedIncome = income != null && _selectedAccountId != null ? new IncomeTotals() : null;
         for (int index = 0; index < accounts.Length; index++)
         {
             var account = accounts[index];
             var state = AccountStateCenter.Get(account.Id);
             if (IsVisible) BgiRuntimeStatus.RefreshVisible(state);
             var dogfood = AccountOverviewData.ReadDogfood(state, gameDay);
-            var diary = _moraTotalsDay == gameDay ? _moraCompositions.GetValueOrDefault(MoraAccount(account)) : null;
+            var key = MoraAccount(account);
+            var diary = _moraTotalsDay == gameDay ? _moraCompositions.GetValueOrDefault(key) : null;
             var mora = diary?.Total;
+            income?.Add(key, diary, dogfood.Exp);
+            if (account.Id == _selectedAccountId) focusedIncome?.Add(key, diary, dogfood.Exp);
             rows[index].Update(SummarizeAccount(account, state, primary == account) with
             {
+                HasIncome = dogfood.Exp.HasValue || dogfood.Mora.HasValue || mora != null || diary?.Primogems != null,
                 Ending = dogfood.RouteLabel,
                 DogfoodExp = dogfood.Exp?.ToString("N0") ?? "—",
                 DogfoodMora = dogfood.Mora?.ToString("N0") ?? "—",
@@ -280,27 +353,38 @@ public partial class OverviewPage : UserControl
             });
         }
 
+        _accountSnapshot = rows;
+        if (HasAccountFilter()) rows = rows.Where(MatchesAccountFilter).ToArray();
         var chosen = rows.FirstOrDefault(row => row.Id == _selectedAccountId);
+        if (chosen == null && _selectedAccountId != null) ClearLogSelection();
         _selectedAccountId = chosen?.Id;
+        RefreshMetricValues(_accountSnapshot, chosen == null ? income : focusedIncome);
         _syncingAccounts = true;
         try
         {
-            if (!ReferenceEquals(previous, rows)) AccountsList.ItemsSource = rows;
+            int previousCount = AccountsList.Items.Count;
+            ShowRows(AccountsList, rows);
+            if (previousCount != rows.Length) UpdateAccountHeightLimit();
             if (AccountsList.SelectedItem != chosen) AccountsList.SelectedItem = chosen;
         }
         finally { _syncingAccounts = false; }
 
+        EmptyAccountsLabel.Text = accounts.Length == 0 ? "暂无已配置账号" : "没有符合筛选条件的账号";
         NoAccounts.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
+        AccountDataButton.Visibility = AllAccountsButton.Visibility = chosen == null ? Visibility.Collapsed : Visibility.Visible;
+        AccountCount.Text = _accountSnapshot.Length.ToString();
+        AccountScopeLabel.Text = chosen?.Summary.AccountLabel ?? "";
     }
 
 
     private AccountSummary SummarizeAccount(Account account, AccountState? state, bool primary)
     {
         bool running = state?.BgiRunning == true;
+        bool disconnected = state?.HasSession == true && (state.SessionState.Equals("Disc", StringComparison.OrdinalIgnoreCase)
+            || state.SessionState.Equals("Disconnected", StringComparison.OrdinalIgnoreCase));
         string session = primary ? "主会话" : state == null ? "检测中"
             : !state.HasSession ? "未登录"
-            : state.SessionState.Equals("Disc", StringComparison.OrdinalIgnoreCase) ||
-                state.SessionState.Equals("Disconnected", StringComparison.OrdinalIgnoreCase) ? "已断开" : "已登录";
+            : disconnected ? "已断开" : "已登录";
         AgentDelivery delivery = primary ? AgentDelivery.Local : state == null ? AgentDelivery.Checking
             : RelayClient.FindLiveForAccount(account, state.SessionId, out bool delivered) != null ? AgentDelivery.Connected
             : delivered ? AgentDelivery.Disconnected : AgentDelivery.NotDelivered;
@@ -310,15 +394,22 @@ public partial class OverviewPage : UserControl
         var latest = historical ? _overviewRuns.FirstOrDefault(row => row.AccountId == account.Id) : null;
         string group = historical ? latest?.Group ?? "—" : currentGroup?.Name
             ?? (runtime is { IsOneDragon: true, ExecutionName.Length: > 0 } ? "一条龙 " + runtime.ExecutionName : "—");
+        // A confirmed current group remains visible while the runtime connection is being re-established.
+        bool executing = runtime == null ? currentGroup.HasValue :
+            runtime is { Running: true, TaskPaused: false, ExecutionStopRequested: not true };
         string bgi = runtime switch
         {
             { Running: false } => "空闲",
             { ExecutionStopRequested: true } => "正在停止",
             { TaskPaused: true } => "任务已暂停",
-            { Running: true } => "执行中",
+            _ when executing => "执行中",
             _ => running ? "运行中" : state?.HasSession == true ? "未运行" : "—",
         };
-        return new(account.Caption, session, delivery, bgi, running, group, Rdp: primary ? "本机桌面" : RdpViewStatus.Get(account.Id).DesktopLabel,
+        bool online = primary || (state?.HasSession == true && !disconnected);
+        return new(account.Caption, session, delivery, bgi, running, group,
+            Online: online, Executing: executing,
+            NeedsAttention: !primary && (disconnected || (online && delivery is AgentDelivery.Disconnected or AgentDelivery.NotDelivered)),
+            Rdp: primary ? "本机桌面" : RdpViewStatus.Get(account.Id).DesktopLabel,
             CanOpenGroup: historical ? latest != null : currentGroup.HasValue, UserName: AccountShortName(account));
     }
 
@@ -419,13 +510,47 @@ public partial class OverviewPage : UserControl
     }
 
 
+    private void AllAccounts_Click(object sender, RoutedEventArgs e) => SetOverviewScope(null);
+
+    private void AccountData_Click(object sender, RoutedEventArgs e)
+    {
+        if (FindSelectedAccount() is { } account) Host?.NavigateToAccountData(account.Id);
+    }
+
     private void ManageAccounts_Click(object sender, RoutedEventArgs e) => Host?.NavigateTo("console");
 
 
     private void ManageActions_Click(object sender, RoutedEventArgs e)
+        => Host?.NavigateToAccountActions(FindSelectedAccount()?.Id);
+
+    private void RowActions_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
-        if (FindSelectedAccount() is { } account) Host?.NavigateToAccountActions(account.Id);
-        else Host?.NavigateTo("launch");
+        if (sender is not ScrollViewer scroll || e.Delta == 0) return;
+        double next = Math.Clamp(scroll.HorizontalOffset - e.Delta, 0, scroll.ScrollableWidth);
+        e.Handled = true;
+        if (next != scroll.HorizontalOffset) scroll.ScrollToHorizontalOffset(next);
+        else if (scroll.Parent is UIElement parent) parent.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
+            { RoutedEvent = Mouse.MouseWheelEvent });
+    }
+
+    private void RowActions_PreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (sender is not ScrollViewer scroll || Keyboard.Modifiers != ModifierKeys.None ||
+            e.Key is not (Key.Left or Key.Right or Key.Home or Key.End) ||
+            Keyboard.FocusedElement is not Button { DataContext: RowShortcut } current) return;
+        var buttons = scroll.FindChildren<Button>().Where(b => b.DataContext is RowShortcut && b.IsEnabled).ToList();
+        int index = buttons.IndexOf(current);
+        if (index < 0) return;
+        int next = e.Key switch
+        {
+            Key.Home => 0,
+            Key.End => buttons.Count - 1,
+            Key.Left => Math.Max(0, index - 1),
+            _ => Math.Min(buttons.Count - 1, index + 1)
+        };
+        buttons[next].Focus();
+        buttons[next].BringIntoView();
+        e.Handled = true;
     }
 
     private void QuickActionMenu_Opened(object sender, RoutedEventArgs e)
@@ -448,6 +573,15 @@ public partial class OverviewPage : UserControl
             () => LaunchPage.DeleteQuickAction(Window.GetWindow(this), action, ResolveOwner, RefreshLists));
     }
 
+    private void NewRowAction_Click(object sender, RoutedEventArgs e)
+    {
+        if (sender is not Button { DataContext: AccountRow row }) return;
+        var account = GetActionOwners(App.Config).FirstOrDefault(owner => owner.Id == row.Id);
+        if (account == null) return;
+        Host?.CreateOverviewAction(account);
+        RefreshOverview();
+    }
+
     private void NewAction_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button button) return;
@@ -461,7 +595,12 @@ public partial class OverviewPage : UserControl
     private async void RunAction_Click(object sender, RoutedEventArgs e)
     {
         if (sender is not Button { Tag: ActionItem action } button || Host is not { } host) return;
-        if (!VisibleQuickAction(action, FindSelectedAccount(), GetActionOwners(App.Config), App.Config)
+        if (button.DataContext is RowShortcut shortcut)
+        {
+            if (!ReferenceEquals(shortcut.Model, action) || QuickActionPlan.IsBatch(action) ||
+                LaunchPage.ResolveQuickActionOwner(action, shortcut.OwnerId, App.Config) == null) return;
+        }
+        else if (!VisibleQuickAction(action, FindSelectedAccount(), GetActionOwners(App.Config), App.Config)
             || !App.Config.Actions.Contains(action)) return;
         button.IsEnabled = false;
         try
@@ -476,7 +615,7 @@ public partial class OverviewPage : UserControl
                 if (_historyRead != null) _historyChangedDuringRead = true;
                 ShowRefreshNotice($"已下发 · {action.Name}");
             }
-            if (IsVisible) RefreshOverview();
+            if (_refresh.Visible && IsVisible) RefreshOverview();
         }
         finally
         {
@@ -489,14 +628,44 @@ public partial class OverviewPage : UserControl
         if (_ready) QueueLogPosition(LogText.VerticalOffset);
     }
 
+    private void AccountContent_SizeChanged(object sender, SizeChangedEventArgs e)
+    {
+        if (e.HeightChanged) UpdateAccountHeightLimit();
+    }
+
+    private void UpdateAccountHeightLimit()
+    {
+        // Keep the saved star ratio for long lists. Short lists only need room for
+        // the measured rows (including action scrollbars), headers and batch bar.
+        if (!LogRow.Height.IsStar || AccountsList.ActualHeight <= 0)
+        {
+            AccountsRow.MaxHeight = double.PositiveInfinity;
+            return;
+        }
+
+        double height = OverviewAccountCard.ActualHeight - AccountsList.ActualHeight;
+        for (int i = 0; i < AccountsList.Items.Count; i++)
+        {
+            if (AccountsList.ItemContainerGenerator.ContainerFromIndex(i) is not ListBoxItem item ||
+                item.ActualHeight <= 0)
+            {
+                // Virtualized rows still need the full scrollable viewport.
+                AccountsRow.MaxHeight = double.PositiveInfinity;
+                return;
+            }
+            height += item.ActualHeight;
+        }
+        AccountsRow.MaxHeight = Math.Max(AccountsRow.MinHeight, Math.Ceiling(height) + 8);
+    }
+
     private void OverviewSection_SizeChanged(object sender, SizeChangedEventArgs e) => UpdateOverviewMinimumHeight();
 
     private void UpdateOverviewMinimumHeight()
     {
         if (!IsLoaded) return;
         OverviewLayout.MinHeight = Math.Max(500, OverviewTopRow.ActualHeight + OverviewExtras.ActualHeight +
-            OverviewAccountCard.ActualHeight + OverviewAccountCard.Margin.Bottom + AccountsRow.MinHeight +
-            (_logHidden ? 50 : LogRow.MinHeight) + 10 + 4);
+            (OverviewFooter.Visibility == Visibility.Visible ? OverviewFooter.ActualHeight + OverviewFooter.Margin.Top : 0) +
+            AccountsRow.MinHeight + LogRow.MinHeight + 14);
     }
 
     private static void RestoreSplitterPosition(RowDefinition row, RowDefinition otherRow, double? fraction)
@@ -536,9 +705,10 @@ public partial class OverviewPage : UserControl
         if (!_logHidden) _visibleLogHeight = LogRow.Height;
         _logHidden = !_logHidden;
         LogContent.Visibility = LogSplitter.Visibility = _logHidden ? Visibility.Collapsed : Visibility.Visible;
-        LogRow.MinHeight = _logHidden ? 0 : 185;
+        LogRow.MinHeight = _logHidden ? 0 : 190;
         LogRow.Height = _logHidden ? GridLength.Auto : _visibleLogHeight;
-        HideLogButton.Content = _logHidden ? "显示" : "隐藏";
+        UpdateAccountHeightLimit();
+        HideLogButton.Content = _logHidden ? "显示日志" : "隐藏日志";
         UpdateOverviewMinimumHeight();
         if (!_logHidden)
         {

@@ -17,8 +17,20 @@ internal sealed record DesktopPalette(string Id, string Name, bool Dark, Color B
         "L5" or "space" => "光影",
         _ => string.Empty
     };
+    // The panoramic editions have no light/dark pairs and no animation layers.
+    internal bool IsEdition { get; init; }
+    internal bool IsDefault => Id is "default-light" or "default-dark";
+    internal bool IsBanner => IsDefault || IsEdition && Id != "alpine";
+    internal string? Trim => Id switch
+    {
+        "berry" => "sweet", "D2" or "L5" => "fairy", "D6" => "tech", "L3" => "orbit",
+        "space" => "ocean", "sea" or "D8" => "calm",
+        _ when IsEdition || (IsPortrait && !IsPoster) => Id,
+        _ => null
+    };
+    internal ImageSource? CornerArt { get; init; }
     internal bool IsFeatured => StyleName.Length != 0;
-    internal DesktopPalette? Partner => IsFeatured
+    internal DesktopPalette? Partner => IsDefault ? Default(!Dark) : IsFeatured
         ? Featured.First(p => p.Dark != Dark && p.StyleName == StyleName) : null;
     internal bool IsPoster => Id is "P6" or "P7" or "P8";
     internal bool IsPortrait => Id.StartsWith('P');
@@ -35,6 +47,29 @@ internal sealed record DesktopPalette(string Id, string Name, bool Dark, Color B
         Create("L5", "珠光琉璃", false, 0xfbf4f4, 0x34253f, 0x735771, 0x73438d, 0xc899dc, 22, 0xfffaf6, 0xe4d6f2, 235, 218),
         Create("space", "深空星环", true, 0x0b1028, 0xf4f4ff, 0xbabfe1, 0xb1b5ff, 0x8cb3ff, 22, 0x161e46, 0x29234e, 232, 204),
     };
+
+    internal static readonly DesktopPalette[] Editions =
+    {
+        Edition("sweet", "桃桃糖霜", false, 0xfff0ef, 0x522735, 0x835163, 0xb43660, 0xed7792, 18),
+        Edition("cute", "云朵邮局", false, 0xe6f6fb, 0x193957, 0x476478, 0x106c93, 0xff8f9e, 24),
+        Edition("fairy", "月光舞会", false, 0xf7effe, 0x402953, 0x74547e, 0x823e9e, 0xd29761, 20),
+        Edition("anime", "蓝夏列车", false, 0xedf5ff, 0x162f55, 0x466187, 0x2159b6, 0xf685ac, 17),
+        Edition("tech", "量子中枢", true, 0x071525, 0xe0f7ff, 0x9dbed4, 0x50e5f9, 0xffb556, 2),
+        Edition("orbit", "轨道实验室", false, 0xeaf0f8, 0x182b47, 0x455977, 0x1455ab, 0xff8037, 4),
+        Edition("speed", "落日超频", true, 0x160f2c, 0xfff0fb, 0xcdb7e3, 0xff87be, 0x82d8ff, 7),
+        Edition("ocean", "鲸落星海", true, 0x092b41, 0xe0fffb, 0xa2d6e1, 0x70ebdb, 0x9fc7ff, 26),
+        Edition("calm", "鹤隐松间", false, 0xedf3eb, 0x203f35, 0x486658, 0x256851, 0xca6546, 14),
+        Edition("alpine", "晴雪林湖", false, 0xf2f0ed, 0x283736, 0x5b6665, 0x226562, 0xac7141, 10),
+    };
+
+    private static DesktopPalette Edition(string id, string name, bool dark, int basis, int text,
+        int secondary, int accent, int motif, double radius)
+    {
+        var paper = Mix(Rgb(basis), Colors.White, dark ? .072 : .46);
+        return new(id, name, dark, Rgb(basis), Mix(paper, Rgb(basis), .26), paper,
+            Rgb(text), Rgb(secondary), Rgb(accent), Rgb(motif), Mix(Rgb(motif), Colors.White, .64),
+            radius, paper, Mix(paper, Rgb(accent), .09), 252, 238, false) { IsEdition = true };
+    }
 
     internal static readonly DesktopPalette[] Light =
     {
@@ -62,10 +97,15 @@ internal sealed record DesktopPalette(string Id, string Name, bool Dark, Color B
         Create("P8", "信仰之光", true, 0x95190e, 0xfff9eb, 0xffd9b1, 0xffdc62, 0xf9ae45, 16, 0x851608, 0x650e0b, 228, 214),
     };
 
-    private static readonly DesktopPalette[] All = Featured.Concat(Light).Concat(DarkThemes).Concat(Portraits).ToArray();
+    private static readonly DesktopPalette[] All = Editions.Concat(Featured).Concat(Light).Concat(DarkThemes).Concat(Portraits).ToArray();
+
+    internal static DesktopPalette Default(bool dark) => dark
+        ? Create("default-dark", "默认设计", true, 0x0b1725, 0xe5f0fa, 0xb7cadc, 0x76cefc, 0x58d8b8, 12, 0x15283b, 0x15283b, 255, 255)
+        : Create("default-light", "默认设计", false, 0xeef4f9, 0x142e44, 0x425d73, 0x086dab, 0x159875, 12, 0xffffff, 0xffffff, 255, 255);
 
     internal static DesktopPalette? Find(string? id)
     {
+        if (id is "default-light" or "default-dark") return Default(id == "default-dark");
         string? current = id?.ToLowerInvariant() switch
         {
             // Migrate discontinued illustrations without resetting the display mode.

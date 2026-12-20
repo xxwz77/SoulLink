@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Automation;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using SoulLink.CoopSeat;
 using SoulLink.Services;
 
@@ -33,7 +34,11 @@ internal sealed partial class RoutePanel
         ? roomSnapshots[rooms.SelectedIndex] : null;
     internal PotRoom? SelectedRoom => CurrentRoom is { Id: not null } room ? room : null;
     private readonly StackPanel roomPanel = new(), details = new(), members = new(), roomActions = new();
-    private readonly TextBlock roomFeedback = Label("");
+    private readonly TextBlock roomFeedback = Label(""), roleSummary = Label(""), planSummary = Label("");
+    private readonly Button[] roomKinds = [ButtonFor("公共厅"), ButtonFor("大小号私人房"), ButtonFor("固定车队")];
+    private readonly Button configureRole = ButtonFor("角色配置");
+    internal Action? OpenConfiguration { get; set; }
+    private readonly UniformGrid slots = new() { Columns = 2, Margin = new(-5, 6, -5, 0) };
     private Func<CancellationToken, Task>? readRooms;
     private CancellationTokenSource? roomReadCancellation;
     internal Task RoomRead { get; private set; } = Task.CompletedTask;
@@ -70,7 +75,9 @@ internal sealed partial class RoutePanel
         rooms.ItemsSource = new[] { "公共厅" };
         rooms.SelectedIndex = wantedRoom.Length == 0 ? 0 : -1;
         changingRooms = false;
+        UpdateRoomKinds();
         details.Children.Clear();
+        slots.Children.Clear();
         members.Children.Clear();
         roomActions.Children.Clear();
         roomFeedback.Text = "";
@@ -162,6 +169,229 @@ internal sealed partial class RoutePanel
         }
     }
 
+    private static int RoomKind(PotRoom room) => room.Id == null ? 0 : room.AltUids is [] ? 2 : 1;
+
+    private void UpdateRoomKinds()
+    {
+        int selected = CurrentRoom is { } room ? RoomKind(room) : -1;
+        for (int i = 0; i < roomKinds.Length; i++)
+        {
+            var tab = roomKinds[i];
+            tab.IsEnabled = roomSnapshots.Any(r => RoomKind(r) == i);
+            tab.ToolTip = tab.IsEnabled ? null : i == 0 ? "等待读取公共厅。" : "暂无此类房间，请在房间管理中绑定或创建。";
+            tab.SetResourceReference(Control.ForegroundProperty, i == selected ? "DesktopAccent" : "TextSecondary");
+            tab.SetResourceReference(Control.BackgroundProperty, i == selected ? "DesktopPanel" : "DesktopRow");
+            tab.FontWeight = i == selected ? FontWeights.SemiBold : FontWeights.Normal;
+        }
+        // Keep the authoritative list and its indices intact, including a missing saved room.
+        for (int i = 0; i < roomSnapshots.Length; i++)
+        {
+            if (rooms.Items[i] is not ListBoxItem item) continue;
+            var snapshot = roomSnapshots[i];
+            item.Visibility = selected < 0 || selected == RoomKind(snapshot) ? Visibility.Visible : Visibility.Collapsed;
+            string label = $"{snapshot}　{snapshot.Count}/{snapshot.Capacity}";
+            if (AutomationProperties.GetName(item) == label) continue;
+            AutomationProperties.SetName(item, label);
+            item.HorizontalContentAlignment = HorizontalAlignment.Stretch;
+            var line = new DockPanel { MinHeight = 50, Margin = new(6, 0, 6, 0) };
+            var count = Label($"{snapshot.Count}/{snapshot.Capacity}");
+            count.Margin = new(8, 0, 0, 0);
+            count.VerticalAlignment = VerticalAlignment.Center;
+            DockPanel.SetDock(count, Dock.Right);
+            line.Children.Add(count);
+            var icon = new System.Windows.Shapes.Path
+            {
+                Width = 17, Height = 17, StrokeThickness = 1.4, Stretch = System.Windows.Media.Stretch.Uniform,
+                HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center
+            };
+            icon.SetResourceReference(System.Windows.Shapes.Path.DataProperty, "PotGlyph");
+            icon.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "DesktopAccent");
+            line.Children.Add(RoomSymbol(icon));
+            var title = Heading(snapshot.ToString());
+            title.Margin = new();
+            title.VerticalAlignment = VerticalAlignment.Center;
+            line.Children.Add(title);
+            item.Content = line;
+        }
+    }
+
+    private void UpdateRoomRole()
+    {
+        if (guest || role == null)
+        {
+            roleSummary.Text = planSummary.Text = "";
+            return;
+        }
+        roleSummary.Text = $"{role.Session} · {role.Name}　UID {role.Uid}";
+        planSummary.Text = string.Join(" · ", new[] { team.Text.Trim(), avatar.Text.Trim(),
+            string.Join("、", teamPlan) }.Where(value => value.Length > 0));
+        configureRole.Visibility = page == Page.Match && OpenConfiguration != null ? Visibility.Visible : Visibility.Collapsed;
+    }
+
+    private static Grid Surface(Panel body, string brush, Thickness padding)
+    {
+        var card = new Grid();
+        var background = new Border { IsHitTestVisible = false, BorderThickness = new(1) };
+        background.SetResourceReference(Border.BackgroundProperty, brush);
+        background.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
+        background.SetResourceReference(Border.CornerRadiusProperty, "DesktopCardRadius");
+        card.Children.Add(background);
+        body.Margin = padding;
+        card.Children.Add(body);
+        if (brush == "DesktopPanel" && body is StackPanel)
+        {
+            var wave = new System.Windows.Shapes.Rectangle { IsHitTestVisible = false };
+            wave.SetResourceReference(StyleProperty, "LobbyWave");
+            card.Children.Add(wave);
+        }
+        return card;
+    }
+
+    private static Border RoomHeading(string text, Button action, double inset)
+    {
+        var head = new DockPanel { MinHeight = 46, Margin = new(16, 0, 16, 0) };
+        action.Margin = new(6, 0, 0, 0);
+        action.VerticalAlignment = VerticalAlignment.Center;
+        action.SetResourceReference(StyleProperty, "DesktopLink");
+        DockPanel.SetDock(action, Dock.Right);
+        head.Children.Add(action);
+        var badge = new Image();
+        badge.SetResourceReference(StyleProperty, "ThemeBadgeImage");
+        head.Children.Add(badge);
+        var title = Heading(text);
+        title.Margin = new();
+        title.FontSize = 15;
+        title.VerticalAlignment = VerticalAlignment.Center;
+        head.Children.Add(title);
+        var band = new Border
+        {
+            Margin = new(-inset + 1, -2, -inset + 1, 12), Child = head,
+            CornerRadius = new(18, 18, 0, 0), BorderThickness = new(0, 0, 0, 1)
+        };
+        band.SetResourceReference(Border.BackgroundProperty, "V8HeaderBrush");
+        band.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
+        return band;
+    }
+
+    private void BuildRoomLayout(Button refresh)
+    {
+        var layout = new Grid();
+        layout.ColumnDefinitions.Add(new() { Width = new(.86, GridUnitType.Star), MinWidth = 305 });
+        layout.ColumnDefinitions.Add(new() { Width = new(16) });
+        layout.ColumnDefinitions.Add(new() { Width = new(1.5, GridUnitType.Star) });
+        var list = new StackPanel();
+        list.Children.Add(RoomHeading("联机盗罐", refresh, 14));
+        var modes = new UniformGrid { Columns = 3 };
+        AutomationProperties.SetName(modes, "盗罐组队方式");
+        for (int i = 0; i < roomKinds.Length; i++)
+        {
+            int kind = i;
+            var button = roomKinds[i];
+            button.Margin = new(1);
+            button.Padding = new(1, 7, 1, 7);
+            button.FontSize = 12;
+            button.BorderThickness = new(0);
+            button.SetResourceReference(StyleProperty, "DesktopButton");
+            ToolTipService.SetShowOnDisabled(button, true);
+            button.Click += (_, _) =>
+            {
+                if (CurrentRoom is { } current && RoomKind(current) == kind) return;
+                int index = Array.FindIndex(roomSnapshots, candidate => RoomKind(candidate) == kind);
+                if (index >= 0) rooms.SelectedIndex = index;
+            };
+            modes.Children.Add(button);
+        }
+        list.Children.Add(Surface(modes, "DesktopRow", new(3)));
+        list.Children.Add(rooms);
+        list.Children.Add(hall);
+        list.Children.Add(roomFeedback);
+        roleSummary.FontWeight = FontWeights.SemiBold;
+        roleSummary.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        list.Children.Add(roleSummary);
+        list.Children.Add(planSummary);
+        var left = Surface(list, "DesktopPanel", new(14, 3, 14, 14));
+        layout.Children.Add(left);
+
+        var detail = new StackPanel();
+        configureRole.Click += (_, _) => OpenConfiguration?.Invoke();
+        detail.Children.Add(RoomHeading("房间详情", configureRole, 18));
+        var summary = new DockPanel();
+        var art = new Image { Height = 80, MaxWidth = 153 };
+        art.SetResourceReference(StyleProperty, "ThemeCornerImage");
+        art.SetResourceReference(Image.SourceProperty, "V8Corner");
+        DockPanel.SetDock(art, Dock.Right);
+        summary.Children.Add(art);
+        summary.Children.Add(details);
+        details.VerticalAlignment = VerticalAlignment.Center;
+        detail.Children.Add(Surface(summary, "V8HeaderBrush", new(18, 4, 12, 4)));
+        detail.Children.Add(members);
+        detail.Children.Add(slots);
+        var right = Surface(detail, "DesktopPanel", new(18, 3, 18, 14));
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
+        layout.SizeChanged += (_, e) =>
+        {
+            if (!e.WidthChanged) return;
+            bool stacked = e.NewSize.Width < 710;
+            layout.ColumnDefinitions[1].Width = new GridLength(stacked ? 0 : 16);
+            layout.ColumnDefinitions[2].Width = stacked ? new GridLength(0) : new(1.5, GridUnitType.Star);
+            Grid.SetColumn(right, stacked ? 0 : 2);
+            Grid.SetRow(right, stacked ? 1 : 0);
+            right.Margin = stacked ? new Thickness(0, 12, 0, 0) : new();
+        };
+        Grid.SetColumn(right, 2);
+        layout.Children.Add(right);
+        roomPanel.Children.Add(layout);
+    }
+
+    private static Border RoomSymbol(UIElement symbol)
+    {
+        var tile = new Border
+        {
+            Child = symbol, Width = 35, Height = 35, CornerRadius = new(16),
+            BorderThickness = new(1), Margin = new(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center
+        };
+        tile.SetResourceReference(Border.BackgroundProperty, "DesktopPanel");
+        tile.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
+        return tile;
+    }
+
+    private void AddSlot(string title, string caption, Button? copy = null, bool vacant = false)
+    {
+        var row = new DockPanel { MinHeight = 42 };
+        var symbol = Label(vacant ? "\uE8FA" : "\uE77B");
+        symbol.SetResourceReference(TextBlock.ForegroundProperty, "DesktopAccent");
+        symbol.FontFamily = new System.Windows.Media.FontFamily("Segoe MDL2 Assets");
+        symbol.VerticalAlignment = VerticalAlignment.Center;
+        symbol.FontSize = 16;
+        symbol.HorizontalAlignment = HorizontalAlignment.Center;
+        symbol.Margin = new();
+        row.Children.Add(RoomSymbol(symbol));
+        var name = Heading(title);
+        name.Margin = new(0, 0, 0, 3);
+        var info = Label(caption);
+        info.Margin = new();
+        info.FontSize = 12;
+        var content = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Children = { name, info } };
+        if (copy != null) content.Children.Add(copy);
+        row.Children.Add(content);
+        var seat = Surface(row, vacant ? "DesktopPanel" : "DesktopRow", new(12, 9, 12, 9));
+        seat.MinHeight = 64;
+        if (vacant)
+        {
+            ((Border)seat.Children[0]).BorderThickness = new();
+            var edge = new System.Windows.Shapes.Rectangle
+            {
+                RadiusX = 14, RadiusY = 14, StrokeDashArray = new System.Windows.Media.DoubleCollection { 3, 2 },
+                IsHitTestVisible = false
+            };
+            edge.SetResourceReference(System.Windows.Shapes.Shape.StrokeProperty, "DesktopGlassEdge");
+            seat.Children.Add(edge);
+        }
+        seat.Margin = new(5);
+        slots.Children.Add(seat);
+    }
+
     private void BuildRooms()
     {
         form.Children.Add(roomPanel);
@@ -169,13 +399,7 @@ internal sealed partial class RoutePanel
         AutomationProperties.SetName(rooms, "盗罐房间列表");
         System.Windows.Input.KeyboardNavigation.SetTabNavigation(rooms, System.Windows.Input.KeyboardNavigationMode.Once);
         var refresh = ButtonFor("刷新房间");
-        roomPanel.Children.Add(Heading("房间列表"));
-        roomPanel.Children.Add(rooms);
-        roomPanel.Children.Add(new WrapPanel { Children = { refresh, hall } });
-        roomPanel.Children.Add(roomFeedback);
-        roomPanel.Children.Add(details);
-        roomPanel.Children.Add(Heading("房间在线角色"));
-        roomPanel.Children.Add(members);
+        BuildRoomLayout(refresh);
         var lookup = ButtonFor("绑定房号");
         mains.MaxLength = alts.MaxLength = 60;
         var create = ButtonFor("创建房间");
@@ -232,7 +456,7 @@ internal sealed partial class RoutePanel
             var previous = CurrentRoom;
             roomSnapshots = list;
             changingRooms = true;
-            if (changed) rooms.ItemsSource = list.Select(r => r.ToString()).ToArray();
+            if (changed) rooms.ItemsSource = list.Select(r => new ListBoxItem { Content = r.ToString() }).ToArray();
             rooms.SelectedIndex = string.IsNullOrEmpty(wantedRoom) ? 0 : Array.FindIndex(list, r => r.Id == wantedRoom);
             changingRooms = false;
             var current = CurrentRoom;
@@ -348,7 +572,12 @@ internal sealed partial class RoutePanel
             if (!background) status.Text = "";
             details.Children.Clear();
             var room = CurrentRoom;
-            if (rosterChanged || !background) members.Children.Clear();
+            UpdateRoomKinds();
+            if (rosterChanged || !background || room == null)
+            {
+                members.Children.Clear();
+                slots.Children.Clear();
+            }
             if (changed || !background || room?.CanClose != true) roomActions.Children.Clear();
             hall.Visibility = string.IsNullOrEmpty(wantedRoom) ? Visibility.Collapsed : Visibility.Visible;
             if (!lockedPlan) publicPlan = Single ? teamPlan : Plan();
@@ -367,20 +596,29 @@ internal sealed partial class RoutePanel
             if (room.Id == null && room.WaitingCount is { } waiting && (matched || waiting != room.Count))
                 summary += $" · 公共厅候车 {waiting} 人";
             if (room.Round > 0) summary += $" · 第 {room.Round} 轮 · 房主 {room.Host}";
+            var roomTitle = Heading(room.ToString());
+            roomTitle.FontSize = 19;
+            roomTitle.Margin = new();
+            details.Children.Add(roomTitle);
             details.Children.Add(Label(summary));
             details.Children.Add(Label("路线 " + string.Join("、", room.Routes)));
             if (room.Routes.Contains("99")) details.Children.Add(Label("99 路线已移除，请房主重建房间。"));
             if (room.Id == null)
             {
-                details.Children.Add(Label("4 人满员且至少一名万叶时自动发车，每人轮流当一次房主。"));
                 if (background && !rosterChanged) return;
+                members.Children.Add(Label("4 人满员且至少一名万叶时自动发车，每人轮流当一次房主。"));
                 if (room.Participants is not { } participants)
                     members.Children.Add(Label("当前服务未提供公共厅成员明细。"));
-                else if (participants.Length == 0)
-                    members.Children.Add(Label("暂无在线角色。"));
                 else
+                {
                     foreach (var participant in participants)
-                        members.Children.Add(Label($"{participant.Uid}{(participant.Self ? "（自己）" : "")} · {participant.DisplayAvatar}"));
+                        AddSlot(participant.Uid + (participant.Self ? "（自己）" : ""), participant.DisplayAvatar);
+                    // Only display vacancies when the returned roster accounts for the reported seats.
+                    if (participants.Length == room.Count && room.Capacity is > 0 and <= 4)
+                        for (int i = room.Count; i < room.Capacity; i++)
+                            AddSlot("空位", "等待加入", vacant: true);
+                    if (slots.Children.Count == 0) members.Children.Add(Label("暂无在线角色。"));
+                }
                 return;
             }
             if ((!background || rosterChanged) && room.Participants == null)
@@ -390,10 +628,10 @@ internal sealed partial class RoutePanel
                 var participant = room.Participants?.FirstOrDefault(p => p.Uid == uid);
                 var avatar = participant == null ? room.Participants == null ? "状态未知" : "未上线" : participant.DisplayAvatar;
                 string self = participant?.Self == true ? "（自己）" : "";
-                var row = new WrapPanel { Children = { Label($"{(room.Hosts.Contains(uid) ? "轮值" : "随队")} · {uid}{self} · {avatar}") } };
+                Button? copy = null;
                 if (room.Invites?.GetValueOrDefault(uid) is { } number)
                 {
-                    var copy = ButtonFor("复制专属房号");
+                    copy = ButtonFor("复制专属房号");
                     AutomationProperties.SetName(copy, uid + " 复制专属房号");
                     copy.Click += (_, _) =>
                     {
@@ -401,9 +639,8 @@ internal sealed partial class RoutePanel
                         catch { status.Text = "剪贴板忙，请稍后再试。"; }
                     };
                     copy.SetBinding(VisibilityProperty, new System.Windows.Data.Binding(nameof(Visibility)) { Source = management });
-                    row.Children.Add(copy);
                 }
-                members.Children.Add(row);
+                AddSlot(uid + self, (room.Hosts.Contains(uid) ? "轮值" : "随队") + " · " + avatar, copy);
             }
             if (room.CanClose && (changed || !background || roomActions.Children.Count == 0))
             {

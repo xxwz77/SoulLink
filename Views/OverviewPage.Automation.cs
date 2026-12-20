@@ -90,13 +90,20 @@ public partial class OverviewPage
 
     private void RefreshFlows(AppConfig config)
     {
+        if (!_refresh.Visible) return;
         var now = DateTime.Now;
         var owners = GetFlowOwners(config);
         var flowsByOwner = config.Automations.ToLookup(flow => flow.AccountId);
-        var ownerIds = owners.Select(owner => owner.Id).ToHashSet();
-        var flows = owners.DistinctBy(owner => owner.Id)
-            .SelectMany(owner => flowsByOwner[owner.Id].Select(flow => ToFlowRow(flow, owner)))
-            .Concat(config.Automations.Where(flow => !ownerIds.Contains(flow.AccountId)).Select(flow => ToFlowRow(flow, null)));
+        // Compute status and graph support only for rows that can appear in this scope.
+        var flows = owners.Where(owner => _selectedAccountId == null || owner.Id == _selectedAccountId)
+            .DistinctBy(owner => owner.Id)
+            .SelectMany(owner => flowsByOwner[owner.Id].Select(flow => ToFlowRow(flow, owner)));
+        if (_selectedAccountId == null)
+        {
+            var ownerIds = owners.Select(owner => owner.Id).ToHashSet();
+            flows = flows.Concat(config.Automations.Where(flow => !ownerIds.Contains(flow.AccountId))
+                .Select(flow => ToFlowRow(flow, null)));
+        }
         var profiles = config.AutomationProfiles.Select(profile => new FlowRow(
             string.IsNullOrWhiteSpace(profile.Name) ? "未命名配置组" : profile.Name,
             "旧版一条龙", profile.Enabled ? new("已定时", "DesktopAccent") : new("手动", "TextMuted"),
@@ -105,8 +112,7 @@ public partial class OverviewPage
             ShowRunOnce: AutomationRunner.ResolveSteps(config, profile).Length > 0,
             ManualRunPending: _overviewLegacyRuns.Contains(profile)));
 
-        var rows = _selectedAccountId == null ? flows.Concat(profiles).ToArray()
-            : flows.Where(row => row.OwnerId == _selectedAccountId).ToArray();
+        var rows = (_selectedAccountId == null ? flows.Concat(profiles) : flows).ToArray();
         ShowRows(FlowsList, rows);
         NoFlows.Visibility = rows.Length == 0 ? Visibility.Visible : Visibility.Collapsed;
         NewFlowButton.IsEnabled = owners.Any(owner => CanManageFlowOwner(owner, config));
@@ -148,7 +154,7 @@ public partial class OverviewPage
         status.DoneToday ? "今天已完成，清除今日标记后可以再运行。" : null;
 
     private void ManageFlows_Click(object sender, RoutedEventArgs e)
-        => Host?.NavigateTo("launch");
+        => Host?.NavigateToFlowManagement();
 
     private void NewFlow_Click(object sender, RoutedEventArgs e)
     {

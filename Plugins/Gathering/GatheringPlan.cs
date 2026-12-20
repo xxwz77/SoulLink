@@ -9,7 +9,7 @@ internal enum GatheringCombat { Route, FillEmptyTargets }
 internal enum GatheringPickup { Route, InteractAtTargets }
 internal enum GatheringTravel { Route, Walk, Run, Dash }
 
-internal sealed record GatheringPlan(Guid Id, string Name, string AccountId, string Uid, string RoutePath,
+internal sealed record GatheringPlan(Guid Id, string Name, string AccountId, string RoutePath,
     decimal CooldownHours = 24, GatheringCombat Combat = GatheringCombat.Route,
     GatheringPickup Pickup = GatheringPickup.Route, GatheringTravel Travel = GatheringTravel.Route,
     DateTimeOffset? LastCompletedAt = null)
@@ -18,17 +18,16 @@ internal sealed record GatheringPlan(Guid Id, string Name, string AccountId, str
 
     internal bool IsDue(DateTimeOffset now) => AvailableAt is not { } at || at <= now;
 
-    internal bool SameRoute(GatheringPlan other) => AccountId == other.AccountId && Uid == other.Uid &&
+    internal bool SameRoute(GatheringPlan other) => AccountId == other.AccountId &&
         StringComparer.OrdinalIgnoreCase.Equals(RoutePath, other.RoutePath);
 
     internal GatheringPlan Validate()
     {
         if (Id == Guid.Empty || Name is not { Length: > 0 and <= 80 } || Name.Any(char.IsControl) ||
             AccountId is not { Length: > 0 and <= 128 } || AccountId.Any(char.IsControl) ||
-            Uid is not { Length: 9 or 10 } || Uid[0] == '0' || !Uid.All(char.IsAsciiDigit) ||
             CooldownHours is < 0 or > 720 || !Enum.IsDefined(Combat) || !Enum.IsDefined(Pickup) || !Enum.IsDefined(Travel) ||
             LastCompletedAt > DateTimeOffset.MaxValue.AddDays(-31))
-            throw new InvalidDataException("请输入有效的任务名称、会话、游戏 UID 和冷却时间。冷却可填 0 到 720 小时。");
+            throw new InvalidDataException("请输入有效的任务名称、会话和冷却时间。冷却可填 0 到 720 小时。");
         if (string.IsNullOrWhiteSpace(RoutePath) || RoutePath.Length > 32767 || RoutePath.Any(char.IsControl) ||
             !Path.IsPathFullyQualified(RoutePath) || RoutePath.StartsWith(@"\\", StringComparison.Ordinal) ||
             !Path.GetExtension(RoutePath).Equals(".json", StringComparison.OrdinalIgnoreCase))

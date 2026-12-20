@@ -129,7 +129,25 @@ internal sealed partial class SeatNavigation
                     throw new InvalidDataException("方向键取整后没有向前收敛到导航线。");
             }
         }
-        Console.WriteLine($"Forward tracking: {crossings} surge crossings, hairpin and 288 rejoin chords passed.");
+        var endTrack = new GroundTrack(new RouteSegment(new(9, 0), new(0, 0), 1.6), followFile: true);
+        if (!endTrack.Reached(new(1, .5), 1.35) || endTrack.Reached(new(1, .5), 0) ||
+            endTrack.Reached(new(-1, 3), 1.35) || endTrack.ApproachEnd(new(9, 3)) ||
+            endTrack.ApproachEnd(new(-1, 12)) || GroundTrack.ReturnPulse(3, 0, 2) <= GroundTrack.Pulse(3, 0) ||
+            GroundTrack.ReturnPulse(3, 25, 2) != GroundTrack.Pulse(3, 25))
+            throw new InvalidDataException("松键后未按实际距离复核到点或短步。");
+        foreach (var x in new[] { 1d, 0, -2 })
+        foreach (var side in new[] { -4d, 4 })
+        for (int axis = 0; axis < 360; axis += 5)
+        {
+            var point = new WorldPoint(x, side);
+            var near = endTrack.ApproachEnd(point);
+            var chord = endTrack.ReturnChord(point, axis, near);
+            var (sin, cos) = Math.SinCos((axis + chord) * Math.PI / 180);
+            var after = new WorldPoint(x - cos, side - sin);
+            if (!near || endTrack.Segment.Remaining(after) >= endTrack.Segment.Remaining(point))
+                throw new InvalidDataException("终点侧方或越过终点的回线未朝实测目标靠近。");
+        }
+        Console.WriteLine($"Forward tracking: {crossings} surge crossings, hairpin, 288 rejoin and 432 endpoint chords passed.");
     }
 
     private static void VerifyPreciseTargets()

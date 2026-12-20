@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using OpenCvSharp;
 
 namespace SoulLink.CoopSeat;
@@ -33,52 +32,82 @@ internal sealed partial class SeatTeleport
 
         var surface = Find("MapUndergroundToGroundButton", 0.86);
         if (surface is not { } button) return default;
+        return new(Find("MapUndergroundSwitchButton", 0.85), surface, SurfaceHighlighted(frame, button));
+    }
 
+    private static bool SurfaceHighlighted(Mat frame, Point button)
+    {
+        // The selected rim pulses to pale cyan (BGR 255,242,155). Only accept
+        // this lighter shade with the blue diamond beneath the white glyph.
+        int blue = 0;
+        for (int y = 13; y <= 17; y++)
+        for (int x = -5; x <= 5; x++)
+        {
+            var p = frame.At<Vec3b>(button.Y + y, button.X + x);
+            if (p.Item0 >= 150 && p.Item1 >= 110 && p.Item2 < 70 && p.Item0 - p.Item1 > 24) blue++;
+        }
         // The cyan rim is present only when ground is the selected row. The player
         // indicator next to it remains cyan underground and covers one sector only.
         Span<int> cyan = stackalloc int[4];
+        cyan.Clear();
         for (int y = -34; y <= 34; y++)
         for (int x = -34; x <= 34; x++)
         {
-            if (x * x + y * y is < 27 * 27 or > 34 * 34 || !FloorCyan(frame.At<Vec3b>(button.Y + y, button.X + x))) continue;
+            if (x * x + y * y is < 27 * 27 or > 34 * 34) continue;
+            var p = frame.At<Vec3b>(button.Y + y, button.X + x);
+            if (!FloorCyan(p) && !(blue >= 32 && p.Item0 >= 220 && p.Item1 >= 200 && p.Item1 - p.Item2 >= 55)) continue;
             cyan[(x < 0 ? 0 : 1) + (y < 0 ? 0 : 2)]++;
         }
-        bool ground = cyan[0] >= 12 && cyan[1] >= 12 && cyan[2] >= 12;
-        return new(Find("MapUndergroundSwitchButton", 0.85), surface, ground);
+        return cyan[0] >= 12 && cyan[1] >= 12 && cyan[2] >= 12;
     }
 
-    private async Task<int> ReturnMapToSurfaceAsync(int slider, Action<string>? progress)
+    // A floor change can also change zoom. Always measure the resulting slider.
+    private Task<int> ReturnMapToSurfaceAsync(int _, Action<string>? progress) =>
+        WaitForMapAsync(MapRenderBudget, surface: new(progress));
+
+    private sealed class SurfaceTransition(Action<string>? progress)
     {
-        var watch = Stopwatch.StartNew();
-        LayerControls? previous = null;
-        bool clickedSurface = false;
-        while (watch.Elapsed < MapRenderBudget)
+        private (Point Slider, Point Button)? previous;
+        private bool clicked;
+        internal bool Pending { get; private set; }
+
+        internal bool Observe(Point? slider, LayerControls controls, out Point? click)
         {
-            ct.ThrowIfCancellationRequested();
-            using var frame = GameVision.CaptureIfAvailable(game);
-            if (frame != null && CanvasSlider(frame) is { } actual)
+            click = null;
+            var prior = previous;
+            previous = null;
+            if (slider is not { } actual) return false;
+            // Once we clicked, a vanishing layer strip may be an animation.
+            // Require a positive surface highlight before sampling the terrain.
+            Pending = controls.Underground || clicked && !controls.SurfaceSelected;
+            if (!Pending) return true;
+            if (!clicked && controls.Surface is { } button)
             {
-                slider = actual.Y;
-                var controls = ReadLayerControls(vision, frame);
-                if (previous is { } prior && prior.Underground == controls.Underground)
+                previous = (actual, button);
+                if (prior is { } last && actual == last.Slider && button.DistanceTo(last.Button) <= 2)
                 {
-                    if (!controls.Underground) return slider;
-                    if (!clickedSurface && controls.Surface is { } surface && prior.Surface is { } before &&
-                        surface.DistanceTo(before) <= 2)
-                    {
-                        progress?.Invoke("已识别地下图层 · 切回地表地图定位");
-                        Diagnostic?.Invoke("map-layer-ground");
-                        ct.ThrowIfCancellationRequested();
-                        game.Click(surface.X, surface.Y);
-                        clickedSurface = true;
-                    }
+                    progress?.Invoke("已识别地下图层 · 切回地表地图定位");
+                    click = button;
+                    clicked = true;
                 }
-                previous = controls;
             }
-            else previous = null;
-            await Task.Delay(PollInterval(watch.Elapsed), ct);
+            return false;
         }
-        throw new NavigationFailure("未能确认已返回地表地图");
+    }
+
+    private async Task<bool> CheckSurfaceAsync(SurfaceTransition transition, Mat? frame, Point? slider)
+    {
+        if (frame == null || slider == null ||
+            vision.Find(frame, "GoTeleport.png", SeatVision.TeleportButton, minimum: 0.82) != null)
+            return transition.Observe(null, default, out _);
+        bool ready = transition.Observe(slider, ReadLayerControls(vision, frame), out var click);
+        if (click is { } button)
+        {
+            Diagnostic?.Invoke("map-layer-ground");
+            ct.ThrowIfCancellationRequested();
+            await ClickAsync(button.X, button.Y);
+        }
+        return ready;
     }
 
     internal static MapTransform? LocateHall(GameTemplates templates, Mat frame, SeatTeleportPoint target, int slider,

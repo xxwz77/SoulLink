@@ -103,7 +103,12 @@ namespace SoulLink.Services
                 if (n.Type == FlowNodeType.TrigSchedule && PlcSchedule.Validate(n) is { } scheduleIssue)
                     Field(n, scheduleIssue.Field, "「" + n.Title + "」" + scheduleIssue.Message);
                 if (n.Type == FlowNodeType.CondTimeRange && (!TimeSpan.TryParse(n.Get("from"),out _) || !TimeSpan.TryParse(n.Get("to"),out _))) Error(n,"时间段必须是 HH:mm");
-                if (n.Type != FlowNodeType.TrigSchedule)
+                if (FlowNodeCatalog.IsRecording(n.Type))
+                {
+                    if (FlowNodeCatalog.RecordingIssue(n, 600) is { } issue)
+                        Field(n, issue.Field, "「" + n.Title + "」" + issue.Message);
+                }
+                else if (n.Type != FlowNodeType.TrigSchedule)
                     foreach (var p in def.Params.Where(p=>p.Kind==FlowParamKind.Number && n.Get(p.Key).Length>0))
                         if (!double.TryParse(n.Get(p.Key),out var v) || v<0) Error(n,"「"+n.Title+"」的「"+p.Label+"」必须是非负数字");
                 if (n.Type == FlowNodeType.ActDelay && n.GetInt("seconds",0)>3600) Error(n,"等待最长 3600 秒");

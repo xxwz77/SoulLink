@@ -79,6 +79,13 @@ internal static class MfSyntheticWorkerCheck
             Require((bool)Call(Cloud, "SetBitrate", 3500)!, "Cloud bitrate revision rejected");
             Require(IsKey(await ReadCloud(viewer)), "old Cloud output followed the bitrate reset");
 
+            Thread beforeSwitch = (Thread)Get(Cloud, "_worker");
+            source.SetShade(205);
+            Call(Cloud, "CaptureModeChanged");
+            Require(IsKey(await ReadCloud(viewer)), "a capture change must restart the same viewer on an IDR");
+            Require(!ReferenceEquals(beforeSwitch, Get(Cloud, "_worker")), "capture mode change retained the old worker");
+            Console.WriteLine("PASS Cloud capture switch retains viewer and restarts on IDR");
+
             object successor = NewViewer();
             Thread oldWorker;
             lock (gate)

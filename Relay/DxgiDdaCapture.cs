@@ -231,7 +231,8 @@ namespace SoulLink.Relay
         private BitBltCapture? _bitBltReference;
         private volatile bool _usingBitBltFallback;
         internal bool UsingBitBltFallback => _usingBitBltFallback;
-        internal bool HasProtectedContent => _desktopProtection == true;
+        // DXGI 遮罩后的有效帧仍可交付。拒绝访问或受保护时，不可因缺帧改用其他后端。
+        internal bool BlocksCaptureFallback => _desktopAccessDenied || _desktopProtection == true;
 
         /// <summary>桌面真实出帧累计序号：AcquireNextFrame 返回新帧（FRAME_INFO.AccumulatedFrames≥1）时递增，
         /// 超时复用旧帧不递增。供 SessionRecorder 替代全帧 SequenceEqual 判静止。</summary>
@@ -270,6 +271,9 @@ namespace SoulLink.Relay
 
         /// <summary>最近一次降级/失败原因（供日志）。</summary>
         public string LastError { get; private set; } = "";
+        private int _probeTimeouts, _probeTextures;
+        private string _probeReadbackError = "";
+        internal string ProbeSummary => $"超时={_probeTimeouts} 纹理={_probeTextures}{_probeReadbackError}";
 
         private void EnsureRunning()
         {
@@ -396,8 +400,9 @@ namespace SoulLink.Relay
                 _device = device;
                 _context = context;
                 _duplication = duplication;
-                _desktopAccessDenied = false;
                 LastError = "";
+                _probeTimeouts = _probeTextures = 0;
+                _probeReadbackError = "";
                 _consecutiveFailures = 0;
                 _startBackoffMs = 0;
                 _active = true;
@@ -471,11 +476,17 @@ namespace SoulLink.Relay
                     //   使 urgent 的最坏等待达到 ~115ms。
                     uint acquireTimeout = stillTimeoutMs ?? CurrentAcquireTimeoutMs();
                     Result hr = _duplication.AcquireNextFrame(acquireTimeout, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
+                    if (!HasCapturedFrame)
+                    {
+                        if (hr.Code == DXGI_ERROR_WAIT_TIMEOUT) _probeTimeouts++;
+                        else if (hr.Success && resource != null) _probeTextures++;
+                    }
                     if (hr.Success && resource != null)
                     {
                         try
                         {
                             ObserveProtection(frameInfo);
+                            if (_desktopAccessDenied) return null;
                             // IDXGIResource → ID3D11Texture2D
                             using var tex = resource.QueryInterface<ID3D11Texture2D>();
                             var desc = tex.Description;
@@ -513,8 +524,7 @@ namespace SoulLink.Relay
                     }
                     else if (hr.Code != DXGI_ERROR_WAIT_TIMEOUT)
                     {
-                        _desktopProtection = null;
-                        _desktopAccessDenied = IsDesktopAccessDenied(hr.Code);
+                        ObserveAcquisitionError(hr.Code);
                         LastError = "AcquireNextFrame 0x" + hr.Code.ToString("X8");
                     }
                     else if (stillTimeoutMs != null) return ReadLatestBgra(out width, out height);
@@ -527,8 +537,7 @@ namespace SoulLink.Relay
                 }
                 catch (Exception ex)
                 {
-                    _desktopProtection = null;
-                    _desktopAccessDenied = IsDesktopAccessDenied(ex is SharpGenException error ? error.ResultCode.Code : ex.HResult);
+                    ObserveAcquisitionError(ex is SharpGenException error ? error.ResultCode.Code : ex.HResult);
                     LastError = ex.GetType().Name + "：" + ex.Message;
                 }
                 if (stillTimeoutMs != null) return null;
@@ -562,14 +571,14 @@ namespace SoulLink.Relay
                     Result hr = _duplication.AcquireNextFrame(zeroTimeout, out OutduplFrameInfo frameInfo, out IDXGIResource resource);
                     if (!hr.Success || resource == null)
                     {
-                        if (hr.Code != DXGI_ERROR_WAIT_TIMEOUT) _desktopProtection = null;
-                        if (IsDesktopAccessDenied(hr.Code)) _desktopAccessDenied = true;
+                        if (hr.Code != DXGI_ERROR_WAIT_TIMEOUT) ObserveAcquisitionError(hr.Code);
                         return false;
                     }
 
                     try
                     {
                         ObserveProtection(frameInfo);
+                        if (_desktopAccessDenied) return false;
                         using var tex = resource.QueryInterface<ID3D11Texture2D>();
                         var desc = tex.Description;
                         int w = (int)desc.Width, h = (int)desc.Height;
@@ -596,20 +605,36 @@ namespace SoulLink.Relay
                 }
                 catch (Exception ex)
                 {
-                    _desktopProtection = null;
-                    if (IsDesktopAccessDenied(ex is SharpGenException error ? error.ResultCode.Code : ex.HResult))
-                        _desktopAccessDenied = true;
+                    ObserveAcquisitionError(ex is SharpGenException error ? error.ResultCode.Code : ex.HResult);
                     return false;
                 }
             }
         }
 
+        private void ObserveAcquisitionError(int code)
+        {
+            if (_desktopProtection != true) _desktopProtection = null;
+            if (!IsDesktopAccessDenied(code)) return;
+            _desktopAccessDenied = true;
+            DiscardCachedPixels();
+        }
+
+        private void DiscardCachedPixels()
+        {
+            // 掩码切换后的首次读回也可能失败，不能退回到切换前的 CPU 快照或共享纹理。
+            _lastBgra = null;
+            _sharedBgraTexture?.Dispose();
+            _sharedBgraTexture = null;
+        }
+
         private void ObserveProtection(OutduplFrameInfo info)
         {
-            _desktopAccessDenied = false;
             // 只更新鼠标的通知不代表桌面内容已经变更，不能清掉之前的保护标记。
             if (info.ProtectedContentMaskedOut || info.LastPresentTime != 0 || info.AccumulatedFrames > 0)
             {
+                if (info.ProtectedContentMaskedOut && _desktopProtection != true) DiscardCachedPixels();
+                _desktopAccessDenied = false;
+                LastError = "";
                 _desktopProtection = info.ProtectedContentMaskedOut;
                 _desktopPresentTime = info.LastPresentTime;
             }
@@ -819,6 +844,7 @@ namespace SoulLink.Relay
 
         private byte[]? ReadLatestBgra(out int width, out int height)
         {
+            if (_desktopAccessDenied) { width = height = 0; return null; }
             if (_lastBgra == null && _sharedBgraTexture is { } latest)
                 _lastBgra = ReadBackTexture(latest, _lastWidth, _lastHeight);
 
@@ -889,7 +915,14 @@ namespace SoulLink.Relay
                 }
                 finally { staging.Dispose(); }
             }
-            catch { return null; }
+            catch (Exception error)
+            {
+                int code = error is SharpGenException dxgi ? dxgi.ResultCode.Code : error.HResult;
+                if (IsDesktopAccessDenied(code)) ObserveAcquisitionError(code);
+                if (!HasCapturedFrame)
+                    _probeReadbackError = $" 读回失败={error.GetType().Name} 0x{error.HResult:X8}";
+                return null;
+            }
         }
 
         /// <summary>DDA 抓的是 BGRA，JPEG 编码与 BitBlt 同款（供截图协议用）。</summary>
@@ -915,7 +948,8 @@ namespace SoulLink.Relay
             _duplication = null; _sharedBgraTexture = null; _context = null; _device = null;
             _lastBgra = null;
             _lastWidth = _lastHeight = _sharedWidth = _sharedHeight = 0;
-            _desktopProtection = null;
+            // 重建设备后，必须等到下一次桌面更新才能解除已有的保护状态。
+            if (_desktopProtection != true) _desktopProtection = null;
             _desktopPresentTime = 0;
             _outputMonitor = IntPtr.Zero;
             _nextBlackFrameCheck = 0;

@@ -254,9 +254,9 @@ internal sealed partial class SeatNavigation
         var projection = new RouteProjection([a with { Type = "teleport" }, b,
             b with { Type = "orientation" }, c, a with { Type = "teleport" }, b], 1, false, a.Point, reviewed: false);
         var beforeMove = projection.ProjectRoute(new(25, 2), .5, 0);
-        projection.Observe(null, new(26, 0), .5, 0);
-        projection.Observe(null, new(29, 0), .5, 0);
-        projection.Observe(null, new(8, 5), .5, 0);
+        projection.Observe(new(26, 0));
+        projection.Observe(new(29, 0));
+        projection.Observe(new(8, 5));
         if (projection.Passed != new WorldPoint(26, 0))
             throw new InvalidDataException("灰色进度受回退或偏离影响。");
         projection.ConfirmArrival(2);

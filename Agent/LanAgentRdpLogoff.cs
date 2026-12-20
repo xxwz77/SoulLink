@@ -26,7 +26,7 @@ internal static class LanAgentRdpLogoff
         if (!paired() || !await connection.AuthorizeLogoffAsync(id, ct).ConfigureAwait(false))
             return Fail("注销授权已变更。");
         var result = RdpSessionOperation.RequestLogoff(session, () => !ct.IsCancellationRequested && paired());
-        return new(command.Id, result.ok, result.ok ? "B 端 Windows 已接受当前 RDP 会话的注销请求。" : result.reason);
+        return new(command.Id, result.ok, result.ok ? "被控端 Windows 已接受当前 RDP 会话的注销请求。" : result.reason);
     }
 
     private static RdpSessionOperation.Session InspectOwn(LanAgentConfiguration config)

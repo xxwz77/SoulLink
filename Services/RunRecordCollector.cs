@@ -337,28 +337,39 @@ namespace SoulLink.Services
             }
         }
 
-        internal static void RestoreIngestState(string user, string path, string json, TimeSpan? sourceUtcOffset = null)
+        internal static void BeginIngestFile(string user, string path, string restoreState, TimeSpan? sourceUtcOffset = null)
         {
-            if (json.Length == 0) return;
+            // 日志时钟随每行推进，运行时钟只随拾取、路线等事件推进。同一检查点内
+            // 两者相差数分钟并非换文件断档，后续收尾仍由增量事件决定。
+            if (!TryRestoreIngestState(user, path, restoreState, sourceUtcOffset))
+                OnFileChanged(user, path, sourceUtcOffset);
+        }
+
+        private static bool TryRestoreIngestState(string user, string path, string json, TimeSpan? sourceUtcOffset)
+        {
+            if (json.Length == 0) return false;
             DurableIngestState? state;
             try { state = JsonSerializer.Deserialize<DurableIngestState>(json, IngestJson); }
-            catch (JsonException) { return; }
-            if (state == null) return;
+            catch (JsonException) { return false; }
+            if (state == null) return false;
             lock (StateLock)
             {
                 var run = state.Run;
-                if (run != null && string.Equals(run.Account, user, StringComparison.OrdinalIgnoreCase) &&
-                    string.Equals(run.SrcFileStart, BaseName(path), StringComparison.OrdinalIgnoreCase))
+                if (run != null)
                 {
+                    if (!string.Equals(run.Account, user, StringComparison.OrdinalIgnoreCase) ||
+                        !string.Equals(run.SrcFileStart, BaseName(path), StringComparison.OrdinalIgnoreCase)) return false;
                     run.LiveSourcePath = path;
                     OpenRuns[user] = run;
                 }
                 else OpenRuns.Remove(user);
                 var clock = GetClock(user);
                 clock.LastMs = state.LastLogMs;
+                clock.LastRawMs = long.MinValue;
                 clock.SourceUtcOffset = sourceUtcOffset;
                 if (TryFileDay(path, out long day, sourceUtcOffset)) clock.FileDayMs = day;
                 CurrentState.RestoredIngestAccounts.Add(user);
+                return true;
             }
         }
 

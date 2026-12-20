@@ -13,9 +13,11 @@ internal sealed class NativeRdpWorkerInputWake : IDisposable
 {
     private readonly EventWaitHandle _event=new(false,EventResetMode.AutoReset);
 
-    internal long DuplicateFor(SafeProcessHandle child)
+    internal long DuplicateFor(SafeProcessHandle child) => DuplicateWaitHandle(_event, child);
+
+    internal static long DuplicateWaitHandle(EventWaitHandle signal, SafeProcessHandle child)
     {
-        if(!DuplicateHandle(GetCurrentProcess(),_event.SafeWaitHandle,child,out nint result,0x100000,false,0))
+        if(!DuplicateHandle(GetCurrentProcess(),signal.SafeWaitHandle,child,out nint result,0x100000,false,0))
             throw new Win32Exception(Marshal.GetLastWin32Error());
         return result;
     }

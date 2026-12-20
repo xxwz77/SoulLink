@@ -15,6 +15,7 @@ using System.Windows.Controls;
 using System.Windows.Input;
 using System.Windows.Threading;
 using SoulLink.Services;
+using static SoulLink.Views.CoopRideAttribution;
 
 namespace SoulLink.Views;
 
@@ -274,30 +275,19 @@ internal sealed partial class CoopWaitRoomControl
         title.FontWeight = FontWeights.SemiBold;
         title.FontSize = 15;
         content.Children.Add(title);
-        Guid? responsible = ride is { Outcome: "failed", OutcomeReason: "explicit-player-failure" or "coop-prohibited" } &&
-            ride.Members.Any(member => member.Seat == ride.ResponsibleSeat) ? ride.ResponsibleSeat : null;
+        var (responsible, attribution) = Describe(ride);
         string result = ride.Outcome switch { "succeeded" => "成功", "failed" => "炸车", _ => "待核实" };
-        string reason = ReasonText(ride.OutcomeReason);
-        if (ride.OutcomeReason == "host-offline" && ride.Members.FirstOrDefault(m => m.Role == "main") is { } main &&
-            Observed(main) == 1)
-            reason = Reports(main).Contains("host-stopped")
-                ? "房主上报 BetterGI 任务中断，本车已释放"
-                : "房主下线或在线凭据到期，未收到任务停止回报";
+        string reason = responsible == null && attribution.Length > 0 &&
+            (GuestFailureText(ride.OutcomeReason) != null || ride.OutcomeReason == "host-offline")
+            ? "" : ReasonText(ride.OutcomeReason);
         string outcome = $"{ride.DepartedAt.ToLocalTime().ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture)} · {result}";
         if (ride.RoomName is { } room) outcome += $" · {room}";
         if (reason.Length != 0) outcome += " · " + reason;
-        if (ride.Outcome == "failed" && responsible == null && ride.OutcomeReason != "host-offline")
-            outcome += " · 责任待核实";
+        if (attribution.Length != 0) outcome += " · " + attribution;
         content.Children.Add(Text(outcome, ride.Outcome == "failed" ? "RoseBrush" : "TextSecondary"));
-        // Older hosts do not expose optional position evidence. Never infer it from dispatch order.
-        static int? Observed(CoopRideHistoryMember m) =>
-            m.GetType().GetProperty("ObservedPosition")?.GetValue(m) as int?;
-        static string[] Reports(CoopRideHistoryMember m) =>
-            m.GetType().GetProperty("JoinReports")?.GetValue(m) as string[] ?? [];
         if (ride.Outcome == "failed")
         {
-            var missing = ride.Members.Where(m => m.Role != "main" && Observed(m) == 0 &&
-                !Reports(m).Contains("guest-entered")).Select(m => m.Name).ToArray();
+            var missing = ride.Members.Where(MissingEntry).Select(m => m.Name).ToArray();
             if (missing.Length > 0)
                 content.Children.Add(Text($"未确认入场（{missing.Length}/3） · {string.Join("、", missing)}", "RoseBrush"));
         }
@@ -306,7 +296,7 @@ internal sealed partial class CoopWaitRoomControl
             string account = string.IsNullOrWhiteSpace(member.OwnerLabel) ? "账号未提供" : member.OwnerLabel;
             string label = $"{account} · {member.Name} · {member.Uid} · {(member.Role == "main" ? "大号" : "小号")}";
             if (Observed(member) is > 0 and var position) label = $"{position}P · " + label;
-            if (ride.Outcome == "failed" && Observed(member) == 0)
+            if (ride.Outcome == "failed" && member.Role == "alternate")
             {
                 var reports = Reports(member).Select(code => code switch
                 {
@@ -314,12 +304,13 @@ internal sealed partial class CoopWaitRoomControl
                     "guest-entry-denied" => "游戏拒绝进入",
                     "guest-name-mismatch" => "名字模板不匹配",
                     "guest-join-waiting" => "申请后等待放行",
-                    "guest-entered" => "已进世界，未确认占位",
+                    "guest-entered" when Observed(member) is not > 0 => "已进世界，未确认占位",
                     "guest-join-timeout" => "申请超时",
-                    "guest-start-failed" or "guest-executor-failed" or "guest-route-failed" or "guest-template-unavailable" => ReasonText(code),
+                    _ when GuestFailureText(code) is { } failure => failure,
                     _ => ""
                 }).Where(value => value.Length > 0).Distinct().ToArray();
-                label += reports.Length == 0 ? " · 无入场回报" : " · 小号曾上报 " + string.Join("、", reports);
+                if (reports.Length > 0) label += " · 小号曾上报 " + string.Join("、", reports);
+                else if (MissingEntry(member)) label += " · 无入场回报";
             }
             if (member.IsMine) label += " · 我的角色";
             if (member.Seat == responsible) label += " · 责任人";
@@ -408,15 +399,12 @@ internal sealed partial class CoopWaitRoomControl
         "group-completed" => "配置组已完成",
         "group-failed" => "配置组执行失败",
         "coop-prohibited" => "检测到角色禁止联机，本车已结束，报错角色已冻结",
-        "host-offline" => "房主离线或中断，本车已取消，小号席位已释放",
-        "placeholder-timeout" => "小号占位超时，记为房主炸车",
+        "host-offline" => "房主离线或中断，本车已释放",
+        "placeholder-timeout" => "小号占位超时",
         "script-failed" => "脚本执行失败",
         "explicit-player-failure" => "已核实成员导致本车失败",
         "join-timeout" => "入场等待超时",
-        "guest-start-failed" => "小号启动失败",
-        "guest-route-failed" => "小号已入场，执行占位失败",
-        "guest-executor-failed" => "小号入场前执行失败",
-        "guest-template-unavailable" => "小号未能取得房主昵称截图",
+        _ when GuestFailureText(reason) is { } failure => "小号" + failure,
         "readiness-timeout" => "房主等待队员到齐超时，已取消本车",
         "roster-unverified" => "队伍名单待核实",
         "release-unverified" => "释放状态待核实",

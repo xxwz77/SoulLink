@@ -35,13 +35,13 @@ internal sealed record LanAgentConfiguration(Uri Server, byte[] CertificatePin, 
         if (!Uri.TryCreate(settings.ServerUrl, UriKind.Absolute, out var server) || server.Scheme != Uri.UriSchemeHttps
             || server.HostNameType is not (UriHostNameType.Dns or UriHostNameType.IPv4 or UriHostNameType.IPv6)
             || server.UserInfo.Length != 0 || server.AbsolutePath != "/" || server.Query.Length != 0 || server.Fragment.Length != 0)
-            throw Invalid("serverUrl 必须是 A 端的 HTTPS 地址和端口。");
+            throw Invalid("serverUrl 必须是控制端的 HTTPS 地址和端口。");
         if (settings.CertificateSha256?.Length != 64 || !settings.CertificateSha256.All(Uri.IsHexDigit))
             throw Invalid("certificateSha256 必须是 64 位十六进制证书指纹。");
         if (settings.Token is not { Length: >= 32 and <= 128 } || !settings.Token.All(IsBase64Url))
-            throw Invalid("token 无效，请重新从 A 端导出配对文件。");
+            throw Invalid("token 无效，请重新从控制端导出配对文件。");
         if (settings.AccountId is not { Length: >= 1 and <= 128 } || !settings.AccountId.All(IsBase64Url))
-            throw Invalid("accountId 无效，请重新从 A 端导出配对文件。");
+            throw Invalid("accountId 无效，请重新从控制端导出配对文件。");
 
         using var identity = WindowsIdentity.GetCurrent();
         using var current = Process.GetCurrentProcess();
@@ -90,11 +90,11 @@ internal sealed record LanAgentConfiguration(Uri Server, byte[] CertificatePin, 
         string path = value?.Trim() ?? "";
         if (path.Length < 3 || !char.IsAsciiLetter(path[0]) || path[1] != ':' || path[2] is not ('\\' or '/')
             || path.AsSpan(2).Contains(':') || path.IndexOfAny(['"', '*', '?', '<', '>', '|']) >= 0 || path.Any(char.IsControl))
-            throw Invalid(field + " 必须是 B 端本机磁盘的完整路径。");
+            throw Invalid(field + " 必须是被控端本机磁盘的完整路径。");
 
         path = Path.TrimEndingDirectorySeparator(Path.GetFullPath(path));
         if (new DriveInfo(Path.GetPathRoot(path)).DriveType == DriveType.Network)
-            throw Invalid(field + " 必须位于 B 端本机磁盘。");
+            throw Invalid(field + " 必须位于被控端本机磁盘。");
         return path;
     }
 

@@ -105,6 +105,16 @@ public static class PrimarySessionRemote
         }
     }
 
+    internal static void UpdateCaptureMode(int mode)
+    {
+        // The primary desktop runs in this process, outside the account relay list.
+        // Keep the selected mode while the input desktop is temporarily unavailable.
+        lock (Gate)
+        {
+            if (_active != null) SessionRecorder.UpdateCaptureMode(mode, capturePrimaryDisplay: true);
+        }
+    }
+
     internal static Target? GetTarget()
     {
         var lease = Volatile.Read(ref _active);

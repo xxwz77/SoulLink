@@ -43,8 +43,11 @@ internal static class DesktopRunHistory
         var snapshots = await Task.WhenAll(sources.Select(account =>
             RunRecordStore.QueryCalendarRunsAsync(LanAgentLogs.RecordAccountFor(account), day))).ConfigureAwait(false);
         if (snapshots.Any(snapshot => snapshot == null)) return null;
-        return sources.SelectMany((account, index) => snapshots[index]!
-                .Select(run => new Entry(account.Id, account.Caption, run)))
+        return sources.SelectMany((account, index) =>
+            {
+                var current = day.Date == DateTime.Today ? BgiLogCenter.OverviewGroupLog(AccountStateCenter.Get(account.Id)) : null;
+                return snapshots[index]!.Select(run => new Entry(account.Id, account.Caption, current?.ForDisplay(run) ?? run));
+            })
             .OrderByDescending(entry => entry.Run.StartAtMs).ToArray();
     }
 

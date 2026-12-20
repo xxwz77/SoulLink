@@ -17,7 +17,7 @@ public sealed partial class GameAutomation
     {
         const BindingFlags flags = BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic;
         var type = settings.GetType().Assembly.GetType("SoulLink.Plugins.CoopDogfood.CoopRideRules", true)!;
-        var rules = Activator.CreateInstance(type, flags, null, [null, settings, null], null)!;
+        var rules = Activator.CreateInstance(type, flags, null, [settings, null], null)!;
         var guests = type.GetField("guests", flags)!.GetValue(rules)!;
         var guestType = guests.GetType().GenericTypeArguments[1];
         var seat = Guid.NewGuid();

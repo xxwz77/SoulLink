@@ -104,7 +104,11 @@ public sealed class OfficialDataPlugin : IOfficialDataModule
             finally { MiyousheHost.ScheduledWork.Release(); }
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception) { LogBus.Warn(Id + " 定时任务读取失败，稍后重试"); }
+        catch (Exception error)
+        {
+            ApplicationLog.Write(Id, $"operation=schedule result=failed reason={error.GetType().Name}");
+            LogBus.Warn(Id + " 定时任务读取失败，稍后重试");
+        }
     }
 
     private async Task SignIfDueAsync(AppSettings settings, string account, CancellationToken ct)
@@ -123,6 +127,7 @@ public sealed class OfficialDataPlugin : IOfficialDataModule
 
         var results = await MiyousheBatchService.RunAsync(account, scheduled: true, ct, Region).ConfigureAwait(false);
         bool done = !results.Any(result => result.State is "failed" or "risk" or "needs_login" or "queued");
+        ApplicationLog.Write(Id, $"operation=sign automatic=true items={results.Count} retry={!done} attempt={(previous?.Count ?? 0) + 1}");
         _signAttempts[account] = new(day, done, (previous?.Count ?? 0) + 1,
             DateTimeOffset.UtcNow.AddMinutes(Math.Clamp(settings.MiyousheRetryMinutes, 1, 1440)));
         await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(2, 6)), ct).ConfigureAwait(false);
@@ -142,6 +147,7 @@ public sealed class OfficialDataPlugin : IOfficialDataModule
 
         var result = await MiyousheService.RunForAccountAsync(account, false, true, ct, expectedLedgerUid: uid,
             region: Region).ConfigureAwait(false);
+        ApplicationLog.Write(Id, $"operation=ledger automatic=true success={result.ok} deferred={result.state is "queued" or "changed"}");
         if (result.state is not ("queued" or "changed")) MiyousheHost.NoteLedgerAttempt(account, uid, due);
         await Task.Delay(TimeSpan.FromSeconds(Random.Shared.Next(2, 6)), ct).ConfigureAwait(false);
     }

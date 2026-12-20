@@ -252,12 +252,12 @@ internal sealed partial class SeatNavigation
             var pose = await ReadPositionAsync(!waitOnly, movement, line.End, GroundTarget.Radius, routeChords: true);
             Shots?.Pose(pose.Point, pose.Arrow, line.Remaining(pose.Point), "stop");
             if (pose.Motion != SeatMotion.Normal)
-                throw new NavigationFailure("目标点停稳复核中断，未执行后续动作。");
+                throw new NavigationFailure("目标点停稳复核中断，未执行后续动作。") { RetryMotion = true };
             switch (target.Observe(pose, _lastMapFix, Environment.TickCount64, released))
             {
                 case GroundTarget.State.Waiting: continue;
                 case GroundTarget.State.Past:
-                    throw new NavigationFailure("已越过目标线，停止移动且不执行后续动作。");
+                    throw new NavigationFailure("已越过目标线，停止移动且不执行后续动作。") { RetryMotion = true };
                 case GroundTarget.State.Outside:
                     throw new NavigationFailure("目标点停车位置超出导航走廊或位于禁行区。");
                 case GroundTarget.State.Arrived:
@@ -287,7 +287,7 @@ internal sealed partial class SeatNavigation
                         released = Environment.TickCount64;
                         continue;
                     case TargetProgress.Action.Stop:
-                        throw new NavigationFailure("精确接近时复核方向后仍未靠近目标，已停止移动。");
+                        throw new NavigationFailure("精确接近时复核方向后仍未靠近目标，已停止移动。") { RetryMotion = true };
                 }
             }
             if (!triedStroke && pose.Forward.HasValue && !_bearing.NeedsConfirmation &&
@@ -343,6 +343,6 @@ internal sealed partial class SeatNavigation
             finally { movement.Stop(); }
             released = Environment.TickCount64;
         }
-        throw new NavigationFailure("未能在目标点前精准停稳，已停止移动。");
+        throw new NavigationFailure("未能在目标点前精准停稳，已停止移动。") { RetryMotion = true };
     }
 }

@@ -1089,18 +1089,20 @@ internal sealed partial class BotSession
         ModuleMessaging.Targets().Where(t => string.Equals(t.User, account, StringComparison.OrdinalIgnoreCase))
             .Take(2).ToArray() is [var target] ? target : null;
 
-    internal async Task NotifyAsync(MessagingTarget? target,string account,string text,CancellationToken ct)
+    internal async Task<(int Sent, int Failed, Exception? Error)> NotifyAsync(
+        MessagingTarget? target, string account, string text, CancellationToken ct)
     {
         var api=_transport;
-        if (api==null || _token.IsCancellationRequested) return;
+        if (api==null || _token.IsCancellationRequested) return default;
         var config = _config;
-        if (config.Scope != null && (target == null || !config.AllowsTarget(target.Id, target.User))) return;
+        if (config.Scope != null && (target == null || !config.AllowsTarget(target.Id, target.User))) return default;
         using var linked=CancellationTokenSource.CreateLinkedTokenSource(ct,_token);
         var recipients = config.FlowRecipients(target?.Id, account, text: true, images: false).Text;
         int sent = 0, failed = 0;
+        Exception? firstFailure = null;
         foreach (var recipient in recipients)
         {
-            if (linked.IsCancellationRequested) return;
+            if (linked.IsCancellationRequested) return (sent, failed, new OperationCanceledException());
             bool Authorized()
             {
                 if (config.Scope != null && (target == null || ResolveNoticeTarget(account) is not { } current || !SameTarget(current, target)))
@@ -1114,10 +1116,11 @@ internal sealed partial class BotSession
                 await api.SendTextAsync(recipient,text.TruncateForQq(),null,linked.Token,Authorized).ConfigureAwait(false);
                 sent++;
             }
-            catch (Exception) when (linked.IsCancellationRequested) { return; }
-            catch (Exception) { failed++; }
+            catch (Exception) when (linked.IsCancellationRequested) { return (sent, failed, new OperationCanceledException()); }
+            catch (Exception error) { failed++; firstFailure ??= error; }
         }
         if (sent+failed > 0) SetStatus(failed == 0 ? $"QQ 通知已发送至 {sent} 个接收方。" : $"QQ 通知已发送至 {sent} 个接收方，{failed} 个发送失败。");
+        return (sent, failed, firstFailure);
     }
     internal async Task<(int Sent,int Failed)> SendFlowPicturesAsync(string id)
     {

@@ -43,6 +43,8 @@ internal sealed partial class SeatNavigation
         VerifyBgiActions();
         VerifyCollectionImport();
         VerifyLocalPaths();
+        VerifyTransform();
+        VerifyScene();
         VerifyWeakTerrain();
         VerifyCourseCorrection();
         VerifyRouteCourse();
@@ -262,6 +264,27 @@ internal sealed partial class SeatNavigation
             nativePickups += expected.Length;
         }
         if (nativePickups != 15) throw new InvalidDataException("转换丢失拾取位置");
+        foreach (var (id, fullCount, localCount) in new[] { ("07",9,5), ("08",25,17), ("09",9,5), ("10",12,7) })
+        {
+            var route = SeatRoute.Read(PotRoutes.Resolve(potFolder, id), "万叶");
+            if (id == "07") VerifyPotCorrection(route);
+            foreach (bool full in new[] { true, false })
+            {
+                var trace = new List<string>();
+                for (int i = 0; i < route.Length; i++)
+                {
+                    var point = PotMeeting(route, i, full, 0);
+                    if (point != null) trace.Add(point);
+                    if (PotMeeting(route, i, full, i + 1) != null || PotMeeting(route, i, full, i) != point)
+                        throw new InvalidDataException($"{id} 卡住回退重复或遗漏同步点");
+                    if (LootPoint(route, i)) trace.Add("loot_" + route[i].SyncPoint[6..]);
+                }
+                trace.Add("end");
+                if (trace.Count != (full ? fullCount : localCount) || trace.Distinct().Count() != trace.Count ||
+                    trace[0] != (full ? "tp_1" : "fight_1") || trace[1] != (full ? "fight_1" : "loot_2"))
+                    throw new InvalidDataException($"{id} 联机罐子会合顺序错误");
+            }
+        }
         foreach (string actor in new[] { "万叶", "那维莱特", "尼可", "茜特菈莉" })
         {
             int arrivals = 0;
@@ -591,7 +614,7 @@ internal sealed partial class SeatNavigation
         static MapTransform Fit(WorldPoint center, int y)
         {
             var image = SeatMapFeatures.ImagePoint(center, 256);
-            double scale = 0.25 / (2.361 / (1 + 5 * (y - 468) / 144.0));
+            double scale = 0.25 / SeatMapDrag.PixelsPerUnit(y);
             return new(scale, 0, image.X - scale * 960, image.Y - scale * 540);
         }
 
@@ -664,7 +687,7 @@ internal sealed partial class SeatNavigation
                 {
                     if (Math.Abs(move.X) > SeatMapDrag.MaxX || Math.Abs(move.Y) > SeatMapDrag.MaxY)
                         throw new InvalidDataException("拖动超出地图操作区域。");
-                    double unit = (1 + 5 * (y - 468) / 144.0) / 2.361;
+                    double unit = 1 / SeatMapDrag.PixelsPerUnit(y);
                     var gesture = drag.Gesture(move.X, move.Y, y);
                     move = drag.Expected(gesture.X, gesture.Y, y);
                     actual = new(actual.X + move.X * unit * 0.92, actual.Y + move.Y * unit * 0.92);
@@ -760,7 +783,7 @@ internal sealed partial class SeatNavigation
         catch (NavigationFailure) { }
         // A 540 slider reading and a four-gesture approach from the east.
         var travel = new SeatMapDrag(origin);
-        if (travel.Expected(370, 0, 533) != (306, 0) || travel.Expected(370, 0, 585) != (336, 0))
+        if (travel.Expected(370, 0, 533) != (289, 0) || travel.Expected(370, 0, 590) != (307, 0))
             throw new InvalidDataException("地图缩放与实际位移关系错误。");
         // No visible icons or terrain for multiple gestures. Recover solely
         // from a measurement near the destination, with no landmark requirement.
@@ -827,6 +850,14 @@ internal sealed partial class SeatNavigation
 
     private static void VerifyTransitionWaits()
     {
+        MapZoom.Verify();
+        SeatMapDrag.VerifyFeedback();
+        SeatTeleport.VerifyPanelRegistration();
+        SeatTeleport.VerifyPlan();
+        SeatTeleport.VerifyConfirmation();
+        SeatTeleport.VerifyOpenAndArea();
+        SeatTeleport.VerifyLocate();
+        SeatTeleport.VerifyTransition();
         TimeSpan response = TimeSpan.FromSeconds(6);
         TimeSpan before = TimeSpan.FromSeconds(2);
         using var terrain = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(23));
@@ -850,11 +881,55 @@ internal sealed partial class SeatNavigation
 
         var sameAnchor = new WorldPoint(10, 20);
         var arrival = new TeleportArrival(sameAnchor, sameAnchor);
-        if (arrival.Observe(false, sameAnchor) || arrival.Observe(false, sameAnchor) ||
-            arrival.Observe(true, null) || arrival.Observe(true, null) ||
-            arrival.Observe(false, sameAnchor) || arrival.Observe(false, null) ||
-            arrival.Observe(false, sameAnchor) || !arrival.Observe(false, sameAnchor))
+        if (arrival.Observe(false, sameAnchor, 0) || arrival.Observe(false, sameAnchor, 80) ||
+            arrival.Observe(true, null, 100) || arrival.PollMs is < 250 or > 350 ||
+            arrival.Observe(true, null, 380) || arrival.PollMs != 200 ||
+            arrival.Observe(false, sameAnchor, 580) || arrival.PollMs != 80 || arrival.Observe(false, null, 660) ||
+            arrival.Observe(false, sameAnchor, 860) || !arrival.Observe(false, sameAnchor, 940))
             throw new InvalidDataException("同锚点传送必须见到读条，并在丢帧后重新验证两帧坐标。");
+        var flash = new TeleportArrival(sameAnchor, sameAnchor);
+        if (flash.Observe(true, null, 0) || flash.Observe(true, null, 199) ||
+            flash.Observe(false, sameAnchor, 280) || flash.Observe(false, sameAnchor, 360))
+            throw new InvalidDataException("短暂灰幕被误认为同锚点传送。");
+        var fade = new TeleportArrival(sameAnchor, null);
+        fade.Observe(true, null, 0);
+        fade.Observe(true, null, 280);
+        fade.CaptureGap(500);
+        if (fade.Observe(false, sameAnchor, 700) || !fade.Observe(false, sameAnchor, 780))
+            throw new InvalidDataException("读条结束到 HUD 恢复之间的短暂淡出丢失了已核实的读条。");
+        fade.CaptureGap(3000);
+        if (fade.Observe(false, sameAnchor, 3200) || fade.Observe(false, sameAnchor, 3280))
+            throw new InvalidDataException("画面长时间中断后沿用了旧读条。");
+        var interrupted = new TeleportArrival(sameAnchor, null);
+        interrupted.Observe(true, null, 0);
+        interrupted.Observe(true, null, 200);
+        interrupted.Interrupt();
+        if (interrupted.Observe(false, sameAnchor, 400) || interrupted.Observe(false, sameAnchor, 480))
+            throw new InvalidDataException("加载中断后沿用了旧读条或缺失的开图坐标。");
+        var fast = new TeleportArrival(sameAnchor, sameAnchor, transitionObserved: true);
+        if (fast.Observe(false, sameAnchor, 100) || fast.Observe(false, sameAnchor, 300) ||
+            fast.Observe(false, new(300, 300), 1200) || fast.Observe(false, sameAnchor, 1300) ||
+            !fast.Observe(false, sameAnchor, 1500))
+            throw new InvalidDataException("同锚点快速传送应在过渡和落点连续确认后恢复。");
+        var closed = new TeleportArrival(sameAnchor, sameAnchor);
+        if (closed.Observe(false, sameAnchor, 0) || closed.Observe(false, sameAnchor, 80) ||
+            closed.UnconfirmedWorld(true, 0) || closed.UnconfirmedWorld(true, 3000) ||
+            closed.UnconfirmedWorld(true, 3499) || !closed.UnconfirmedWorld(true, 3500) ||
+            closed.UnconfirmedReason != "tp-no-transition" || closed.UnconfirmedWorld(false, 12000) || closed.UnconfirmedWorld(true, 30000))
+            throw new InvalidDataException("关闭地图未传送时，未能按连续主界面限制等待。");
+        var other = new TeleportArrival(sameAnchor, new(500, 500));
+        if (other.Observe(false, sameAnchor, 0) || !other.Observe(false, sameAnchor, 80))
+            throw new InvalidDataException("跨区快速传送丢失读条时未能用实际位移确认。");
+        var wrong = new TeleportArrival(sameAnchor, null);
+        if (wrong.Observe(true, null, 0) || wrong.Observe(true, null, 200) || wrong.UnconfirmedWorld(false, 35000) ||
+            wrong.UnconfirmedWorld(true, 40000) || wrong.Observe(false, new(300, 300), 40000) ||
+            wrong.UnconfirmedWorld(true, 44000) || wrong.UnconfirmedWorld(true, 47000) ||
+            !wrong.UnconfirmedWorld(true, 48000) || wrong.UnconfirmedReason != "tp-target-unseen")
+            throw new InvalidDataException("读条时间被错误计入落点核验或错误落点被放行。");
+        if (!NavigationFailure.CanRetryAfterRevival(new InvalidOperationException("节点", NavigationFailure.AfterRevival())) ||
+            NavigationFailure.CanRetryAfterRevival(new InvalidOperationException("节点", new NavigationFailure("落点超时"))) ||
+            NavigationFailure.CanRetryAfterRevival(new InvalidOperationException()))
+            throw new InvalidDataException("仅本次明确复苏可以请求重新执行路线。");
         Console.WriteLine("Map transitions, stale input frames, black terrain and post-teleport arrival verification passed.");
     }
 
@@ -1542,6 +1617,7 @@ internal sealed partial class SeatNavigation
             using var frame = new Mat();
             Cv2.Resize(crop, enlarged, new Size(1920, 1080), interpolation: InterpolationFlags.Nearest);
             Cv2.CvtColor(enlarged, frame, ColorConversionCodes.GRAY2BGR);
+            SeatTeleport.VerifyOverviewProjection(big, frame, position);
             if (SeatTeleport.LocateMap(big, frame) is not { } fit)
                 throw new InvalidDataException($"无法识别地图基准图 ({position.X:F1}, {position.Y:F1})。");
             var mapped = fit.ToMap(960, 540);

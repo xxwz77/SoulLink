@@ -32,13 +32,13 @@ internal sealed class LanAgentPrograms(LanAgentConfiguration config)
         if (command.Action is not ("open" or "close" or "restart"))
             return Result(false, "局域网代理仅支持打开、关闭和重启程序。");
         if (command.Exe == null || !config.Programs.TryGetValue(command.Exe, out string path))
-            return Result(false, "快捷动作的完整程序路径未加入 B 端的 allowedPrograms 白名单。");
+            return Result(false, "快捷动作的完整程序路径未加入被控端的 allowedPrograms 白名单。");
         string arguments = "";
         if (!string.IsNullOrWhiteSpace(command.Arguments))
         {
             if (!config.ProgramArguments.TryGetValue(path, out string[] allowed)
                 || Array.Find(allowed, line => line.Equals(command.Arguments, StringComparison.Ordinal)) is not string exact)
-                return Result(false, "快捷动作的完整启动参数未加入 B 端的 allowedProgramArguments 白名单。");
+                return Result(false, "快捷动作的完整启动参数未加入被控端的 allowedProgramArguments 白名单。");
             arguments = exact;
         }
 

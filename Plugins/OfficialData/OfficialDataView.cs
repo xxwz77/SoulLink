@@ -16,6 +16,7 @@ namespace SoulLink.Plugins.OfficialData;
 internal sealed partial class OfficialDataView : UserControl
 {
     private readonly string _region;
+    private string ModuleId => _region == "cn" ? MiyousheModules.DomesticId : MiyousheModules.OverseasId;
     private readonly CancellationToken _moduleActivity;
     private readonly ComboBox _accounts = CreatePicker(nameof(Account.Caption));
     private readonly ComboBox _roles = CreatePicker(nameof(RoleChoice.Label));
@@ -375,8 +376,14 @@ internal sealed partial class OfficialDataView : UserControl
             await action(account.UserName, ct);
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (MiyousheRequestException ex) { if (!ct.IsCancellationRequested) _receipt.Text = ex.Message; }
-        catch (Exception) { if (!ct.IsCancellationRequested) _receipt.Text = "操作未完成，请刷新后重试。"; }
+        catch (Exception error)
+        {
+            if (!ct.IsCancellationRequested)
+            {
+                ApplicationLog.Write(ModuleId, $"operation={action.Method.Name} result=failed reason={error.GetType().Name}", account.Id);
+                _receipt.Text = error is MiyousheRequestException ? error.Message : "操作未完成，请刷新后重试。";
+            }
+        }
         finally { _busy = false; UpdateAvailability(); }
         if (!ct.IsCancellationRequested) await RefreshAsync(ct);
     }
@@ -421,6 +428,7 @@ internal sealed partial class OfficialDataView : UserControl
         ct.ThrowIfCancellationRequested();
         var result = await MiyousheImporter.ImportAsync(account, dialog.FolderName, verify: true, ct, _region);
         ct.ThrowIfCancellationRequested();
+        ApplicationLog.Write(ModuleId, $"operation=import success={result.Ok}");
         _receipt.Text = result.Detail;
         string? check = result.Items.FirstOrDefault()?.SelfCheck;
         if (!string.IsNullOrEmpty(check)) _receipt.Text += " · " + check;
@@ -433,7 +441,9 @@ internal sealed partial class OfficialDataView : UserControl
         if (dialog.ShowDialog() == true)
         {
             ct.ThrowIfCancellationRequested();
-            _receipt.Text = MiyousheCredentialStore.Delete(account, _region)
+            bool deleted = MiyousheCredentialStore.Delete(account, _region);
+            ApplicationLog.Write(ModuleId, $"operation=delete success={deleted}");
+            _receipt.Text = deleted
                 ? "登录凭据已删除。" : "无法删除本地登录凭据。";
         }
         return Task.CompletedTask;
@@ -454,6 +464,7 @@ internal sealed partial class OfficialDataView : UserControl
     {
         var result = await MiyousheService.RunForAccountAsync(account, false, true, ct, retryLogin: true, region: _region);
         ct.ThrowIfCancellationRequested();
+        ApplicationLog.Write(ModuleId, $"operation=ledger automatic=false success={result.ok}");
         _receipt.Text = result.ok ? $"札记已更新，新增 {result.entries} 条流水。" : result.error ?? "札记暂时无法拉取。";
     }
 

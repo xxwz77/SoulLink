@@ -16,7 +16,7 @@ internal enum NativeRdpWorkerOperation : byte
 
 internal sealed record NativeRdpWorkerOpen(NativeTabApproval Approval,DeferredPeerEvidence Evidence,
     long RasterSection,long WakeEvent,long GpuParent,uint AdapterLow,int AdapterHigh,uint Offer,bool CpuGfx=false,int RasterSlots=1,
-    bool BitmapAlreadyTried=false,bool EnableInputWake=false)
+    bool BitmapAlreadyTried=false,bool EnableInputWake=false,long ClipboardGate=0)
 {
     internal bool Graphics => GpuParent!=0;
 }

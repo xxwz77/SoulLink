@@ -1,11 +1,50 @@
 #nullable enable
 using System.Diagnostics;
+using System.Runtime.InteropServices;
 using SoulLink.Relay;
 
 internal static class StreamBufferCheck
 {
+    internal static void CheckDesktopCopy()
+    {
+        // Simulate a driver and two sentinel DCs. Never acquire the interactive desktop.
+        foreach (int error in new[] { 0, 50, 87, 5, 6 })
+        {
+            int calls = 0;
+            bool Blit(IntPtr destination, IntPtr source, int width, int height, uint operation)
+            {
+                if (destination != 1 || source != 2 || width != 16 || height != 8 ||
+                    operation != (++calls == 1 ? 0x40CC0020u : 0x00CC0020u))
+                    throw new InvalidOperationException("Desktop copy must request layered windows first");
+                Marshal.SetLastPInvokeError(error);
+                return error == 0 || calls == 2;
+            }
+
+            bool copied = BitBltCapture.CopyDesktop(1, 2, 16, 8, Blit);
+            bool unsupported = error is 50 or 87;
+            if (copied != (error == 0 || unsupported) || calls != (unsupported ? 2 : 1))
+                throw new InvalidOperationException($"Unexpected desktop copy fallback for Win32 error {error}");
+        }
+    }
+
+    private static void CheckCaptureProbes()
+    {
+        const long later = long.MaxValue, due = 0;
+        if (!SessionRecorder.NeedsCaptureProbe(0, false, false, false, later) ||
+            !SessionRecorder.NeedsCaptureProbe(0, false, true, false, later) ||
+            !SessionRecorder.NeedsCaptureProbe(0, true, true, true, later) ||
+            !SessionRecorder.NeedsCaptureProbe(0, true, true, false, due) ||
+            SessionRecorder.NeedsCaptureProbe(0, true, true, false, later) ||
+            SessionRecorder.NeedsCaptureProbe(0, true, false, true, due) ||
+            SessionRecorder.NeedsCaptureProbe(1, false, false, true, due) ||
+            SessionRecorder.NeedsCaptureProbe(2, false, true, true, due))
+            throw new InvalidOperationException("GPU path skipped a capture probe or interrupted a stable backend");
+    }
+
     internal static int Run()
     {
+        CheckDesktopCopy();
+        CheckCaptureProbes();
         const int bytes = 1920 * 1080 * 4;
         var first = new byte[bytes];
         var second = new byte[bytes];

@@ -41,7 +41,7 @@ internal sealed partial class CoopWaitRoomControl
     private readonly Button _keepBinding = new() { Content = "绑定此角色" };
     private readonly Button _offlineBindingChoice = new() { Content = "下线所选角色" };
     private readonly TextBlock _currentRole = Text("", "TextSecondary");
-    private readonly TextBlock _defaultRoom = Text("默认上线房间：公共房间", "TextSecondary");
+    private readonly TextBlock _defaultRoom = Text("公共房间", "TextSecondary");
     private readonly TextBlock _maintenanceNotice = Text("", "TextPrimary");
     private readonly TextBlock _onlineSummary = Text("", "TextSecondary");
     private readonly TextBlock _stageSummary = Text("", "TextSecondary");
@@ -99,10 +99,15 @@ internal sealed partial class CoopWaitRoomControl
         _sessionTabs.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(WrapPanel)));
         _sessionTabs.SelectionChanged += (_, _) => SwitchSession();
 
-        var roleHeader = new StackPanel { MinWidth = 290, Margin = new Thickness(0, 0, 22, 0) };
-        roleHeader.Children.Add(_sessionTabs);
-        roleHeader.Children.Add(_serviceStatus);
-        var role = new WrapPanel { VerticalAlignment = VerticalAlignment.Center };
+        var roleHeader = new StackPanel();
+        var identity = new WrapPanel();
+        var sessionTitle = Text("Windows 会话", "TextSecondary");
+        sessionTitle.VerticalAlignment = VerticalAlignment.Center;
+        sessionTitle.Margin = new(0, 0, 12, 0);
+        identity.Children.Add(sessionTitle);
+        _sessionTabs.VerticalAlignment = VerticalAlignment.Center;
+        identity.Children.Add(_sessionTabs);
+        var role = new WrapPanel { VerticalAlignment = VerticalAlignment.Center, Margin = new(12, 0, 0, 0) };
         _roleSummary.VerticalAlignment = VerticalAlignment.Center;
         _roleSummary.Margin = new Thickness(0, 3, 8, 3);
         _roleSummary.MaxWidth = 245;
@@ -128,15 +133,16 @@ internal sealed partial class CoopWaitRoomControl
         _bindingChoice.SelectionChanged += (_, _) => RenderRoleHeader();
         _keepBinding.Click += (_, _) => KeepSessionRole();
         _offlineBindingChoice.Click += (_, _) => OfflineBindingChoice();
-        roleHeader.Children.Add(role);
-        roleHeader.Children.Add(_defaultRoom);
+        identity.Children.Add(role);
+        roleHeader.Children.Add(identity);
         _maintenanceNotice.Visibility = Visibility.Collapsed;
         AutomationProperties.SetLiveSetting(_maintenanceNotice, AutomationLiveSetting.Polite);
         roleHeader.Children.Add(_maintenanceNotice);
         roleHeader.Children.Add(_bindingHint);
         roleHeader.Children.Add(_status);
         _launchSpacing = BuildLaunchSpacing();
-        var header = new WrapPanel { Children = { roleHeader, _launchSpacing } };
+        _potSections.ItemsPanel = new ItemsPanelTemplate(new FrameworkElementFactory(typeof(WrapPanel)));
+        roleHeader.Children.Add(_potSections);
 
         var logRefresh = new Button { Content = "刷新日志", HorizontalAlignment = HorizontalAlignment.Left, Margin = new(0, 0, 0, 8) };
         logRefresh.SetResourceReference(StyleProperty, "GhostButton");
@@ -165,18 +171,23 @@ internal sealed partial class CoopWaitRoomControl
         _sections.SelectionChanged += (_, _) => OpenSection();
         _sections.SelectedIndex = RoomPage;
 
-        var layout = new Grid { Margin = new(10, 0, 10, 8) };
+        var layout = new Grid();
         layout.RowDefinitions.Add(new() { Height = GridLength.Auto });
         layout.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        layout.ColumnDefinitions.Add(new() { Width = new GridLength(155) });
+        layout.ColumnDefinitions.Add(new() { Width = GridLength.Auto });
         layout.ColumnDefinitions.Add(new() { Width = new GridLength(1, GridUnitType.Star) });
-        var heading = Card(header, new Thickness(0, 0, 0, 8));
+        var heading = Card(roleHeader, new Thickness(0, 0, 0, 12));
+        heading.Padding = new(16, 6, 16, 6);
         // The host caches the visible glass outlines. Changing a tab can move every card
         // without resizing the host or scrolling its content.
         heading.SizeChanged += (_, _) => RefreshWorkspaceGlass();
         Grid.SetColumnSpan(heading, 2);
         layout.Children.Add(heading);
-        var navigation = Card(new Grid { Children = { _sections, _potSections } }, new Thickness(0, 0, 8, 0));
+        var navigation = Card(_sections, new Thickness(0, 0, 16, 0));
+        navigation.Width = 170;
+        navigation.Padding = new(5);
+        navigation.VerticalAlignment = VerticalAlignment.Top;
+        navigation.SetBinding(VisibilityProperty, new Binding(nameof(Visibility)) { Source = _sections });
         Grid.SetRow(navigation, 1);
         layout.Children.Add(navigation);
         Grid.SetRow(_workspace, 1);
@@ -207,7 +218,8 @@ internal sealed partial class CoopWaitRoomControl
         _maintenanceNotice.Visibility = _maintenanceNotice.Text.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
         foreach (var panel in _routePanels.Values) panel.SetMaintenance(_roomSettings.MaintenanceActive);
         if (_roomSettings.MaintenanceActive) _online.IsEnabled = _depart.IsEnabled = false;
-        _defaultRoom.Text = "默认上线房间：" + (settings?.Room?.Name ?? "公共房间");
+        _defaultRoom.Text = settings?.Room?.Name ?? "公共房间";
+        _defaultRoom.ToolTip = "默认上线房间";
         RenderMemberList();
         if (settings is { CanManage: true } or { CanManageAll: true })
         {
@@ -243,64 +255,72 @@ internal sealed partial class CoopWaitRoomControl
 
     private Grid BuildRoomWorkspace(WrapPanel actions)
     {
-        const double gap = 12;
-        const double minimumTwoColumnWidth = 660;
-        const double rosterHeightReserve = 120;
-        var left = Card(SectionContent("房间状态", _currentRole, _onlineSummary, actions), new Thickness());
-        var right = Card(SectionContent("BetterGI 与今日狗粮", _bgiSummary, _dogfoodSummary,
-            "发车与入场", _stageSummary, _launchSummary), new Thickness(0, gap, 0, 0));
-        var summary = new Grid();
-        var rightColumn = new ColumnDefinition { Width = new GridLength(0) };
-        summary.ColumnDefinitions.Add(new());
-        summary.ColumnDefinitions.Add(rightColumn);
-        summary.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        summary.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        Grid.SetRow(right, 1);
-        summary.Children.Add(left);
-        summary.Children.Add(right);
+        _defaultRoom.FontSize = 16;
+        _defaultRoom.FontWeight = FontWeights.SemiBold;
+        _defaultRoom.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        _online.SetResourceReference(StyleProperty, "PrimaryButton");
+        _depart.SetResourceReference(StyleProperty, "PrimaryButton");
+        actions.Children.Remove(_refresh);
+        var schedule = new Button { Content = "狗粮排程", VerticalAlignment = VerticalAlignment.Center };
+        schedule.SetResourceReference(StyleProperty, "GhostButton");
+        schedule.Click += (_, _) => _sections.SelectedIndex = SchedulePage;
 
-        var summaryScroll = new ScrollViewer
+        var header = new DockPanel();
+        var badge = new Image { VerticalAlignment = VerticalAlignment.Center };
+        badge.SetResourceReference(StyleProperty, "ThemeBadgeImage");
+        header.Children.Add(badge);
+        header.Children.Add(_defaultRoom);
+        var role = new DockPanel { Margin = new(0, 6, 0, 6) };
+        DockPanel.SetDock(actions, Dock.Right);
+        actions.MaxWidth = 370;
+        actions.Margin = new(8, 0, 0, 0);
+        role.Children.Add(actions);
+        role.Children.Add(SectionContent(_currentRole, _onlineSummary));
+        var line = new DockPanel { Margin = new(0, 6, 0, 0) };
+        DockPanel.SetDock(schedule, Dock.Right);
+        line.Children.Add(schedule);
+        line.Children.Add(_bgiSummary);
+        var settings = new Expander
         {
-            Content = summary,
-            Focusable = false,
-            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            Header = "发车与入场 · 错峰启动",
+            Content = SectionContent(_stageSummary, _launchSummary, _launchSpacing),
+            Margin = new(0, 6, 0, 0)
         };
+        settings.SetResourceReference(StyleProperty, "DesktopExpander");
+        var body = SectionContent(header, role, line, _dogfoodSummary, settings);
         var roster = new DockPanel();
-        var rosterHeader = SectionContent("房间在线角色", _membersStatus);
-        DockPanel.SetDock(rosterHeader, Dock.Top);
+        var rosterHeader = new DockPanel();
+        DockPanel.SetDock(_refresh, Dock.Right);
+        rosterHeader.Children.Add(_refresh);
+        rosterHeader.Children.Add(SectionContent("房间在线角色", _membersStatus));
         roster.Children.Add(rosterHeader);
+        DockPanel.SetDock(rosterHeader, Dock.Top);
+        _serviceStatus.FontSize = 12;
+        DockPanel.SetDock(_serviceStatus, Dock.Top);
+        roster.Children.Add(_serviceStatus);
         roster.Children.Add(new ScrollViewer
         {
-            Content = _roomCards,
-            Focusable = false,
+            Content = _roomCards, Focusable = false,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         });
-        var rosterCard = Card(roster, new Thickness(0, gap, 0, 0));
         var room = new Grid();
         room.RowDefinitions.Add(new() { Height = GridLength.Auto });
-        room.RowDefinitions.Add(new() { Height = new GridLength(1, GridUnitType.Star) });
-        room.Children.Add(summaryScroll);
+        room.RowDefinitions.Add(new());
+        var summary = new ScrollViewer
+        {
+            Content = Card(body, new()), Focusable = false,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+        };
+        var rosterCard = Card(roster, new(0, 12, 0, 0));
         Grid.SetRow(rosterCard, 1);
+        room.Children.Add(summary);
         room.Children.Add(rosterCard);
-
         room.SizeChanged += (_, e) =>
         {
-            // Keep the roster usable at small window heights even when the summaries stack.
-            summaryScroll.MaxHeight = Math.Max(0, e.NewSize.Height - rosterHeightReserve);
-        };
-        summaryScroll.SizeChanged += (_, e) =>
-        {
-            if (!e.WidthChanged) return;
-            bool sideBySide = e.NewSize.Width >= minimumTwoColumnWidth;
-            if (sideBySide == (Grid.GetColumn(right) == 1)) return;
-
-            rightColumn.Width = sideBySide ? new GridLength(1, GridUnitType.Star) : new GridLength(0);
-            Grid.SetColumn(right, sideBySide ? 1 : 0);
-            Grid.SetRow(right, sideBySide ? 0 : 1);
-            left.Margin = sideBySide ? new Thickness(0, 0, gap / 2, 0) : new Thickness();
-            right.Margin = sideBySide ? new Thickness(gap / 2, 0, 0, 0) : new Thickness(0, gap, 0, 0);
+            summary.MaxHeight = Math.Max(0, e.NewSize.Height - 180);
+            actions.MaxWidth = Math.Max(120, Math.Min(370, e.NewSize.Width * .54));
         };
         return room;
     }
@@ -365,7 +385,7 @@ internal sealed partial class CoopWaitRoomControl
     private static Border Card(FrameworkElement child, Thickness margin)
     {
         var card = new Border { Child = child, Margin = margin, Padding = new Thickness(14) };
-        card.SetResourceReference(StyleProperty, "GlassCardStrong");
+        card.SetResourceReference(StyleProperty, "DesktopCard");
         return card;
     }
 
@@ -429,7 +449,7 @@ internal sealed partial class CoopWaitRoomControl
         _offlineBindingChoice.IsEnabled = editingAvailable && canOffline;
         _edit.Visibility = !_showPots && (CanAddRole || BoundRole != null) ? Visibility.Visible : Visibility.Collapsed;
         _edit.IsEnabled = editingAvailable;
-        _edit.Content = CanAddRole ? "添加" : "编辑";
+        _edit.Content = CanAddRole ? "添加角色" : "编辑角色";
         AutomationProperties.SetName(_edit, CanAddRole ? "添加会话角色" : "编辑角色设置");
         _roleEditor.Visibility = _editing.HasValue || CanAddRole ? Visibility.Visible : Visibility.Collapsed;
         if (_sections.SelectedIndex == RolesPage)

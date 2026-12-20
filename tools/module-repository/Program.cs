@@ -26,6 +26,9 @@ internal static partial class Program
                 case ["pack-soullink-rdp", var directory, var package, var authorKey]:
                     Pack(directory, package, authorKey, officialId: "soullink-rdp");
                     break;
+                case ["pack-game-archive", var directory, var package, var authorKey]:
+                    Pack(directory, package, authorKey, officialId: "game-archive");
+                    break;
                 case ["pack-bgi-task-edit", var directory, var package, var authorKey]:
                     Pack(directory, package, authorKey, officialId: "bgi-task-edit");
                     break;
@@ -53,6 +56,7 @@ internal static partial class Program
                         author-key <private-key.pem> <public-key.spki-base64>
                         pack <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-soullink-rdp <module-output-directory> <package.zip> <author-private-key.pem>
+                        pack-game-archive <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-bgi-task-edit <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-bgi-anomaly <module-output-directory> <package.zip> <author-private-key.pem>
                         pack-game-automation <module-output-directory> <package.zip> <author-private-key.pem>
@@ -124,7 +128,7 @@ internal static partial class Program
                 throw new InvalidDataException($"The {officialId} staging directory contains unexpected files.");
             var proof = module.GetEntry(CommunityModulePackage.AuthorProofEntry)!;
             var identity = CommunityModulePackage.VerifyAuthor(module, proof, "SoulLink");
-            if (executor || officialId is "bgi-task-edit" or "bgi-anomaly" or "game-automation" or "coop-dogfood" or "nexus-bgi-holder")
+            if (executor || officialId is "bgi-task-edit" or "game-archive" or "bgi-anomaly" or "game-automation" or "coop-dogfood" or "nexus-bgi-holder")
             {
                 // Emit review input only. Repository signing and author binding are separate from author packaging.
                 using var stream = module.GetEntry("plugin.dll")!.Open();
@@ -136,6 +140,7 @@ internal static partial class Program
                 var assembly = metadata.GetAssemblyDefinition();
                 var (expected, title, minimum, overview) = officialId switch
                 {
+                    "game-archive" => ("GameArchive", "游戏档案", "7.11.5", "按会话与 UID 导入并管理 GOOD、UIGF、库存变化和养成计划。在背包管理切换档案。"),
                     "bgi-anomaly" => ("BgiAnomaly", "异常识别", "7.2.3", "在「模块仓库 → BGI功能拓展 → 异常识别」单次分析游戏截图、查看建议或执行已保存的规则。轻量化BGI执行器长时间无法恢复时可按需调用。"),
                     "executor-maps" => ("ExecutorMaps", "地图资源", "7.6.0", "在侧栏「地图资源」选择会话，从绑定的本机 BetterGI 复制地图和传送点。相同地图只保存一份。"),
                     "coop-pots" => ("CoopPots", "联机罐子", "7.6.0", "在侧栏「联机罐子」配置角色和路线，选择单人调试或本机四人联机。执行时需要执行器和地图资源。"),
@@ -154,7 +159,7 @@ internal static partial class Program
                 Console.WriteLine(JsonSerializer.Serialize(new
                 {
                     id = officialId, name = title, version, minimumHostVersion = minimum,
-                    category = executor ? "executor" : "bgi", description = overview,
+                    category = executor ? "executor" : officialId == "game-archive" ? "soullink" : "bgi", description = overview,
                     author = identity.Name, authorFingerprint = identity.Fingerprint, size = bytes.Length,
                     sha256 = Convert.ToHexStringLower(SHA256.HashData(bytes)),
                     downloadPath = CommunityModulePackage.RepositoryPath + "packages/" + officialId + "/" + version,

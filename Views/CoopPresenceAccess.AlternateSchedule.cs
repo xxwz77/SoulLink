@@ -392,30 +392,17 @@ internal sealed partial class CoopPresenceAccess
             ReplaceAlternatePlan(selection, profile, plan, plan with { StartedDay = day, ScheduleOnlineCommand = command });
     }
 
-    internal async Task<bool> OfflineAlternateWaitingAsync(CoopSelection selection, Guid command,
-        Func<bool> current, CancellationToken ct)
+    private bool RecordAlternateWaitingStop(CoopSelection selection, Profile profile)
     {
-        var gate = RoleGate(selection);
-        await gate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        ImportAlternateSchedule(selection, profile);
+        lock (_gate)
         {
-            if (!current() || Find(selection) is not { Main: false } profile) return false;
-            bool offline = ReadSlot(selection)?.Online is { Status: not CoopWriteOutcome.Rejected } online
-                ? await OfflineAsync(selection, ct, current, online.CommandId, command, onlyIdle: true).ConfigureAwait(false)
-                : Host.Read(selection).Online == CoopWriteOutcome.Rejected;
-            if (!offline || !current()) return false;
-
-            ImportAlternateSchedule(selection, profile);
-            lock (_gate)
-            {
-                if (Find(selection) != profile) return false;
-                var plan = ReadAlternatePlan(profile);
-                if (plan.Schedule?.ScheduledDay(_clock.GetLocalNow().DateTime) is { } day)
-                    return ReplaceAlternatePlan(selection, profile, plan, plan with { StartedDay = day, ScheduleOnlineCommand = default });
-                return true;
-            }
+            if (Find(selection) != profile) return false;
+            var plan = ReadAlternatePlan(profile);
+            if (plan.Schedule?.ScheduledDay(_clock.GetLocalNow().DateTime) is { } day)
+                return ReplaceAlternatePlan(selection, profile, plan, plan with { StartedDay = day, ScheduleOnlineCommand = default });
+            return true;
         }
-        finally { gate.Release(); }
     }
 
     private async Task FinishAlternateOfflineAsync(CoopSelection selection, Profile profile, Guid onlineCommand, Guid eventId,

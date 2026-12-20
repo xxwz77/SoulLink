@@ -30,6 +30,7 @@ internal sealed partial class RoutePanel : StackPanel
     private RouteRole? role;
     private readonly StackPanel form = new(), setup = new(), routeSection = new(), management = new();
     private readonly WrapPanel identity = new(), controls = new(), fields = new();
+    private readonly PotImageEditor? template;
     private readonly TextBlock hint = Label(""), status = Label("");
     private readonly TextBox avatar = Field("", "出战角色", 144), team = Field("", "队伍名", 168);
     private readonly Button start = ButtonFor("开始调试"), stop = ButtonFor("停止调试");
@@ -162,6 +163,8 @@ internal sealed partial class RoutePanel : StackPanel
                 fields.Children.Add(new WrapPanel { Margin = new(0, 0, 16, 0), Children = { caption, field } });
             }
             setup.Children.Add(fields);
+            template = new PotImageEditor(editUid: true);
+            setup.Children.Add(template);
         }
         setup.Children.Add(hint);
         string[] names = guest ? ["2P 度假村", "3P 智障厅", "4P 踏鞴砂"]
@@ -328,10 +331,17 @@ internal sealed partial class RoutePanel : StackPanel
         bool available = role != null;
         bool manage = page == Page.Rooms;
         bool matching = page == Page.Match;
+        UpdateRoomRole();
+        controls.HorizontalAlignment = matching ? HorizontalAlignment.Right : HorizontalAlignment.Left;
         bool configure = page == Page.Configuration;
         roomPanel.Visibility = available && (matching || manage) ? Visibility.Visible : Visibility.Collapsed;
         management.Visibility = manage ? Visibility.Visible : Visibility.Collapsed;
         fields.Visibility = available && configure ? Visibility.Visible : Visibility.Collapsed;
+        if (template != null)
+        {
+            template.Visibility = fields.Visibility;
+            template.IsEnabled = !Busy;
+        }
         setup.Visibility = !available || configure || Single ? Visibility.Visible : Visibility.Collapsed;
         identity.Visibility = available ? Visibility.Visible : Visibility.Collapsed;
         team.IsEnabled = avatar.IsEnabled = available;
@@ -354,6 +364,12 @@ internal sealed partial class RoutePanel : StackPanel
                 : "使用当前出战角色。每次开始时重新读取文件，运行中修改下次生效。仅支持已有地图和可识别的动作，单人模式不等联机同步。"
             : configure ? "队伍名与出战角色可分别留空，留空时跳过对应步骤。所有联机队伍至少需要一名万叶。"
             : "所有联机队伍至少需要一名万叶。";
+    }
+
+    internal void BindPotImages(string profile, Func<string, byte[]?> shared)
+    {
+        if (page == Page.Configuration && role is { } current)
+            template?.Bind(profile, current.Id, current.Uid, shared);
     }
 
     private static string? UserMessage(Exception error) =>

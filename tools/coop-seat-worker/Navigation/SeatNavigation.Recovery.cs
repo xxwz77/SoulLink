@@ -185,7 +185,7 @@ internal sealed partial class SeatNavigation
         internal int BeginRecovery()
         {
             ResetSamples();
-            if (++retries > 3) throw new NavigationFailure("反复偏离，三次回线后仍未稳定");
+            if (++retries > 3) throw new NavigationFailure("反复偏离，三次回线后仍未稳定") { RetryMotion = true };
             return retries;
         }
 
@@ -240,6 +240,26 @@ internal sealed partial class SeatNavigation
             ? ReturnDistance(Segment.Tolerance, recoverySpeed)
             : Math.Clamp(Segment.Tolerance + 2.5, 3.5, 5.5));
         internal bool BackOnLine(WorldPoint point) => Segment.Offset(point) <= Math.Max(.65, Segment.Tolerance * .7);
+        // On the last few metres a tangent-based merge can overshoot the
+        // endpoint, especially after a jump into a short, sharp turn.
+        internal bool ApproachEnd(WorldPoint point) =>
+            followFile && Segment is { Curve: null, Corridor: null } &&
+            WithinReach(point) && Segment.Length - Segment.Along(point) <= Segment.Offset(point) + 1;
+
+        internal bool Reached(WorldPoint point, double radius) =>
+            radius > 0 && Segment.Remaining(point) <= radius;
+
+        internal double ReturnChord(WorldPoint point, double axis, bool approachEnd) =>
+            approachEnd ? Math.Round(SeatVision.AngleDifference(TargetHeading(point, Segment.End), axis) / 45) * 45
+                        : RejoinChord(point, axis);
+
+        internal static int ReturnPulse(double distance, double speed, int stalled)
+        {
+            int normal = Pulse(distance, speed);
+            // The first tap can be shorter than a frame or the start of
+            // walking. Extend only a stopped, remeasured step.
+            return stalled == 0 || speed > 0 ? normal : Math.Max(normal, Math.Min(180, 80 + stalled * 30));
+        }
         // Merge ahead of the projection. Quantize relative to the camera only
         // after limiting the turn, so even the rounded key chord advances.
         internal double RejoinChord(WorldPoint point, double axis)
@@ -257,7 +277,9 @@ internal sealed partial class SeatNavigation
             speed <= 0 ? 40 : (int)Math.Clamp(1000 * Math.Min(distance * .65, 1.1) / Math.Max(speed, 2), 20, 180);
     }
 
-    private async Task<WorldPoint> CorrectGroundAsync(GroundTrack track, SeatMovement movement)
+    internal Action<double, double, double?, double>? GroundObservation { get; init; }
+
+    private async Task<WorldPoint> CorrectGroundAsync(GroundTrack track, SeatMovement movement, double radius = 0)
     {
         movement.Stop();
         _game.ReleaseAll();
@@ -272,19 +294,24 @@ internal sealed partial class SeatNavigation
         async Task<Pose> Stable()
         {
             Pose? last = null;
-            for (int i = 0; i < 5; ++i)
+            for (int i = 0; i < 8; ++i)
             {
                 await Task.Delay(105, _ct);
                 var fresh = await ReadPositionAsync(false, movement, segment.End);
                 if (last is Pose prior && track.Settled(prior, fresh))
                 {
+                    GroundObservation?.Invoke(segment.Remaining(fresh.Point), segment.Offset(fresh.Point),
+                        fresh.Arrow, TargetHeading(fresh.Point, segment.End));
                     if (!track.WithinReach(fresh.Point))
-                        throw new NavigationFailure("重新定位后离路线过远，未确认可回线路径");
+                    {
+                        last = null;
+                        continue;
+                    }
                     return fresh;
                 }
                 last = fresh;
             }
-            throw new NavigationFailure("回线时无法确认稳定地面与朝向");
+            throw new NavigationFailure("回线时无法确认稳定地面与朝向") { RetryMotion = true };
         }
 
         var current = await Stable();
@@ -294,31 +321,60 @@ internal sealed partial class SeatNavigation
         {
             // Rotate the camera back to the measured actor heading before
             // selecting relative keys. A mouse turn alone is not a new fix.
-            await CenterAsync(current.Arrow!.Value);
-            var axis = current.Arrow.Value;
-            for (int step = 0; !track.BackOnLine(current.Point); step++)
+            double axis = 0;
+            bool center = true;
+            for (int step = 0; ; step++)
             {
-                // No forward merge remains after the end gate. Return control to
-                // the waypoint checks instead of stepping back to the old line.
-                if (segment.Along(current.Point) >= segment.Length) return current.Point;
-                if (step >= 14 || stalled >= 2)
-                    throw new NavigationFailure("回线无进展，已松开按键");
-                double old = segment.Offset(current.Point);
-                var keys = DirectionKeys(track.RejoinChord(current.Point, axis));
-                int duration = GroundTrack.Pulse(old, speed);
+                if (track.Reached(current.Point, radius) || track.BackOnLine(current.Point)) break;
+                if (center || step >= 14 || stalled >= 4)
+                {
+                    movement.Stop();
+                    _game.ReleaseAll();
+                    _bearing.Reset();
+                    if (step > 0)
+                    {
+                        Diagnostic?.Invoke("route-recheck");
+                        SoloProgress?.Invoke("回线进度不足，松键后复核位置与朝向");
+                        _weatherMap?.Interrupt();
+                        current = await Stable();
+                        if (track.Reached(current.Point, radius) || track.BackOnLine(current.Point)) break;
+                    }
+                    if (step >= 14 || stalled >= 4)
+                        throw new NavigationFailure("复核后仍未能回线，已松开按键") { RetryMotion = true };
+                    await CenterAsync(current.Arrow!.Value);
+                    long wait = _centerReadyAt - Environment.TickCount64;
+                    if (wait > 0) await Task.Delay((int)wait, _ct);
+                    current = await Stable();
+                    if (track.Reached(current.Point, radius) || track.BackOnLine(current.Point)) break;
+                    axis = current.Arrow!.Value;
+                    center = false;
+                }
+                bool end = radius > 0 && track.ApproachEnd(current.Point);
+                if (!end && segment.Along(current.Point) >= segment.Length) return current.Point;
+                double Gap(WorldPoint point) => end ? segment.Remaining(point) : segment.Offset(point);
+                double old = Gap(current.Point);
+                var chord = track.ReturnChord(current.Point, axis, end);
+                var keys = DirectionKeys(chord);
+                int duration = GroundTrack.ReturnPulse(old, speed, stalled);
                 _ct.ThrowIfCancellationRequested();
                 movement.Hold(keys.First, keys.Second, false);
                 try { await Task.Delay(duration, _ct); }
                 finally { movement.Stop(); }
                 var next = await Stable();
-                if (segment.Along(next.Point) >= segment.Length) return next.Point;
-                double remaining = segment.Offset(next.Point);
-                if (remaining > old + .8)
-                    throw new NavigationFailure("回线后偏移增大，已松开按键");
-                double gain = old - remaining;
-                stalled = gain < .2 ? stalled + 1 : 0;
-                if (gain >= .2 || speed <= 0)
-                    speed = Math.Max(1000 * current.Point.DistanceTo(next.Point) / duration, 2);
+                double gain = old - Gap(next.Point);
+                double moved = current.Point.DistanceTo(next.Point);
+                axis = MeasuredAxis(current.Point, next.Point, next.Arrow, chord, axis);
+                if (gain >= .2)
+                {
+                    stalled = 0;
+                    speed = Math.Clamp(1000 * moved / duration, 2, 32);
+                }
+                else
+                {
+                    stalled++;
+                    center = gain < -.8 || stalled == 2;
+                    speed = moved < .25 ? 0 : Math.Clamp(1000 * moved / duration, 2, 32);
+                }
                 current = next;
             }
             Diagnostic?.Invoke("route-rejoined");

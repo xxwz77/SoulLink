@@ -31,6 +31,7 @@ public sealed class NotificationChannel : IFlowNotificationChannel
     private bool suspended;
     private string status = "";
     public string Id => ChannelProvider.Id;
+    internal DeliveryLog Log { get; } = new(ChannelProvider.Id);
     public bool SupportsFlowScreenshot => ChannelProvider.MaxFlowScreenshotBytes > 0;
     internal string Status { get { lock (gate) return status; } }
 
@@ -74,7 +75,7 @@ public sealed class NotificationChannel : IFlowNotificationChannel
         {
             try { await ChannelProvider.RunAsync(context, delta => UpdateBinding(current, delta), current.Lifetime.Token); }
             catch (OperationCanceledException) when (current.Lifetime.IsCancellationRequested) { }
-            catch (Exception e) { Report(current, ErrorText(e)); }
+            catch (Exception e) { Log.Write("receiver", "failed", e); Report(current, ErrorText(e)); }
         }));
 #else
         current.Work = sending;
@@ -169,7 +170,10 @@ public sealed class NotificationChannel : IFlowNotificationChannel
         {
             if (delivery == null || suspended || delivery.Lifetime.IsCancellationRequested) return;
             if (!delivery.Queue.Writer.TryWrite(new Notice(account, title, body, DateTimeOffset.Now)))
+            {
+                Log.Write("queue", "full");
                 status = "通知等待队列已满，本条未发送。";
+            }
         }
     }
 
@@ -180,25 +184,29 @@ public sealed class NotificationChannel : IFlowNotificationChannel
         lock (gate)
         {
             if (lifetime is not { IsCancellationRequested: false } || suspended)
-                return Reject("通知模块已停用或正在更新。");
+                return Reject("unavailable", "通知模块已停用或正在更新。");
             if (delivery == null || delivery.Lifetime.IsCancellationRequested)
-                return Reject("请先保存通知渠道的接收配置。");
+                return Reject("unconfigured", "请先保存通知渠道的接收配置。");
             if (screenshot != null)
             {
-                if (!SupportsFlowScreenshot) return Reject("此通知渠道不支持发送截图。");
+                if (!SupportsFlowScreenshot) return Reject("unsupported-image", "此通知渠道不支持发送截图。");
                 if (screenshot.Length == 0 || screenshot.Length > ChannelProvider.MaxFlowScreenshotBytes)
-                    return Reject($"截图为空或超过 {ChannelProvider.MaxFlowScreenshotBytes / (1024 * 1024)} MiB 的渠道限制。");
+                    return Reject("image-size", $"截图为空或超过 {ChannelProvider.MaxFlowScreenshotBytes / (1024 * 1024)} MiB 的渠道限制。");
                 if (!ChannelContext.IsJpeg(screenshot) && !ChannelContext.IsPng(screenshot))
-                    return Reject("截图须为 JPEG 或 PNG 图像。");
+                    return Reject("image-format", "截图须为 JPEG 或 PNG 图像。");
             }
             var flow = new FlowSend(screenshot, cancellationToken,
                 new(TaskCreationOptions.RunContinuationsAsynchronously));
             if (!delivery.Queue.Writer.TryWrite(new Notice(accountId, title, body, DateTimeOffset.Now, flow)))
-                return Reject("通知等待队列已满，本条未发送。");
+                return Reject("queue-full", "通知等待队列已满，本条未发送。");
             return flow.Finished.Task.WaitAsync(cancellationToken);
         }
 
-        static Task<DesktopPluginOperationResult> Reject(string message) => Task.FromResult(new DesktopPluginOperationResult(false, message));
+        Task<DesktopPluginOperationResult> Reject(string reason, string message)
+        {
+            Log.Write("flow", reason);
+            return Task.FromResult(new DesktopPluginOperationResult(false, message));
+        }
     }
 
     private async Task SendLoopAsync(Delivery current)
@@ -209,16 +217,19 @@ public sealed class NotificationChannel : IFlowNotificationChannel
             await foreach (var notice in current.Queue.Reader.ReadAllAsync(ct))
             {
                 var flow = notice.Flow;
+                string operation = flow == null ? "subscription" : "flow";
                 ChannelContext context;
                 lock (gate)
                 {
                     if (delivery != current || ct.IsCancellationRequested)
                     {
+                        Log.Write(operation, "cancelled");
                         flow?.Finished.TrySetResult(new(false, "通知模块已停用或接收配置已变更。"));
                         return;
                     }
                     if (flow != null && suspended)
                     {
+                        Log.Write(operation, "suspended");
                         flow.Finished.TrySetResult(new(false, "通知模块正在更新。"));
                         continue;
                     }
@@ -226,24 +237,30 @@ public sealed class NotificationChannel : IFlowNotificationChannel
                 }
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct, flow?.Request ?? default);
                 timeout.CancelAfter(TimeSpan.FromSeconds(60));
+                int? session = flow == null ? null : AccountStateCenter.Get(notice.Account)?.SessionId;
+                Log.Write(operation, "started", session: session);
                 try
                 {
                     timeout.Token.ThrowIfCancellationRequested();
                     await ChannelProvider.SendAsync(context, notice.Title, notice.Body, timeout.Token);
+                    Log.Write(operation, "submitted", session: session);
                     Report(current, $"最近发送成功 · {DateTime.Now:HH:mm:ss}");
                     flow?.Finished.TrySetResult(new(true, $"通知已通过 {ChannelProvider.Name} 提交。"));
                 }
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
+                    Log.Write(operation, "cancelled", session: session);
                     flow?.Finished.TrySetResult(new(false, "通知模块已停用或接收配置已变更。"));
                     return;
                 }
                 catch (OperationCanceledException) when (flow?.Request.IsCancellationRequested == true)
                 {
+                    Log.Write(operation, "cancelled", session: session);
                     flow.Finished.TrySetCanceled(flow.Request);
                 }
                 catch (Exception e)
                 {
+                    Log.Write(operation, e is OperationCanceledException ? "timeout" : "failed", e, session);
                     string error = ErrorText(e);
                     Report(current, error);
                     flow?.Finished.TrySetResult(new(false, error));
@@ -253,8 +270,13 @@ public sealed class NotificationChannel : IFlowNotificationChannel
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
         finally
         {
+            int discarded = 0;
             while (current.Queue.Reader.TryRead(out var queued))
+            {
+                discarded++;
                 queued.Flow?.Finished.TrySetResult(new(false, "通知模块已停用或接收配置已变更。"));
+            }
+            if (discarded > 0) Log.Write("queue", "cancelled", sent: 0, failed: discarded);
         }
     }
 

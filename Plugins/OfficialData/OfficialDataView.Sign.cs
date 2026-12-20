@@ -290,14 +290,19 @@ internal sealed partial class OfficialDataView
             var options = await MiyousheSignPreferences.AccessAsync(account, _region, changes, ct);
             ct.ThrowIfCancellationRequested();
             SetSignOptions(options);
+            ApplicationLog.Write(ModuleId, "operation=sign-settings result=saved");
             _signSettingsStatus.Text = "已保存签到设置。";
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {
             if (string.Equals(account, _signAccount, StringComparison.OrdinalIgnoreCase)) _signSettingsStatus.Text = "";
         }
-        catch (ArgumentException ex) { if (!ct.IsCancellationRequested) _signSettingsStatus.Text = ex.Message; }
-        catch (Exception) { if (!ct.IsCancellationRequested) _signSettingsStatus.Text = "设置保存失败，修改仍在此页，可重试。"; }
+        catch (Exception error)
+        {
+            if (ct.IsCancellationRequested) return;
+            ApplicationLog.Write(ModuleId, $"operation=sign-settings result=failed reason={error.GetType().Name}");
+            _signSettingsStatus.Text = error is ArgumentException ? error.Message : "设置保存失败，修改仍在此页，可重试。";
+        }
     }
 
     private async Task StartManualSignAsync()
@@ -363,13 +368,20 @@ internal sealed partial class OfficialDataView
             _signHistory.IsExpanded = true;
             var results = await batch.Completion.WaitAsync(ct);
             ct.ThrowIfCancellationRequested();
+            int incomplete = results.Count(result => result.State is "failed" or "risk" or "needs_login" or "queued");
+            ApplicationLog.Write(ModuleId, $"operation=sign automatic=false items={results.Count} incomplete={incomplete}");
             _receipt.Text = results.Count == 0 ? "没有可执行的签到项目。" : string.Join(" · ",
                 results.GroupBy(result => result.State).Select(group => $"{SignLabel(group.Key)} {group.Count()} 项"));
             if (!_busy && !_refreshing) await RefreshAsync(ct);
             else LoadSignHistory();
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
-        catch (Exception) { if (!ct.IsCancellationRequested) _receipt.Text = "签到暂时无法执行，请刷新后重试。"; }
+        catch (Exception error)
+        {
+            if (ct.IsCancellationRequested) return;
+            ApplicationLog.Write(ModuleId, $"operation=sign automatic=false result=failed reason={error.GetType().Name}");
+            _receipt.Text = "签到暂时无法执行，请刷新后重试。";
+        }
         finally
         {
             if (ReferenceEquals(_manualSignWait, waiting)) _manualSignWait = null;

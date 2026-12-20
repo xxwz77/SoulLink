@@ -111,7 +111,7 @@ internal sealed class SeatMovement : IDisposable
     public void CheckDeadline()
     {
         if (_deadline.IsCancellationRequested)
-            throw new NavigationFailure("移动期间定位超时，已松开按键");
+            throw new NavigationFailure("移动期间定位超时，已松开按键") { RetryMotion = true };
     }
 
     internal bool RecoverFromStall()

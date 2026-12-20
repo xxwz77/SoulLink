@@ -1,10 +1,12 @@
 using System;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using ReadActions = System.Func<(string Id, string Title, string Description)[]>;
 using RunAction = System.Func<string, string, System.Func<bool>, System.Threading.CancellationToken,
     System.Threading.Tasks.Task<(bool Ok, string Message)>>;
 using System.Windows;
+using SoulLink.CoopSeat;
 using SoulLink.Services;
 using SoulLink.Views;
 
@@ -47,8 +49,24 @@ public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopDataSource, I
 
     private static string RoutesFolder() => SoulLink.CoopSeat.ExecutorFiles.Folder(AppIdentity.DataDir, "联机狗粮", "路线文件");
 
+    internal static byte[]? ReadPotNickname(CoopPresenceAccess access, string uid, string? account = null)
+    {
+        if (!PotRoutes.ValidUid(uid)) return null;
+        var seats = access.AuthorizedSeats().Where(s => access.ReadRoleSettings(s.Selection)?.Uid == uid).Take(2).ToArray();
+        if (seats is not [var seat] || access.ReadRoleSettings(seat.Selection) is not { } role ||
+            role.Uid != uid || account != null && role.LocalAccountId != account ||
+            !CoopRideLaunch.LocalAccounts().Any(a => a.Id == role.LocalAccountId)) return null;
+        var image = access.ReadRoleImage(seat.Selection);
+        return access.IsAuthorized(seat.Selection) && access.ReadRoleSettings(seat.Selection) == role ? image : null;
+    }
+
     public byte[] Snapshot(string operation, string accountId)
     {
+        if (operation.StartsWith(PotRoleImages.SharedOperation, StringComparison.Ordinal))
+        {
+            if (_access is not { } access || string.IsNullOrWhiteSpace(accountId)) throw new OperationCanceledException();
+            return ReadPotNickname(access, operation[PotRoleImages.SharedOperation.Length..], accountId) ?? [];
+        }
         if (operation == SoulLink.CoopSeat.GuestDispatch.Script)
         {
             // Only the resource inside this active, signed module is executable.
@@ -65,7 +83,7 @@ public sealed class CoopDogfoodPlugin : IDesktopLobbyTabs, IDesktopDataSource, I
     public void Start()
     {
         SoulLink.CoopSeat.ExecutorFiles.SeedRoutes(typeof(CoopDogfoodPlugin).Assembly, RoutesFolder());
-        _rules ??= new CoopRideRules(BetterGiGroupLaunchHost.Instance, _launchSettings, _manualHostTasks);
+        _rules ??= new CoopRideRules(_launchSettings, _manualHostTasks);
         _access ??= LobbyPage.StartCoopWaitRoomAccess(_rules);
         CoopMainOnlineRuntime.Start(LobbyPage.ResolveCoopWaitRoomAccess());
         _roomSettings ??= new CoopRoomSettingsApi();

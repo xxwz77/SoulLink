@@ -47,7 +47,7 @@ internal static class LanDiagnosticsWindow
         {
             retry.Enabled = copy.Enabled = save.Enabled = false;
             copy.Text = "复制报告";
-            text.Text = "正在 B 上检查配对文件、A 的监听端口和证书…";
+            text.Text = "正在被控端上检查配对文件、控制端的监听端口和证书…";
             try
             {
                 var result = await Task.Run(() => LanDiagnostics.RunAsync(pairingPath, life.Token), life.Token);

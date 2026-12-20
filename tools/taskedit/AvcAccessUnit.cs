@@ -26,7 +26,9 @@ internal sealed class AvcAccessUnit
     internal string Codec => $"avc1.{_sps[1]:X2}{_sps[2]:X2}{_sps[3]:X2}";
     internal bool ConfigurationChanged { get; private set; }
 
-    internal byte[] Convert(ReadOnlySpan<byte> annexB, out bool key)
+#nullable enable annotations
+    internal byte[]? Convert(ReadOnlySpan<byte> annexB, out bool key)
+#nullable restore annotations
     {
         key = false;
         int bytes = 0, pictures = 0, referencedPps = -1;

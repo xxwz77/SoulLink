@@ -40,7 +40,7 @@ namespace SoulLink.Views
                               List<(string title, string code)>? offerRooms = null)
         {
             InitializeComponent();
-            FillUsers(defaultUser);
+            FillUsers(UserCombo, defaultUser);
 
             if (!string.IsNullOrEmpty(lockCode))
             {
@@ -71,7 +71,7 @@ namespace SoulLink.Views
         /// 填下拉框：列出本机所有账号。
         /// 来源：query user 的会话用户 + 配置里的账号。
         /// </summary>
-        private void FillUsers(string defaultUser)
+        internal static void FillUsers(ComboBox target, string defaultUser, bool queryIfEmpty = true)
         {
             var names = new List<string>();
 
@@ -91,7 +91,7 @@ namespace SoulLink.Views
                 //   子进程（~30ms，异常路径更久），而这行在窗口构造里 —— 打开窗口
                 //   瞬间卡一下。状态中心每个周期都在后台查同一份数据，直接读快照即可。
                 var sessions = SoulLink.Services.AccountStateCenter.Sessions;
-                if (sessions.Count == 0) sessions = SessionService.QueryAsync().GetAwaiter().GetResult();
+                if (queryIfEmpty && sessions.Count == 0) sessions = SessionService.QueryAsync().GetAwaiter().GetResult();
                 foreach (var s in sessions)
                     if (!string.IsNullOrWhiteSpace(s.UserName))
                         names.Add(s.UserName);
@@ -106,7 +106,7 @@ namespace SoulLink.Views
             foreach (var n in names)
                 if (seen.Add(n)) uniq.Add(n);
 
-            UserCombo.Items.Clear();
+            target.Items.Clear();
             ComboBoxItem? select = null;
 
             foreach (var n in uniq)
@@ -123,13 +123,13 @@ namespace SoulLink.Views
                 catch { }
 
                 var item = new ComboBoxItem { Content = display, Tag = n };
-                UserCombo.Items.Add(item);
+                target.Items.Add(item);
 
                 if (string.Equals(n, defaultUser, StringComparison.OrdinalIgnoreCase))
                     select = item;
             }
 
-            UserCombo.SelectedItem = select ?? (UserCombo.Items.Count > 0 ? UserCombo.Items[0] : null);
+            target.SelectedItem = select ?? (target.Items.Count > 0 ? target.Items[0] : null);
         }
 
         private void Ok_Click(object sender, RoutedEventArgs e)

@@ -24,6 +24,8 @@ namespace SoulLink.Views
     public partial class DataCenterPage : UserControl
     {
         private readonly DesktopPageRefresh _refreshTick = new("DataCenter");
+        private DesktopDisplay _pageDisplay;
+        internal RunLogPage RunLogView => (RunLogPage)(RunLogTab.Content ??= new RunLogPage());
         private string? _focusedAccountId;
         private string? _shownFocusUser;
         private readonly Dictionary<string, BgiAccountData> _bgiSnapshots = new(StringComparer.OrdinalIgnoreCase);
@@ -256,7 +258,18 @@ namespace SoulLink.Views
             => new() { AccountId = account.Id, UserName = account.UserName, Caption = account.Caption,
                 LanLogSource = AccountScope.IsLanAgentPaired(account), Bound = AccountScope.IsLanAgentPaired(account) };
 
-        internal void OnPageActivated(string? accountId)
+        internal void OpenRunLog()
+        {
+            // Compatibility links have already supplied their own account and date.
+            if (!RunLogTab.IsSelected)
+            {
+                SetDisplay(DesktopDisplay.Hidden);
+                DataTabs.SelectedItem = RunLogTab;
+            }
+            SetDisplay(DesktopPageRefresh.For(Window.GetWindow(this)), entered: true);
+        }
+
+        private void SetFocusedAccount(string? accountId)
         {
             if (_focusedAccountId != accountId)
             {
@@ -264,13 +277,35 @@ namespace SoulLink.Views
                 _dataScopeGeneration++;
             }
             _focusedAccountId = accountId;
+        }
+
+        internal void OnPageActivated(string? accountId)
+        {
+            if (RunLogTab.IsSelected)
+            {
+                SetDisplay(DesktopDisplay.Hidden);
+                accountId ??= RunLogView.SelectedAccountId;
+                SyncAnalysisDayFromLog();
+                DataTabs.SelectedItem = AnalysisTab;
+            }
+            SetFocusedAccount(accountId);
             SetDisplay(DesktopPageRefresh.For(Window.GetWindow(this)), entered: true);
         }
 
         internal void SetDisplay(DesktopDisplay display, bool entered = false)
         {
+            _pageDisplay = display;
+            // RunLogPage owns its own TickHub registration while selected.
+            bool showLog = RunLogTab.IsSelected && display != DesktopDisplay.Hidden;
+            if (showLog)
+            {
+                AccountScopeBar.Visibility = Visibility.Collapsed;
+                RunLogView.SetDisplay(display);
+            }
+            else if (RunLogTab.Content is RunLogPage log) log.SetDisplay(DesktopDisplay.Hidden);
+
             bool wasVisible = _refreshTick.Visible;
-            bool catchUp = _refreshTick.Update(display, RefreshVisibleData);
+            bool catchUp = _refreshTick.Update(showLog ? DesktopDisplay.Hidden : display, RefreshVisibleData);
             if (!_refreshTick.Visible)
             {
                 if (wasVisible)
@@ -317,6 +352,11 @@ namespace SoulLink.Views
             BtnRefresh.IsEnabled = false;
             try
             {
+                if (RunLogTab.IsSelected)
+                {
+                    RunLogView.Refresh();
+                    return;
+                }
                 if (CollectionTab.IsSelected)
                 {
                     RefreshCollection(force: true);
@@ -337,17 +377,49 @@ namespace SoulLink.Views
             finally { BtnRefresh.IsEnabled = true; }
         }
 
+        private readonly Dictionary<(string Account, string Title), bool> _openSections = new();
+        private sealed record DataOwner(string Id, string Label);
+        private bool _syncOwners;
+
+        private static string SnapshotTime()
+        {
+            var time = AccountStateCenter.LastRefresh;
+            return time == DateTime.MinValue ? "等待账号快照" : $"快照更新于 {time:HH:mm:ss}";
+        }
+
+        private void SyncAccountChoices(IEnumerable<Account> accounts)
+        {
+            var choices = accounts.Where(a => !string.IsNullOrWhiteSpace(a.UserName))
+                .Select(a => new DataOwner(a.Id, a.Caption)).Prepend(new DataOwner("", "全部账号")).ToArray();
+            _syncOwners = true;
+            try
+            {
+                if (AnalysisOwner.ItemsSource is not DataOwner[] previous || !previous.SequenceEqual(choices))
+                    AnalysisOwner.ItemsSource = AccountDataOwner.ItemsSource = choices;
+                string id = _focusedAccountId ?? "";
+                if (!Equals(AnalysisOwner.SelectedValue, id)) AnalysisOwner.SelectedValue = id;
+                if (!Equals(AccountDataOwner.SelectedValue, id)) AccountDataOwner.SelectedValue = id;
+            }
+            finally { _syncOwners = false; }
+        }
+
+        private void DataOwner_Changed(object sender, SelectionChangedEventArgs e)
+        {
+            if (_syncOwners || !_analysisReady || sender is not ComboBox { SelectedItem: DataOwner owner }) return;
+            if (owner.Id.Length > 0 && !AccountScope.Accounts().Any(a => a.Id == owner.Id)) return;
+            OnPageActivated(owner.Id.Length == 0 ? null : owner.Id);
+        }
+
         private void UpdateAccountScopeSummary()
         {
             var accounts = AccountScope.Accounts(App.Config);
+            SyncAccountChoices(accounts);
             var focused = FindFocusedAccount(accounts);
             AccountScopeBar.Visibility = _focusedAccountId == null ? Visibility.Collapsed : Visibility.Visible;
             AccountScopeText.Text = _focusedAccountId == null ? "" : focused == null ? "当前账号不可查看"
                 : $"当前账号：{focused.Caption}";
             AccountScopeText.ToolTip = focused?.UserName;
-            SubTitle.Text = _focusedAccountId == null
-                ? accounts.Count(account => !string.IsNullOrWhiteSpace(account.UserName)) + " 个账号"
-                : focused?.Caption ?? "";
+            SubTitle.Text = SnapshotTime();
         }
 
         // ── 渲染 ─────────────────────────────────────────────────────
@@ -358,6 +430,7 @@ namespace SoulLink.Views
             {
                 // 账号是否显示由配置和管理范围决定。离线账号也保留卡片。
                 var accounts = AccountScope.Accounts(App.Config);
+                SyncAccountChoices(accounts);
                 var allStates = accounts
                     .Where(a => !string.IsNullOrWhiteSpace(a.UserName))
                     .GroupBy(LanAgentLogs.RecordAccountFor,
@@ -377,11 +450,7 @@ namespace SoulLink.Views
                 var states = _focusedAccountId == null ? allStates
                     : focused == null ? Array.Empty<AccountState>() : new[] { GetDisplayState(focused) ?? EmptyState(focused) };
 
-                var refresh = AccountStateCenter.LastRefresh;
-                double age = (DateTime.Now - refresh).TotalSeconds;
-                SubTitle.Text = states.Length + " 个账号 · 快照"
-                    + (refresh == DateTime.MinValue ? "尚未生成" : age.ToString("0.0") + " 秒前更新")
-                    + " · 每 " + (AccountStateCenter.RefreshMs / 1000.0).ToString("0.#") + " 秒刷新";
+                SubTitle.Text = SnapshotTime();
 
                 FootNote.Text = "这里汇总每个账号的运行状态、BGI 路径、配置目录和快捷键。流程编辑器、启动台、更新页使用同一份账号数据。\n"
                     + "更换账号或路径会重新读取对应目录；BGI 的配置文件变更也会自动刷新。";
@@ -403,7 +472,7 @@ namespace SoulLink.Views
                     });
                 }
 
-                for (int i = 0; i < states.Length; i++) CardList.Children.Add(BuildCard(states[i], i % 2 != 0));
+                for (int i = 0; i < states.Length; i++) CardList.Children.Add(BuildCard(states[i]));
             }
             catch (Exception ex)
             {
@@ -497,7 +566,7 @@ namespace SoulLink.Views
             return state.LanLogSource && state.GroupsReadError.Length > 0 ? state.GroupsReadError : "—";
         }
 
-        private UIElement BuildCard(AccountState st, bool alternate)
+        private UIElement BuildCard(AccountState st)
         {
             var card = new Border
             {
@@ -507,7 +576,9 @@ namespace SoulLink.Views
                 Padding = new Thickness(14, 12, 14, 12),
                 Margin = new Thickness(0, 0, 0, 8)
             };
-            card.SetResourceReference(Border.BackgroundProperty, alternate ? "FieldBackground" : "DesktopPanel");
+            card.SetResourceReference(Border.BackgroundProperty, "DesktopPanel");
+            card.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
+            card.SetResourceReference(Border.CornerRadiusProperty, "DesktopCardRadius");
 
             var root = new Grid();
             root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -550,10 +621,7 @@ namespace SoulLink.Views
             header.Children.Add(head);
             root.Children.Add(header);
 
-            var columns = new Grid { Margin = new Thickness(0,10,0,0) };
-            columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1,GridUnitType.Star) });
-            columns.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(360), MinWidth = 280 });
-            Grid.SetRow(columns,1);
+
 
             // ── 左侧基本信息 ──
             var grid = new Grid { Margin = new Thickness(0) };
@@ -612,14 +680,26 @@ namespace SoulLink.Views
             }
             catch { }
 
-            columns.Children.Add(grid);
-            var hotkeys = BuildHotkeyTable(shared);
-            Grid.SetColumn(hotkeys,1);
-            columns.Children.Add(hotkeys);
-            root.Children.Add(columns);
-            var automation = BuildAutomationData(st);
-            Grid.SetRow(automation,2);
-            root.Children.Add(automation);
+            bool expand = _focusedAccountId != null || CardList.Children.Count == 0;
+            AddSection(1, "账号快照", grid, expand);
+            AddSection(2, "自动化使用的数据", BuildAutomationData(st), expand);
+            AddSection(3, "快捷键", BuildHotkeyTable(shared), false);
+
+            void AddSection(int rowIndex, string title, UIElement child, bool initial)
+            {
+                var key = (st.AccountId, title);
+                var section = new Expander
+                {
+                    Header = title, Content = child, Margin = new Thickness(0, 12, 0, 0),
+                    HorizontalContentAlignment = HorizontalAlignment.Stretch,
+                    IsExpanded = _openSections.TryGetValue(key, out var expanded) ? expanded : initial
+                };
+                section.SetResourceReference(ForegroundProperty, "TextPrimary");
+                section.Expanded += (_, e) => { if (e.Source == section) _openSections[key] = true; };
+                section.Collapsed += (_, e) => { if (e.Source == section) _openSections[key] = false; };
+                Grid.SetRow(section, rowIndex);
+                root.Children.Add(section);
+            }
             card.Child = root;
             return card;
         }
@@ -627,7 +707,6 @@ namespace SoulLink.Views
         private UIElement BuildAutomationData(AccountState st)
         {
             var panel = new StackPanel { Margin = new Thickness(0,14,0,0) };
-            panel.Children.Add(new TextBlock { Text="自动化使用的数据", FontSize=11.5, FontWeight=FontWeights.SemiBold, Foreground=UiBrush.Get("TextPrimary"), Margin=new Thickness(0,0,0,7) });
             var grid = new Grid();
             grid.ColumnDefinitions.Add(new ColumnDefinition { Width=new GridLength(1,GridUnitType.Star) });
             grid.Children.Add(BuildGroupRuns(st));
@@ -789,7 +868,7 @@ namespace SoulLink.Views
             //   而同一配置组不可能在同一秒内启动两次。
             var merged = new Dictionary<(string Name, long StartSec), GroupRunView>();
             long SecOf(DateTime dt) => dt == DateTime.MinValue ? 0 : ToMsLocal(dt) / 1000;
-            var currentGroup = BgiLogCenter.CurrentGroupForDisplay(st);
+            var currentGroup = BgiLogCenter.OverviewGroupLog(st);
             bool RunningUnconfirmed(GroupRunView run) => run.State == ScriptGroupState.Running &&
                 (currentGroup is not { } current || current.StartedAt == DateTime.MinValue
                  || !string.Equals(run.Name, current.Name, StringComparison.OrdinalIgnoreCase)
@@ -798,8 +877,8 @@ namespace SoulLink.Views
             {
                 foreach (var r in sqlRuns)
                 {
-                    var v = ToGroupRunView(r);
-                    v.EndUnconfirmed = RunningUnconfirmed(v);
+                    var v = ToGroupRunView(currentGroup?.ForDisplay(r) ?? r);
+                    v.EndUnconfirmed = v.State == ScriptGroupState.Running && currentGroup?.MatchesActiveRecord(r) != true;
                     if (BgiLogCenter.IsBogusGroupName(v.Name)) continue;   // 误识别的英文异常消息不进卡片
                     merged.TryAdd((v.Name.ToUpperInvariant(), SecOf(v.StartedAt)), v);
                 }
@@ -811,7 +890,7 @@ namespace SoulLink.Views
                 var key = (tr.Name.ToUpperInvariant(), SecOf(tr.StartedAt));
                 if (merged.TryGetValue(key, out var previous))
                 {
-                    if (previous.State == ScriptGroupState.Running && tr.State != ScriptGroupState.Running)
+                    if (previous.State == ScriptGroupState.Running && previous.EndUnconfirmed && tr.State != ScriptGroupState.Running)
                     {
                         previous.State = tr.State;
                         previous.EndedAt = tr.EndedAt;
@@ -1246,8 +1325,7 @@ namespace SoulLink.Views
 
         private UIElement BuildHotkeyTable(BgiAccountData data)
         {
-            var panel = new StackPanel { Margin = new Thickness(20,0,0,0) };
-            panel.Children.Add(new TextBlock { Text="快捷键", FontSize=11, FontWeight=FontWeights.SemiBold, Foreground=UiBrush.Get("TextPrimary"), Margin=new Thickness(0,0,0,5) });
+            var panel = new StackPanel { Margin = new Thickness(0,8,0,0) };
             var entries = data.DisplayHotkeys.Where(x => x.Name.Length > 0 && x.Key.Length > 0).OrderBy(x => x.Name,StringComparer.OrdinalIgnoreCase).ToList();
             if (entries.Count == 0)
             {

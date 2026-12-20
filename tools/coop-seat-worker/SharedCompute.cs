@@ -7,9 +7,9 @@ using OpenCvSharp;
 namespace SoulLink.CoopSeat;
 
 internal sealed record ComputeRequest(string Kind, WorldPoint? Prior = null, string? Hash = null, string? Avatar = null,
-    int NodeCount = 0);
+    int NodeCount = 0, OverviewSearch? Overview = null);
 internal sealed record ComputeReply(bool Available = false, MapTransform? Match = null, string? Name = null,
-    SeatWaypoint[]? Route = null, MapPack.Block? Catalog = null);
+    SeatWaypoint[]? Route = null, MapPack.Block? Catalog = null, bool CanSearchOverview = false);
 
 // Each session worker owns exactly one job. Never mix compute traffic with the
 // cancellation/rendezvous pipe. Only normalized image data and bounded route
@@ -52,13 +52,13 @@ internal sealed class SharedCompute : IDisposable
     {
         var response = Call(new("prepare", Hash: points + descriptors));
         // Older coordinators may acknowledge prepare without confirming identity.
-        return response.Available && response.Name == points + descriptors ? new RemoteMap(this, 256) : null;
+        return response.Available && response.Name == points + descriptors ? new RemoteMap(this, 256, response.CanSearchOverview) : null;
     }
 
     internal IMapFeatures Map(int layer)
     {
-        if (layer == 256) Call(new("prepare"));
-        return new RemoteMap(this, layer);
+        bool overview = layer == 256 && Call(new("prepare")).CanSearchOverview;
+        return new RemoteMap(this, layer, overview);
     }
 
     internal MapPack.Block? OpenReviewedMap(SeatWaypoint[] nodes, CancellationToken ct)
@@ -106,8 +106,17 @@ internal sealed class SharedCompute : IDisposable
         public void Dispose() => fallback?.Dispose();
     }
 
-    private sealed class RemoteMap(SharedCompute client, int layer) : IMapFeatures
+    private sealed class RemoteMap(SharedCompute client, int layer, bool overview) : IMapFeatures
     {
+        public MapTransform? LocateOverview(Mat gray, Mat mask, OverviewSearch search)
+        {
+            if (layer != 256 || !search.Valid || gray.Size() != new Size(480, 270) || mask.Size() != gray.Size() ||
+                gray.Type() != MatType.CV_8UC1 || mask.Type() != MatType.CV_8UC1) throw new InvalidDataException();
+            // Older coordinators accept only the original global request and close the pipe on unknown kinds.
+            if (!overview) return search.AllowGlobal ? Locate(gray, mask, null) : null;
+            return client.Call(new("overview", Overview: search), gray, mask).Match;
+        }
+
         public bool ContainsFeatures(WorldPoint at) => client.Call(new("contains", at)).Available;
         public MapTransform? Locate(Mat gray, Mat? mask, WorldPoint? prior)
         {

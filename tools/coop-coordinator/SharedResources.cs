@@ -9,7 +9,7 @@ namespace SoulLink.CoopSeat;
 // native matcher/network (both have mutable state), never session I/O or input.
 internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache? reviewedMaps = null)
 {
-    private readonly Slot<SeatMapFeatures> global = new(() => SeatMapFeatures.PrepareGlobal(AppContext.BaseDirectory));
+    private readonly Slot<SeatMapFeatures> global = new(() => new SeatMapFeatures(AppContext.BaseDirectory, 256));
     private readonly Slot<SeatMapFeatures> mini = new(() => mapPack == null
         ? new SeatMapFeatures(AppContext.BaseDirectory, 2048) : new SeatMapFeatures(mapPack));
     private readonly Slot<Portraits> portraits = new(() => new Portraits());
@@ -100,6 +100,7 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
     {
         internal HashSet<Action> Leases { get; } = [];
         private readonly SeatMapFeatures.Window window = new();
+        private readonly SeatMapFeatures.Window overview = new();
         private ReviewedMapCache.RouteLease? reviewedMap;
         private bool requestedReviewedMap;
 
@@ -128,9 +129,13 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
                 case "prepare" when request.Hash != null:
                     if (request.Hash.Length != 128 ||
                         GlobalIdentity() is not { } identity || identity != request.Hash) return new();
-                    return pool.global.Use(this, _ => new(true, Name: identity));
+                    return pool.global.Use(this, _ => new(true, Name: identity, CanSearchOverview: true));
                 case "prepare":
-                    return pool.global.Use(this, _ => new(true));
+                    return pool.global.Use(this, _ => new(true, CanSearchOverview: true));
+                case "overview" when request.Overview is { Valid: true } search && prior == null:
+                    using (var canvas = await ReadAsync(pipe, 480, 270, MatType.CV_8UC1, ct))
+                    using (var visible = await ReadAsync(pipe, 480, 270, MatType.CV_8UC1, ct))
+                        return pool.global.Use(this, m => new(Match: m.LocateOverviewWindow(overview, canvas, visible, search)));
                 case "contains" when prior != null:
                     return pool.mini.Use(this, m => new(m.ContainsFeatures(prior.Value)));
                 case "portrait":
@@ -170,6 +175,7 @@ internal sealed class SharedResources(MapPack? mapPack = null, ReviewedMapCache?
 
         public void Dispose()
         {
+            overview.Dispose();
             window.Dispose();
             reviewedMap?.Dispose();
             reviewedMap = null;

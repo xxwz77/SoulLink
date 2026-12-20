@@ -96,7 +96,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 graphics = _sequenceGraphics;
                 ApplicationLog.Write("rdp-native-startup",$"worker attempt={stream.Attempt:N} stage=bitmap-continuation preferences_changed=True");
             }
-            var outcome=await stream.OpenAsync(identity.DisplayName,graphics).ConfigureAwait(false);
+            var outcome=await stream.OpenAsync(identity.DisplayName,graphics,identity.ClipboardEnabled).ConfigureAwait(false);
             if(outcome!=NativePeerOutcome.Verified || !Current())
                 return new(outcome==NativePeerOutcome.Verified?NativePeerOutcome.Rejected:outcome);
             keep=true;
@@ -154,7 +154,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
         public NativePeerProof Proof=>_proof;
         internal bool Current()=>!lifetime.IsCancellationRequested && current();
 
-        internal async Task<NativePeerOutcome> OpenAsync(string? display,(string? Device,RdpGraphicsCodecMode Codec) graphics)
+        internal async Task<NativePeerOutcome> OpenAsync(string? display,(string? Device,RdpGraphicsCodecMode Codec) graphics,
+            Func<bool>? clipboardEnabled)
         {
             long sectionHandle=0,wakeHandle=0,graphicsParent=0;
             uint adapterLow=0,offer=0;
@@ -246,7 +247,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
             if(!Current())return NativePeerOutcome.Rejected;
             await channel.SendJsonAsync((byte)NativeRdpWorkerOperation.Open,
                 new NativeRdpWorkerOpen(approval,evidence,sectionHandle,wakeHandle,graphicsParent,adapterLow,adapterHigh,offer,_tryCpuGfx,_section?.Slots??1,
-                    (owner._tried & RdpRenderer.Bitmap)!=0,enableInputWake),
+                    (owner._tried & RdpRenderer.Bitmap)!=0,enableInputWake,_client.PrepareClipboard(clipboardEnabled)),
                 lifetime).ConfigureAwait(false);
             var opening=await channel.ReceiveAsync(lifetime).ConfigureAwait(false);
             if(opening?.Kind==(byte)NativeRdpWorkerOperation.Started)
@@ -384,7 +385,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                             mount,_proof,approval.Requested,native!,frame,cpuGfx:result.CpuGfx,
                             pollTimeout:pollTimeout, paintWarning:paintWarning,
                             retireWorker:client.RetireUnresponsiveAsync,expectedWindowsLogin:expectedLogin,
-                            manualPollTimeout:manualPollTimeout) : null,DispatcherPriority.Background,
+                            manualPollTimeout:manualPollTimeout,clipboardAccess:client.ClipboardAccess) : null,DispatcherPriority.Background,
                             frameDeadline.Token).Task.ConfigureAwait(false);
                         if(connection==null)return default;
                         ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=parent-cpu-first-frame-ready mode={cpuMode}");

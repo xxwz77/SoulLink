@@ -400,7 +400,7 @@ namespace SoulLink.Models
         // ★ 3.2.8：录制回放执行器
         /// <summary>触发即截一张图，存进「录制回放用户名-昵称时间-触发条件」。</summary>
         ActScreenshot = 45,
-        /// <summary>保存触发点前 N 秒 + 后 N 秒的录像（N 不得大于保留时长的一半）。</summary>
+        /// <summary>保存回放。旧节点的 seconds 表示触发点前后各 N 秒。</summary>
         ActSaveRecording = 46,
         // ── 3.3.49：会话操作（自动化执行器）──────────────────────────
         /// <summary>登录目标会话（用保存凭据经 RDP 建立/恢复会话）。</summary>
@@ -411,7 +411,8 @@ namespace SoulLink.Models
         ActSessionReconnect = 49, ActSendQqScreenshot = 50, ActSendThirdPartyNotification = 51,
         CondBgiTaskCompleted = 52, CondCoopLogAfterBulk = 53, ActCoopWaitRoomJoin = 54, ActCoopFinish = 55,
         ActCoopWaitRoomOffline = 56, CondCoopHostFinished = 57, CondCoopHostFailed = 58,
-        ActModuleAction = 59
+        ActModuleAction = 59,
+        ActStartRecording = 60, ActStopRecording = 61
     }
 
     /// <summary>Editor workflow-tree identity and optional remark; ignored by execution.</summary>

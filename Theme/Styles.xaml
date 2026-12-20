@@ -91,6 +91,32 @@
     <SolidColorBrush x:Key="DesktopSelection" Color="#3072E9CB" />
     <PopupAnimation x:Key="DesktopPopupAnimation">Fade</PopupAnimation>
 
+    <Style x:Key="ThemeBadgeImage" TargetType="Image">
+        <Setter Property="Source" Value="{DynamicResource ThemeBadge}" />
+        <Setter Property="Visibility" Value="{DynamicResource ThemeBadgeVisibility}" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="Height" Value="24" />
+        <Setter Property="Width" Value="24" />
+        <Setter Property="Margin" Value="0,0,8,0" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style x:Key="ThemeCornerImage" TargetType="Image">
+        <Setter Property="Source" Value="{DynamicResource ThemeCorner}" />
+        <Setter Property="Visibility" Value="{DynamicResource ThemeCornerVisibility}" />
+        <Setter Property="IsHitTestVisible" Value="False" />
+        <Setter Property="Stretch" Value="Uniform" />
+        <Setter Property="MaxWidth" Value="96" />
+        <Setter Property="Height" Value="26" />
+        <Setter Property="Margin" Value="8,0,0,0" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+    </Style>
+    <Style x:Key="PageHeading" TargetType="TextBlock">
+        <Setter Property="FontSize" Value="26" />
+        <Setter Property="FontWeight" Value="Bold" />
+        <Setter Property="VerticalAlignment" Value="Center" />
+        <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
+    </Style>
+
     <Style x:Key="GlassSectionIcon" TargetType="Path">
         <Setter Property="Data" Value="{DynamicResource ThemeGlyph}" />
         <Setter Property="Stroke" Value="{DynamicResource DesktopAccent}" />
@@ -849,16 +875,16 @@
             <Setter.Value>
                 <ControlTemplate TargetType="Button">
                     <Grid>
-                        <Border x:Name="Outer" CornerRadius="12" Background="{DynamicResource DesktopAccent}" />
-                        <Border x:Name="Overlay" CornerRadius="12" Background="{DynamicResource HoverFill}" Opacity="0" />
-                        <Border x:Name="Inner" CornerRadius="12" BorderThickness="1" BorderBrush="{DynamicResource StrokeMid}" />
+                        <Border x:Name="Outer" CornerRadius="{DynamicResource GlassControlRadius}" Background="{DynamicResource DesktopAccent}" />
+                        <Border x:Name="Overlay" CornerRadius="{DynamicResource GlassControlRadius}" Background="{DynamicResource HoverFill}" Opacity="0" />
+                        <Border x:Name="Inner" CornerRadius="{DynamicResource GlassControlRadius}" BorderThickness="1" BorderBrush="{DynamicResource StrokeMid}" />
                         <!-- ★★ 3.1.11：禁用态专用底板。★★
                              原来只有一句 Outer.Opacity=0.35 —— 渐变只是变淡，在浅色卡片上
                              依旧是「一枚淡紫淡蓝的彩色按钮」。用户实测原话：
                              「不能点的时候没有变灰色」、「没有点击动作，交互性太差」。
                              现在禁用时把渐变整块隐去，换成中性灰胶囊 + 弱化文字 + 箭头光标，
                              一眼就能看出「这个按钮现在按不动」。 -->
-                        <Border x:Name="Muted" CornerRadius="12" Visibility="Collapsed"
+                        <Border x:Name="Muted" CornerRadius="{DynamicResource GlassControlRadius}" Visibility="Collapsed"
                                 Background="{DynamicResource DisabledFill}"
                                 BorderBrush="{DynamicResource DisabledStroke}" BorderThickness="1" />
                         <ContentPresenter Margin="{TemplateBinding Padding}" HorizontalAlignment="Center"
@@ -1004,7 +1030,7 @@
         <Setter Property="Template">
             <Setter.Value>
                 <ControlTemplate TargetType="ToggleButton">
-                    <Border x:Name="Shell" CornerRadius="9" Padding="{TemplateBinding Padding}"
+                    <Border x:Name="Shell" CornerRadius="{DynamicResource GlassControlRadius}" Padding="{TemplateBinding Padding}"
                             Background="{DynamicResource ButtonBackground}" BorderBrush="{DynamicResource ButtonBorder}" BorderThickness="1">
                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                     </Border>
@@ -1078,7 +1104,7 @@
             <Setter.Value>
                 <ControlTemplate TargetType="ListBoxItem">
                     <Grid>
-                        <Border x:Name="Bg" CornerRadius="11" Background="Transparent" />
+                        <Border x:Name="Bg" CornerRadius="{DynamicResource DesktopMenuRadius}" Background="Transparent" />
                         <Border x:Name="Bar" Width="3" Height="18" CornerRadius="2" HorizontalAlignment="Left"
                                 Margin="4,0,0,0" Background="{DynamicResource AccentGradient}" Opacity="0" />
                         <ContentPresenter Margin="16,9" VerticalAlignment="Center" />

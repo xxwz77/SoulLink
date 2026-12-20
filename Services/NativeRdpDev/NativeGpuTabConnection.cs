@@ -178,6 +178,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         NativePeerProof binding,NativeGpuAdapter adapter,uint offer,Func<bool> current,NativeRdpWorkerInputWake? wake)
     {
         var worker=new NativeRdpWorkerGpu(client,started);
+        _controls.ClipboardAccess=client.ClipboardAccess;
         if(started.InputWake && wake!=null)_controls.AttachInputWake(wake.Signal);
         StartOwner(binding.Approval,adapter,offer,current,()=>new(binding,started.Raster,0,worker.ReadStatus,
             (after,visible,wait)=>worker.Poll(after,visible?0u:1u,wait).Sustain,

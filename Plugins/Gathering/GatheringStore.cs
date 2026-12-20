@@ -43,16 +43,16 @@ internal sealed class GatheringStore(string path, long maximumBytes = GatheringS
         return (saved, true);
     });
 
-    internal (int Added, int Skipped) AddRoutes(string account, string uid, decimal hours, IReadOnlyList<string> files) =>
+    internal (int Added, int Skipped) AddRoutes(string account, decimal hours, IReadOnlyList<string> files) =>
         Change(plans =>
         {
-            var existing = plans.Where(plan => plan.AccountId == account && plan.Uid == uid)
+            var existing = plans.Where(plan => plan.AccountId == account)
                 .Select(plan => plan.RoutePath).ToHashSet(StringComparer.OrdinalIgnoreCase);
             int added = 0;
             foreach (string file in files)
             {
                 string name = Path.GetFileNameWithoutExtension(file);
-                var plan = Import(new GatheringPlan(Guid.NewGuid(), name[..Math.Min(name.Length, 80)], account, uid, file, hours));
+                var plan = Import(new GatheringPlan(Guid.NewGuid(), name[..Math.Min(name.Length, 80)], account, file, hours));
                 if (!existing.Add(plan.RoutePath)) continue;
                 plans.Add(plan);
                 added++;

@@ -1,0 +1,209 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 103935d..e42b919 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -6,10 +6,10 @@ rust-version = "1.94"
+ publish = false
+ 
+ [features]
+-avc-wire-probe = ["dep:ironrdp-svc","dep:ironrdp-dvc","dep:ironrdp-egfx","dep:ironrdp-graphics"]
++avc-wire-probe = ["dep:ironrdp-dvc","dep:ironrdp-egfx","dep:ironrdp-graphics"]
+ 
+ [dependencies]
+-ironrdp-svc = {version="=0.10.0",optional=true}
++ironrdp-svc = "=0.10.0"
+ ironrdp-dvc = {path="vendor/ironrdp-dvc-0.10.0",optional=true}
+ ironrdp-egfx = {path="vendor/ironrdp-egfx-0.5.0",optional=true}
+ ironrdp-graphics = {path="vendor/ironrdp-graphics-0.11.0",optional=true}
+diff --git a/src/active_sustain.rs b/src/active_sustain.rs
+index 9b4c8c0..6fff06a 100644
+--- a/src/active_sustain.rs
++++ b/src/active_sustain.rs
+@@ -41,6 +41,7 @@ impl SustainReadout {
+ 
+ pub(crate) struct Sustained {
+     pub(crate) input_wake:Option<crate::input_wake::Registration>,
++    pub(crate) clipboard:crate::clipboard_wire::Wire,
+     stage:Stage,
+     transport:u64,
+     activated_at:Instant,
+@@ -65,6 +66,7 @@ impl Sustained {
+         let surface=Surface::create(key,sl_bitmap_surface_create_sustained)?;
+         let mut this=Self {
+             input_wake:None,
++            clipboard:Default::default(),
+             stage:Stage::new(key,surface),transport:key.transport,activated_at,terminal:None,
+             accepted_pdu_count:0,last_accepted_pdu_ms:0,named_logon_ms:0,first_complete_ms:0,
+             surface_sequence:0,last_published:0,bitmap_update_pdu_count:0,
+@@ -131,7 +133,7 @@ impl Sustained {
+ 
+     // Returns potential publication to the sole owner; it can reject it after
+     // an authority/visibility change. Passing None never serializes/copies.
+-    pub async fn poll<S:FramedRead>(&mut self,framed:&mut Framed<S>,key:ActiveIdentity<'_>,limit:Duration,
++    pub async fn poll<S:FramedRead+ironrdp_tokio::FramedWrite>(&mut self,framed:&mut Framed<S>,key:ActiveIdentity<'_>,limit:Duration,
+         after:u64,out:Option<&mut[u8]>)->SustainReadout {
+         if let Some(status)=self.terminal {return self.readout(status,0);}
+         if !self.same_key(key) {
+@@ -147,6 +149,8 @@ impl Sustained {
+         // Startup and the first visible update after a hidden interval still
+         // use their established, prompt publication boundary.
+         let group=out.is_some() && !self.seed_next_output && usize::from(key.width)>=active_bitmap_batch::COLUMNS && usize::from(key.height)>=active_bitmap_batch::ROWS;
++        if !self.clipboard.pump(framed).await {return self.retire(Stop::TransportEnded.into());}
++        let limit=if self.clipboard.pending() {limit.min(Duration::from_millis(1))} else {limit};
+         let threshold=after.max(self.last_published);
+         let eligible=|this:&Self|out.is_some() && this.stage.notice==Notice::MatchedLocalAccount
+             && this.stage.fragment.is_none() && this.surface_sequence>threshold;
+@@ -183,6 +187,10 @@ impl Sustained {
+                     Err(_)=>return Stop::TransportEnded.into(),
+                 };
+                 self.stage.surface.damage=group.then_some([0;64]);
++                if action!=Action::FastPath && self.clipboard.route(&pdu) {
++                    if self.clipboard.pending() {return Stop::Budget.into();}
++                    continue;
++                }
+                 if let Err(status)=self.stage.accept(key,action,&pdu) {return status;}
+                 self.accepted_pdu_count=self.accepted_pdu_count.saturating_add(1);
+                 self.last_accepted_pdu_ms=self.elapsed();
+diff --git a/src/avc_wire_probe.rs b/src/avc_wire_probe.rs
+index d055836..97483be 100644
+--- a/src/avc_wire_probe.rs
++++ b/src/avc_wire_probe.rs
+@@ -149,7 +149,7 @@ fn route(result:&mut ConnectionResult,pdu:&[u8])->PduResult<Option<Vec<u8>>>{
+     Ok(Some(client_encode_svc_messages(replies,id,result.user_channel_id).map_err(|e|ironrdp_pdu::encode_err!(e))?))
+ }
+ pub(crate) async fn first_unit<S:ironrdp_tokio::FramedRead+ironrdp_tokio::FramedWrite>(
+-    framed:&mut ironrdp_tokio::Framed<S>,result:&mut ConnectionResult,ticket:Arc<Ticket>,expected:(&str,&str),diag:&Diag,
++    framed:&mut ironrdp_tokio::Framed<S>,result:&mut ConnectionResult,clipboard:&mut crate::clipboard_wire::Wire,ticket:Arc<Ticket>,expected:(&str,&str),diag:&Diag,
+ )->u32{
+     use ironrdp_connector::connection_finalization::EarlyActiveOutput;
+     use ironrdp_pdu::{Action,rdp::{headers::{self, IoChannelPdu, ShareDataPdu},session_info::{InfoData,LogonErrorNotificationType::SessionContinue}}};
+@@ -162,6 +162,7 @@ pub(crate) async fn first_unit<S:ironrdp_tokio::FramedRead+ironrdp_tokio::Framed
+     };
+     let map_err=|e:ironrdp_pdu::PduError|{diag[3].store(e.location().line(),Release);3u32};
+     let run=async{
++        if !clipboard.pump(framed).await {return Err(2u32);}
+         for item in std::mem::take(&mut result.early_active){
+             match item{
+                 EarlyActiveOutput::NamedNotice{user,domain,session_id}=>named(&user,&domain,session_id)?,
+@@ -178,6 +179,10 @@ pub(crate) async fn first_unit<S:ironrdp_tokio::FramedRead+ironrdp_tokio::Framed
+         for _ in 0..512{
+             let (kind,raw)=framed.read_pdu().await.map_err(|_|2u32)?;
+             if kind==Action::FastPath{continue;}
++            if clipboard.route(&raw) {
++                if !clipboard.pump(framed).await {return Err(2u32);}
++                continue;
++            }
+             mark(15);
+             if let Some(response)=route(result,&raw).map_err(map_err)?{
+                 if !response.is_empty(){framed.write_all(&response).await.map_err(|_|2u32)?;}
+diff --git a/src/lib.rs b/src/lib.rs
+index ae2470f..879b44d 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -9,6 +9,8 @@ use std::{net::SocketAddr, time::Duration, sync::atomic::{AtomicU64,Ordering}};
+ mod nla_negotiation;
+ mod active_first_frame;
+ mod input_wake;
++mod clipboard;
++mod clipboard_wire;
+ static NEXT_TRANSPORT: AtomicU64=AtomicU64::new(1);
+ 
+ use ironrdp_connector::{BitmapConfig, ClientConnector, Config, ConnectionOutcome, ConnectionResult,
+@@ -164,6 +166,8 @@ pub struct LoggedIn {
+     #[cfg(windows)]
+     bitmap_wake:Option<input_wake::Registration>,
+     #[cfg(windows)]
++    bitmap_clipboard:clipboard_wire::Wire,
++    #[cfg(windows)]
+     local_deferred_verified:bool,
+     #[cfg(windows)]
+     activated_at: std::time::Instant,
+@@ -263,6 +267,7 @@ impl LoggedIn {
+             self.sustain=match Sustained::new(key,self.activated_at,std::mem::take(&mut self.result.early_active)) {
+                 Ok(mut reader)=>{
+                     reader.input_wake=self.bitmap_wake.take();
++                    reader.clipboard=std::mem::take(&mut self.bitmap_clipboard);
+                     let mut output=OutputReader::new(reader,self.result.user_channel_id,
+                         self.result.suppress_output_support,self.result.refresh_rect_support);
+                     output.authorize_deferred_manual_lane(self.deferred_manual_eligible);
+@@ -417,6 +422,10 @@ async fn connect_once<N:NetworkClient>(
+     } else {(connector,None)};
+     #[cfg(not(all(windows,feature="avc-wire-probe")))]
+     let mut connector={let _=graphics_probe;connector};
++    // Only explicitly configured, deferred worker connections can opt in.
++    if deferred.is_some() && let Some(clip) = clipboard::Clipboard::new() {
++        connector = connector.with_static_channel(clip);
++    }
+     let mut raw=TokioFramed::new(socket);
+     let upgrading=connect_begin(&mut raw,&mut connector).await.map_err(nla_negotiation::map_connector_error)?;
+     nla_negotiation::require_nla(&connector.state)?;
+@@ -480,12 +489,17 @@ async fn connect_once<N:NetworkClient>(
+     })?;
+     match actual {
+         ConnectionOutcome::Connected(result)=>{
+-            #[cfg(all(windows,feature="avc-wire-probe"))]
+             let mut result=result;
++            // Remove ONLY the negotiated CLIPRDR processor. The bitmap profile
++            // must still reject every other static channel.
++            let mut clipboard=clipboard_wire::Wire::take(&mut result);
++            result.early_active.retain(|event| !matches!(event,
++                ironrdp_connector::connection_finalization::EarlyActiveOutput::StaticChannel(raw)
++                    if clipboard.route(raw)));
+             #[cfg(all(windows,feature="avc-wire-probe"))]
+             if let Some((ticket,diag))=probe {
+                 let d=target.expected_domain.as_deref().ok_or(LoginStop::RuntimeIdentityDoesNotMatchProjection)?;
+-                let outcome=avc_wire_probe::first_unit(&mut framed,&mut result,ticket,(&target.expected_username,d),&diag).await;
++                let outcome=avc_wire_probe::first_unit(&mut framed,&mut result,&mut clipboard,ticket,(&target.expected_username,d),&diag).await;
+                 diag[0].store(outcome,Ordering::Release);
+             }
+             let profile=verify_graphics_profile(opted_into_explicit_bitmap,result.static_channels.is_empty(),
+@@ -509,6 +523,8 @@ async fn connect_once<N:NetworkClient>(
+                 #[cfg(windows)]
+                 bitmap_wake:None,
+                 #[cfg(windows)]
++                bitmap_clipboard:clipboard,
++                #[cfg(windows)]
+                 local_deferred_verified:has_deferred_scope && profile.is_ok(),
+             })
+         },
+diff --git a/vendor/ironrdp-connector/src/connection.rs b/vendor/ironrdp-connector/src/connection.rs
+index efd9e61..18668dd 100644
+--- a/vendor/ironrdp-connector/src/connection.rs
++++ b/vendor/ironrdp-connector/src/connection.rs
+@@ -1678,6 +1678,7 @@ impl Sequence for ClientConnector {
+                     // exchange with the PDU intact.
+                     let mut connection_activation =
+                         ConnectionActivationSequence::new(self.config.clone(), io_channel_id, user_channel_id);
++                    connection_activation.negotiated_static_channels = !self.static_channels.is_empty();
+                     let written = connection_activation.step(input, received_at, output)?;
+ 
+                     (
+diff --git a/vendor/ironrdp-connector/src/connection_activation.rs b/vendor/ironrdp-connector/src/connection_activation.rs
+index b6fca70..58758c4 100644
+--- a/vendor/ironrdp-connector/src/connection_activation.rs
++++ b/vendor/ironrdp-connector/src/connection_activation.rs
+@@ -26,6 +26,7 @@ use crate::{
+ /// [Server Deactivate All PDU]: https://learn.microsoft.com/en-us/openspecs/windows_protocols/ms-rdpbcgr/8a29971a-df3c-48da-add2-8ed9a05edc89
+ #[derive(Debug, Clone)]
+ pub struct ConnectionActivationSequence {
++    pub(crate) negotiated_static_channels: bool,
+     state: ConnectionActivationState,
+     monitor_layout: Option<rdp::finalization_messages::MonitorLayoutPdu>,
+     early_active:Vec<crate::connection_finalization::EarlyActiveOutput>,
+@@ -43,6 +44,7 @@ impl ConnectionActivationSequence {
+         // RATIONALE(@CBenoit): Not very convenient when building in isolation.
+         //   I doubt this type really needs every field there.
+         Self {
++            negotiated_static_channels: false,
+             state: ConnectionActivationState::CapabilitiesExchange,
+             monitor_layout: None,
+             early_active:Vec::new(),
+@@ -372,7 +374,7 @@ impl Sequence for ConnectionActivationSequence {
+                             self.io_channel_id,
+                             self.user_channel_id,
+                             share_id,
+-                        ).with_early_graphics(self.config.bitmap_only_first_frame || self.config.support_dyn_vc_gfx_protocol).with_early_static_pdu(self.config.support_dyn_vc_gfx_protocol),
++                        ).with_early_graphics(self.config.bitmap_only_first_frame || self.config.support_dyn_vc_gfx_protocol).with_early_static_pdu(self.config.support_dyn_vc_gfx_protocol || self.negotiated_static_channels),
+                     },
+                 )
+             }

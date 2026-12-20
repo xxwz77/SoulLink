@@ -125,7 +125,7 @@ internal static class LanAgentHost
     private static LanAgentListener EnsureListener(string address, int port)
     {
         if (!IPAddress.TryParse(address, out var ip) || !LanAgentListener.IsLanAddress(ip) || port is < 1024 or > 65535)
-            throw new ArgumentException("请选择 A 的局域网 IPv4 地址和 1024 至 65535 的端口。");
+            throw new ArgumentException("请选择控制端的局域网 IPv4 地址和 1024 至 65535 的端口。");
         if (listener != null)
         {
             if (!listener.Endpoint.Equals(new IPEndPoint(ip, port)))
@@ -239,7 +239,7 @@ internal static class LanAgentHost
         lock (channel)
         {
             channel.Wake.TrySetResult();
-            channel.Pending?.Result.TrySetResult(ExecResult.Fail("配对连接已关闭，请核对 B 的执行状态。"));
+            channel.Pending?.Result.TrySetResult(ExecResult.Fail("配对连接已关闭，请核对被控端的执行状态。"));
         }
     }
 
@@ -276,7 +276,7 @@ internal static class LanAgentHost
         if (account.LanAgentBinding is not { Length: 64 })
             return ExecResult.Fail("此远端账号需要配对。请从中控台账号配置打开「配对局域网代理」。");
         if (!Channels.TryGetValue(account.Id, out var c) || !ReferenceEquals(c.Account, account) || !IsCurrent(c) || !IsOnline(c))
-            return ExecResult.Fail("B 的手动代理离线，请在目标 Windows 账号中启动代理。");
+            return ExecResult.Fail("被控端的手动代理离线，请在目标 Windows 账号中启动代理。");
         var target = ModuleMessaging.RdpTarget.From(account);
         bool Authorized() => IsCurrent(c) && ModuleMessaging.RdpTarget.From(account) == target && QuickActionPlan.IsAuthorized(authorize);
         string kind = action.Kind switch { ActionKind.Launch => "open", ActionKind.Close => "close", ActionKind.Restart => "restart", _ => "" };
@@ -290,7 +290,7 @@ internal static class LanAgentHost
             return ExecResult.Fail("BetterGI 任务需要配对设备中的实际 BetterGI.exe 及已授权的一条龙或配置组参数。");
         long lastBgiPoll = Volatile.Read(ref c.LastBgiForegroundPoll);
         if (foreground && (lastBgiPoll == 0 || Environment.TickCount64 - lastBgiPoll >= 45_000))
-            return ExecResult.Fail("B 端代理需要更新后才能启动并确认 BetterGI 前台窗口。");
+            return ExecResult.Fail("被控端代理需要更新后才能启动并确认 BetterGI 前台窗口。");
         var pending = new Pending(new(Guid.NewGuid().ToString("N"), kind, executable, action.Arguments ?? "",
             LaunchMode: launches ? nameof(ProgramLaunchMode.Explorer) : null, RequireBgiForeground: foreground), Authorized);
         var result = await DispatchAsync(c, pending, ct).ConfigureAwait(false);
@@ -303,10 +303,10 @@ internal static class LanAgentHost
         if (target.Binding is not { Length: 64 } || RdpSessionOperation.IsLocalHost(target.Host))
             return Task.FromResult(ExecResult.Fail("无法核实目标电脑和配对状态，请先重新配对。"));
         if (!Channels.TryGetValue(account.Id, out var channel) || !ReferenceEquals(channel.Account, account) || !IsCurrent(channel) || !IsOnline(channel))
-            return Task.FromResult(ExecResult.Fail("B 的手动代理离线，请在目标 RDP 会话内启动代理。"));
+            return Task.FromResult(ExecResult.Fail("被控端的手动代理离线，请在目标 RDP 会话内启动代理。"));
         long last = Volatile.Read(ref channel.LastSelfLogoffPoll);
         if (last == 0 || Environment.TickCount64 - last >= 45_000)
-            return Task.FromResult(ExecResult.Fail("B 的手动代理尚未确认支持注销。请更新代理、重新导出配对文件，并在目标 RDP 会话中运行代理。"));
+            return Task.FromResult(ExecResult.Fail("被控端的手动代理尚未确认支持注销。请更新代理、重新导出配对文件，并在目标 RDP 会话中运行代理。"));
 
         bool Authorized() => IsCurrent(channel) && ModuleMessaging.RdpTarget.From(account) == target &&
             QuickActionPlan.IsAuthorized(authorize);
@@ -330,7 +330,7 @@ internal static class LanAgentHost
             lock (c)
             {
                 if (ReferenceEquals(c.Pending, pending)) c.Pending = null;
-                return ExecResult.Fail(pending.Claimed ? "B 已领取指令，执行结果未确认。" : "B 未领取指令，操作已取消。");
+                return ExecResult.Fail(pending.Claimed ? "被控端已领取指令，执行结果未确认。" : "被控端未领取指令，操作已取消。");
             }
         }
         finally { lock (c) { if (ReferenceEquals(c.Pending, pending)) c.Pending = null; } }

@@ -89,11 +89,19 @@ internal sealed partial class PotParty
         var uid = await ReadProfileUidAsync(ApplicantAvatar, ct, allowDirectProfile: true, wait: TimeSpan.FromSeconds(3))
             .ConfigureAwait(false);
         if (uid is null) return null;
-        using var returned = GameVision.CaptureIfAvailable(_game);
+        using var returned = GameVision.CaptureIfAvailable(_game, fresh: true);
         if (returned is null || !SameJoinRequest(frame, returned, request) || JoinSeconds(returned) is not { } remaining
-            || remaining < 1 || remaining > JoinSeconds(frame))
+            || remaining < 1 || remaining > JoinSeconds(frame) || JoinCardUid(returned) is { } shown && shown != uid)
             return null;
         return (uid, false, remaining);
+    }
+
+    private bool ConfirmApplicant(Mat frame, (string Uid, bool FromCard, int? Seconds) applicant)
+    {
+        string? shown = JoinCardUid(frame);
+        if (applicant.FromCard) return shown == applicant.Uid;
+        return (shown == null || shown == applicant.Uid) &&
+            JoinSeconds(frame) is { } seconds && seconds >= 1 && seconds <= applicant.Seconds;
     }
 
     private bool SameJoinRequest(Mat before, Mat after, Point request)
@@ -101,7 +109,7 @@ internal sealed partial class PotParty
         if (FindJoinRequest(after) != request) return false;
         using var first = new Mat(before, JoinIdentityArea);
         using var second = new Mat(after, JoinIdentityArea);
-        return Cv2.Norm(first, second, NormTypes.L1) <= JoinIdentityArea.Width * JoinIdentityArea.Height * 3 * 1.5;
+        return SameIdentity(first, second);
     }
 
     internal async Task EndRoundAsync(CancellationToken ct)
@@ -143,11 +151,11 @@ internal sealed partial class PotParty
             }
 
             // Peers may leave as the round ends. Verify the current subset before selecting Return to Single Player.
-            if (await ReadRosterAsync(round, player, requireFull: false, panelOpen: true, ct) is null)
+            if (await ReadRosterAsync(round, player, panelOpen: true, ct) is null)
                 continue;
             await ExitCoopAsync(host: true, ct, panelOpen: true, recheck: async (watch, token) =>
             {
-                if (await ReadRosterAsync(round, player, requireFull: false, panelOpen: true, token, recheckWatch: watch) is null)
+                if (await ReadRosterAsync(round, player, panelOpen: true, token, recheckWatch: watch) is null)
                     throw new NavigationFailure("未能重新核实本轮名单，未退出队伍");
             });
             _round = null;

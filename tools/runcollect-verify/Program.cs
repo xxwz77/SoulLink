@@ -166,6 +166,30 @@ internal static class Program
         Require((await RunRecordStore.QueryRawEventsAsync(account, file))
             .Any(line => line.Anchor == "run_interrupt_cleanup" && line.RawText.Contains("A task was canceled")),
             "取消日志原文保留用于核对");
+        Feed("""
+            [01:00:11.000] [INF] 配置组 "测试组" 加载完成，共1个脚本，开始执行
+            [01:06:11.000] [INF] 脚本仍在执行
+            """);
+        var checkpoint = RunRecordCollector.CaptureIngestState(account, file);
+        Require(checkpoint.RunId.Length > 0 && await RunRecordStore.CommitIngestAsync(account, file,
+            new("fixture", "fixture", 100, 100, 1, checkpoint.RunId, checkpoint.Json),
+            RunRecordStore.CaptureIngest(() => { }, account)), "保存同名重跑的独立检查点");
+        RunRecordCollector.ShutdownSpans();
+        RunRecordCollector.ResetForTest();
+        await RunRecordCollector.EnsureBootedAsync();
+        RunRecordCollector.BeginIngestFile(account, file, RunRecordStore.ReadIngestCheckpoint(account, file)!.Value.OpenState);
+        Require(RunRecordCollector.CaptureIngestState(account, file).RunId == checkpoint.RunId
+            && (await RunRecordStore.LoadOpenRunsAsync(account)).Single().RunId == checkpoint.RunId,
+            "更新重连同一份日志，超过五分钟没有拾取或路线事件也应继续运行");
+        Feed("[01:06:12.000] [INF] 配置组 \"测试组\" 执行结束");
+        var after = (await RunRecordStore.QueryRunDayAsync(account, day)).OrderBy(run => run.StartAtMs).ToArray();
+        Require(after.Length == 4 && after[3].RunId == checkpoint.RunId && after[3].State == "Finished"
+            && after[0].State == "Interrupted" && after[1].State == "Interrupted" && after[2].State == "Failed",
+            "续读结束锚点只关闭恢复的运行，不覆盖历史中断和失败");
+        RunRecordCollector.ResetForTest();
+        RunRecordCollector.BeginIngestFile(account, file, RunRecordStore.ReadIngestCheckpoint(account, file)!.Value.OpenState);
+        Require(RunRecordCollector.CaptureIngestState(account, file).RunId.Length == 0,
+            "已结束运行即使仍有旧检查点也不能复活");
         Console.WriteLine("INTERRUPTIONS-PASS");
 
         void Feed(string text)

@@ -160,10 +160,15 @@ internal static partial class BgiOnlineSources
                 throw new InvalidDataException("下载大小超出清单记录。");
             await output.WriteAsync(buffer.AsMemory(0, count), ct).ConfigureAwait(false);
             hash?.AppendData(buffer, 0, count);
-            if (expected is > 0 && (int)(100.0 * received / expected.Value) is int percent && percent != lastPercent)
+            // 仅在外层校验及必要的二次解包完成后才通知下载完成。
+            if (expected is > 0)
             {
-                progress?.Report(percent);
-                lastPercent = percent;
+                int percent = Math.Min(99, (int)(100.0 * received / expected.Value));
+                if (percent != lastPercent)
+                {
+                    progress?.Report(percent);
+                    lastPercent = percent;
+                }
             }
         }
         if (expected is long total && received != total)

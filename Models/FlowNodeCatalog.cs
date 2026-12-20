@@ -88,6 +88,60 @@ namespace SoulLink.Models
         internal const string NotificationChannelsKey = "channels";
         internal const string NotificationScreenshotKey = "sendScreenshot";
         internal const string NotificationRawLogKey = "sendRawLog";
+        internal const string RecordingFolder = @"capture\录制回放";
+        internal const string RecordingPathTemplate = RecordingFolder + @"\{用户名[-昵称]}\{时间-编号[-标签]}\replay.mp4";
+        internal const string ContinuousRecordingFolder = @"capture\持续录制";
+        internal const string ContinuousRecordingPathTemplate = ContinuousRecordingFolder + @"\{用户名[-昵称]}\{时间-编号-名称}\recording.mp4";
+        internal const string RecordingSetup = "请先在「RDP 设置 → 屏幕录制与网页远控」为目标账号勾选「屏幕录制」。";
+        internal static bool IsRecording(FlowNodeType type) => type is FlowNodeType.ActSaveRecording
+            or FlowNodeType.ActStartRecording or FlowNodeType.ActStopRecording;
+
+        // 仅查看旧节点不迁移参数。没有显式 seconds 的早期节点也按原默认值执行。
+        internal static bool LegacyReplay(FlowNode node) => node.Type == FlowNodeType.ActSaveRecording &&
+            node.Params?.ContainsKey("beforeSeconds") != true && node.Params?.ContainsKey("afterSeconds") != true;
+
+        internal static (int Before, int After) ReplayWindow(FlowNode node)
+        {
+            if (!LegacyReplay(node)) return (node.GetInt("beforeSeconds", 0), node.GetInt("afterSeconds", 0));
+            int seconds = node.GetInt("seconds", 10);
+            return (seconds, seconds);
+        }
+
+        internal static (string Field, string Message)? RecordingIssue(FlowNode node, int keepSeconds)
+        {
+            int keep = Math.Clamp(keepSeconds, 5, 600);
+            bool Outside(string key, int low, int high, string fallback) =>
+                !int.TryParse(node.Get(key, fallback), out int value) || value < low || value > high;
+            bool InvalidFlag(string key) => node.Get(key, "true").ToLowerInvariant() is not ("0" or "1" or "true" or "false");
+            switch (node.Type)
+            {
+                case FlowNodeType.ActSaveRecording:
+                    if (LegacyReplay(node))
+                    {
+                        // 旧版会在执行时按当时的保留时长裁剪，降低缓存上限后仍可运行。
+                        if (node.Get("seconds").Length > 0 && Outside("seconds", 0, int.MaxValue, "10"))
+                            return ("seconds", "前后时长应为非负整数。");
+                        break;
+                    }
+                    if (Outside("beforeSeconds", 0, keep, "0")) return ("beforeSeconds", $"回放前段请填 0 到 {keep} 秒，0 表示全部缓存。");
+                    if (Outside("afterSeconds", 0, 600, "0")) return ("afterSeconds", "回放后段请填 0 到 600 秒。");
+                    break;
+                case FlowNodeType.ActStartRecording:
+                    if (Outside("beforeSeconds", 0, keep, "5")) return ("beforeSeconds", $"预录请填 0 到 {keep} 秒，0 表示不预录。");
+                    string mode = node.Get("stopMode", "manual");
+                    if (mode is not ("manual" or "timed" or "flow")) return ("stopMode", "请重新选择停止方式。");
+                    if (mode == "timed" && Outside("durationSeconds", 1, 86400, "600"))
+                        return ("durationSeconds", "定时录制时长请填 1 到 86400 秒。");
+                    if (Outside("maxMinutes", 1, 1440, "120")) return ("maxMinutes", "安全上限请填 1 到 1440 分钟。");
+                    if (InvalidFlag("saveOnError")) return ("saveOnError", "请重新选择动作报错时是否保存。");
+                    break;
+                case FlowNodeType.ActStopRecording:
+                    if (Outside("delaySeconds", 0, 600, "5")) return ("delaySeconds", "延迟停止请填 0 到 600 秒。");
+                    if (InvalidFlag("waitForSave")) return ("waitForSave", "请重新选择是否等待保存。");
+                    break;
+            }
+            return null;
+        }
         internal const string ModuleIdKey = "moduleId";
         internal const string ModuleActionIdKey = "moduleActionId";
         internal const string ModuleActionTitleKey = "moduleActionTitle";
@@ -129,7 +183,8 @@ namespace SoulLink.Models
                 bool needsUser = type != FlowNodeType.TrigManual && type != FlowNodeType.CondTimeRange
                     && type != FlowNodeType.CondCompare && type != FlowNodeType.CondChoice && type != FlowNodeType.ActEndFlow && type != FlowNodeType.ActDelay;
                 var list = ps.ToList();
-                if (needsUser) list.Insert(0,P("user","目标用户","",FlowParamKind.UserPicker,"严格作用于所选账号",false));
+                if (needsUser) list.Insert(0,P("user",type == FlowNodeType.ActCoopWaitRoomOffline ? "目标会话" : "目标用户",
+                    "",FlowParamKind.UserPicker,"严格作用于所选账号",false));
                 Map[type] = new FlowNodeDef { Type=type,Kind=kind,Title=title,Desc=desc,Glyph=glyph,Params=list };
             }
             catch(Exception ex) { LastAddError += type+": "+ex.Message+"\n"; }
@@ -238,15 +293,12 @@ namespace SoulLink.Models
             D(FlowNodeType.ActCoopWaitRoomJoin,FlowNodeKind.Action,"上线联机狗粮","让所选角色上线候车，以联机大厅回执为准",
                 "\uE8FA",P("role","候车角色","",FlowParamKind.Select,"按目标 Windows 账号匹配已绑定的候车角色",false,
                     "自动匹配唯一角色|","大号|main","小号|alternate"));
-            D(FlowNodeType.ActCoopWaitRoomOffline,FlowNodeKind.Action,"下线联机狗粮小号","让所选小号退出候车，已发车的席位继续占位",
-                "\uE711",P("role","候车小号","",FlowParamKind.Select,"按目标 Windows 账号匹配已绑定的小号",false,
-                    "自动匹配唯一小号|"));
+            D(FlowNodeType.ActCoopWaitRoomOffline,FlowNodeKind.Action,"联机狗粮 · 指定会话下线","只退出候车，保留 Windows 会话和已发车的席位",
+                "\uE711",P("role","候车角色","auto",FlowParamKind.Select,"按目标会话绑定的角色退出候车，不关闭游戏或注销会话。",false,
+                    "自动匹配唯一角色|auto","大号|main","小号|alternate"));
             D(FlowNodeType.ActCoopFinish,FlowNodeKind.Action,"完成本轮","结束当前联机安排，无需启动后续任务","\uE73E");
             D(FlowNodeType.ActDelay,FlowNodeKind.Action,"等待","条件满足后开始等待，到时继续；条件中断则重新计时","\uE916",P("seconds","秒数","10",FlowParamKind.Number));
-            // ★★ 3.2.8：录制回放执行器 ★★
-            //   用户需求：「在自动化里增加两个执行器，一个是截图（触发即截图），
-            //             一个是录像（保存发生时前后多少秒，不得大于 RDP 通用设置里的）」
-            //   目录：<主程序目录>\录制回放\<用户名-昵称>\<时间-触发条件>\
+            // 截图和录像。实际保存目录以代理回执为准。
             D(FlowNodeType.ActScreenshot, FlowNodeKind.Action, "截图",
                 "触发即截取目标会话当前画面，存进「录制回放」目录",
                 "\uE722",
@@ -262,13 +314,25 @@ namespace SoulLink.Models
                 P(NotificationRawLogKey, "BGI 日志原文", "true", FlowParamKind.Bool,
                     "有日志触发器时发送命中的原文。手动、定时、状态或其他触发方式发送目标会话在本次触发时刻的同秒日志原文。", false));
 
-            D(FlowNodeType.ActSaveRecording, FlowNodeKind.Action, "保存录像",
-                "保存触发时刻前 N 秒 + 后 N 秒的画面（N 不超过保留时长的一半）",
+            D(FlowNodeType.ActSaveRecording, FlowNodeKind.Action, "保存回放",
+                "从循环缓存保存最近录像到 " + RecordingFolder + "，也可补录触发后的画面",
                 "\uE714",
-                P("trigger", "触发标签", "", hint: "拼在文件夹名末尾，例如「日志：ERROR」", required: false),
-                P("seconds", "前后各几秒", "10", FlowParamKind.Number,
-                  "前 N 秒 + 后 N 秒 = 共 2N 秒；N 不得超过 RDP 通用设置里的保留时长的一半",
-                  required: false));
+                P("beforeSeconds", "触发前（秒）", "0", FlowParamKind.Number, "0 表示保存全部缓存。"),
+                P("afterSeconds", "触发后（秒）", "0", FlowParamKind.Number, "0 到 600 秒。填 0 立即保存，不再补录。"),
+                P("trigger", "文件名标签（可选）", "", hint: "标签只用于命名。可连接「手动」后点「立即运行」，也可接定时或日志条件。", required: false));
+            D(FlowNodeType.ActStartRecording, FlowNodeKind.Action, "开始录制",
+                "开始持续录制，按停止方式结束并保存", "\uE714",
+                P("name", "录制名称", "自动录制"),
+                P("beforeSeconds", "预录（秒）", "5", FlowParamKind.Number, "从缓存补入之前的画面，填 0 不预录。"),
+                P("stopMode", "停止方式", "manual", FlowParamKind.Select,
+                    options: ["由「停止录制」节点结束|manual", "定时结束|timed", "所在分支本轮完成时结束|flow"]),
+                P("durationSeconds", "定时录制时长（秒）", "600", FlowParamKind.Number, "1 到 86400 秒，仍受安全上限限制。"),
+                P("maxMinutes", "安全上限（分钟）", "120", FlowParamKind.Number, "1 到 1440 分钟。到达上限或磁盘可用空间低于 5 GiB 时强制停止并尝试保存。"),
+                P("saveOnError", "动作报错时停止并保存", "true", FlowParamKind.Bool, "取消勾选后仍按原停止方式结束。"));
+            D(FlowNodeType.ActStopRecording, FlowNodeKind.Action, "停止录制",
+                "只能停止本流程为同一目标用户启动的持续录制", "\uE71A",
+                P("delaySeconds", "延迟停止（秒）", "5", FlowParamKind.Number, "再录 0 到 600 秒。填 0 立即停止。"),
+                P("waitForSave", "等待保存完成再继续", "true", FlowParamKind.Bool, "只能与同一流程、同一目标用户的「开始录制」配对。"));
 
             // ── 3.3.49：会话操作执行器 ──────────────────────────────
             D(FlowNodeType.ActSessionLogin, FlowNodeKind.Action, "登录会话",
@@ -283,6 +347,11 @@ namespace SoulLink.Models
                 "由已启用的桌面模块执行", "\uE8F1");
             D(FlowNodeType.ActEndFlow,FlowNodeKind.Terminate,"每天完成","到达后当天停止扫描；到本节点日界自动重置。属性里可手动切换今天是否运行","\uE71A");
         }
+        // 旧版下线节点没有 role 或留空，只允许匹配小号。新节点显式保存 auto。
+        internal static string ReadCoopRole(FlowNode node) =>
+            node.Get("role") is { Length: > 0 } role ? role :
+                node.Type == FlowNodeType.ActCoopWaitRoomOffline ? "alternate" : "";
+
         public static FlowNodeDef? Get(FlowNodeType t) => Map.TryGetValue(t,out var d) ? d : null;
         public static string TitleOf(FlowNodeType t) => Get(t)?.Title ?? t.ToString();
         public static string GlyphOf(FlowNodeType t) => Get(t)?.Glyph ?? "\uE8B7";

@@ -19,7 +19,17 @@ internal sealed class Meeting(IEnumerable<string> roster)
     private static TaskCompletionSource NewGate() => new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     // Both local and cross-device barriers must allow cold starts and map loading.
-    internal static TimeSpan Budget(string point) => TimeSpan.FromSeconds(point == "ready" ? 660 : 360);
+    internal static bool ValidProgress(string? value) =>
+        value is { Length: > 0 and <= 256 } && !value.Any(char.IsControl);
+
+    internal static TimeSpan Budget(string point)
+    {
+        // A teammate can still be retracing a long approach, especially the eastern route.
+        // Preserve the existing lobby, loot and exit deadlines. Cancellation remains immediate.
+        bool approach = point.Length > 3 && point[2] == '/' && point[..2] is "07" or "08" or "09" or "10"
+            && point.AsSpan(3).StartsWith("fight_", StringComparison.Ordinal);
+        return TimeSpan.FromSeconds(point == "ready" || approach ? 660 : 360);
+    }
 
     internal Task Arrive(string id, string point, CancellationToken token)
     {

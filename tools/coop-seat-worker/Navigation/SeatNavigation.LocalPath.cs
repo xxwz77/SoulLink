@@ -96,7 +96,7 @@ internal sealed partial class SeatNavigation
         }
     }
 
-    private async Task<bool> TryLocalPathAsync(GroundTrack track, SeatMovement movement, Pose blocked, int attempt)
+    private async Task<bool> TryLocalPathAsync(GroundTrack track, SeatMovement movement, Pose blocked, int attempt, SceneReading? sight)
     {
         var line = track.Segment;
         if (blocked.WaitMs != 0 || blocked.Motion != SeatMotion.Normal || !track.BackOnLine(blocked.Point) ||
@@ -105,12 +105,22 @@ internal sealed partial class SeatNavigation
         movement.Stop();
         try
         {
+            if (attempt == 1 && sight is { PassageVisible: true })
+            {
+                // A closed door on a continuous minimap corridor is not a
+                // blocked cell. Give the current leg one measured retry.
+                await Task.Delay(240, _ct);
+                Diagnostic?.Invoke("local-passage-recheck");
+                return true;
+            }
             await Task.Delay(120, _ct);
             var pose = await ReadPositionAsync();
             if (!track.Settled(blocked, pose) || !track.BackOnLine(pose.Point)) return true;
             var axis = pose.Arrow!.Value;
             double relative = SeatVision.AngleDifference(TargetHeading(pose.Point, line.End), axis);
             int hand = (relative > 0 ? 1 : -1) * (attempt == 1 ? 1 : -1);
+            if (attempt == 1 && sight?.Current(pose.Point, axis, Environment.TickCount64) == true)
+                hand = sight.Action switch { Passage.Left => -1, Passage.Right => 1, _ => hand };
             var plan = new LocalPath(pose.Point, line.End, hand);
             SoloProgress?.Invoke("确认地面受阻，短距离绕行并重新核对路线");
             Diagnostic?.Invoke("local-path");

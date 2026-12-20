@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using System.Windows;
+using SoulLink.Services;
 
 namespace SoulLink.Plugins;
 
@@ -112,7 +113,12 @@ public sealed class SoulLinkRdpPlugin : ISoulLinkRdpModule, IDesktopModuleUpdate
             _accepting = false;
             active = [.. _connections];
         }
-        await Task.WhenAll(Array.ConvertAll(active, connection => connection.Retire()));
+        try { await Task.WhenAll(Array.ConvertAll(active, connection => connection.Retire())); }
+        catch (Exception error) when (error is not OperationCanceledException)
+        {
+            ApplicationLog.Write("RDP", $"SoulLink RDP 回收连接未完成 · 待回收 {active.Length} 个 · {error.GetType().Name}");
+            throw;
+        }
     }
 
     public IDisposable? RegisterConnection(Func<Task> retire)

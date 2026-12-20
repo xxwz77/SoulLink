@@ -242,6 +242,8 @@ namespace SoulLink.Services
             try
             {
                 await ConfigStore.SaveConfirmedAsync(cfg).ConfigureAwait(false);
+                if (!executed && PlcLogic.ConnectedPaths(flow).TryGetValue(nodeId, out var failedPath))
+                    await DesktopRecording.FinishPathAsync(flow, failedPath, failed: true).ConfigureAwait(false);
                 return true;
             }
             catch
@@ -410,7 +412,8 @@ namespace SoulLink.Services
                     allowDisabledManual: allowDisabledManual,
                     snapshotAtTrigger: notificationAccounts.Length == 0 ? null :
                         at => CaptureNotificationLogs(notificationAccounts, flow.AccountId, sessionId, at), graph: graph,
-                    delayClock: static () => DateTime.Now).ConfigureAwait(false);
+                    delayClock: static () => DateTime.Now,
+                    pathFinished: (path, failed) => DesktopRecording.FinishPathAsync(flow, path, failed)).ConfigureAwait(false);
                 string stateAfter = System.Text.Json.JsonSerializer.Serialize(flow);
                 if (stateBefore != stateAfter && cfg.Automations.Contains(flow)) ConfigStore.Save(cfg);
                 LastScanAt = DateTime.Now;
@@ -423,6 +426,12 @@ namespace SoulLink.Services
                 Scanned?.Invoke(flow);
                 if (manual && cfg.Automations.Contains(flow)) ConfigStore.Save(cfg);
                 return r;
+            }
+            catch
+            {
+                // A failed checkpoint can end the scan before the normal path callback.
+                await DesktopRecording.FinishPathAsync(flow, null, failed: true).ConfigureAwait(false);
+                throw;
             }
             finally
             {
@@ -819,8 +828,6 @@ namespace SoulLink.Services
             int targetSid = runsShortcut ? sid : TargetSessionId(n, flow.AccountId, sid, cfg);
             if (n.Type == FlowNodeType.ActCoopWaitRoomJoin)
                 return await CoopMainOnlineRuntime.JoinAsync(flow, n, account, Allowed, manual: manual).ConfigureAwait(false);
-            if (n.Type == FlowNodeType.ActCoopWaitRoomOffline)
-                return await CoopMainOnlineRuntime.OfflineAlternateAsync(flow, n, account, Allowed).ConfigureAwait(false);
             if (n.Type == FlowNodeType.ActCoopFinish)
                 return new FlowActionResult
                 {
@@ -831,7 +838,8 @@ namespace SoulLink.Services
             if (CoopMainOnlineRuntime.IsGenerated(flow) && CoopMainOnlinePlan.IsTask(n))
                 return await CoopMainOnlineRuntime.RunTaskAsync(flow, n, sid, cfg, Allowed).ConfigureAwait(false);
             Func<bool> authorize = Allowed;
-            if (n.Type is FlowNodeType.ActSessionLogin or FlowNodeType.ActSessionLogoff or FlowNodeType.ActSessionReconnect
+            if (FlowNodeCatalog.IsRecording(n.Type) ||
+                n.Type is FlowNodeType.ActCoopWaitRoomOffline or FlowNodeType.ActSessionLogin or FlowNodeType.ActSessionLogoff or FlowNodeType.ActSessionReconnect
                 or FlowNodeType.ActStartBgi or FlowNodeType.ActStopBgi or FlowNodeType.ActStartOneDragon or FlowNodeType.ActStartGroups
                 or FlowNodeType.ActCloseGenshin or FlowNodeType.ActLaunchProcess or FlowNodeType.ActKillProcess)
             {
@@ -845,6 +853,8 @@ namespace SoulLink.Services
             }
             if (!bringToForeground && IsConfiguredPrimaryTarget(account, cfg))
                 return new FlowActionResult { Ok = false, Message = "主会话的动作需要从本机桌面或自动化调度执行。" };
+            if (n.Type == FlowNodeType.ActCoopWaitRoomOffline)
+                return await CoopMainOnlineRuntime.OfflineWaitingAsync(flow, n, account, authorize).ConfigureAwait(false);
             IReadOnlyList<string>? rawLines = SendsRawLog(n)
                 ? NotificationLogLines(account, targetSid, cause) : null;
             var outcome = await RunActionAsync(n, account, targetSid, cfg, flow, rawLines, bringToForeground, ct, authorize)
@@ -1130,28 +1140,20 @@ namespace SoulLink.Services
                     }
 
                     case FlowNodeType.ActSaveRecording:
+                    case FlowNodeType.ActStartRecording:
+                    case FlowNodeType.ActStopRecording:
                     {
-                        string tag = UserTagOf(accountId, cfg);
-                        string trig = a.Get("trigger").Trim();
-
-                        // ★ 用户要求：前后时长不得大于 RDP 通用设置里的保留时长。
-                        //   前 N + 后 N = 2N，所以 N 最大 = 保留时长 / 2。
-                        int keep = Math.Max(5, App.Config.Settings.RecordKeepSeconds);
-                        int maxN = Math.Max(1, keep / 2);
-                        int n = Math.Clamp(a.GetInt("seconds", 10), 1, maxN);
-                        string clamped = n < a.GetInt("seconds", 10)
-                            ? "（已按保留时长 " + keep + " 秒限制为 " + n + " 秒）" : "";
-
-                        var relay1 = SoulLink.Services.RelayClient.FindBySession(sessionId);
-                        if (relay1 == null || !relay1.IsConnected)
-                            return (false, "注入通道未就绪，无法保存录像");
-
-                        if (BindLocalSession(accountId, sessionId, cfg, allowed, out _) is not { } ownsSession ||
-                            (relay1.AccountId is { Length: > 0 } bound && bound != accountId))
-                            return (false, "无法核实录像对应的账号或登录会话。");
-                        var r1 = await relay1.SaveRecordingAsync(tag, trig, n, n, ct, ownsSession).ConfigureAwait(false);
-                        return (r1?.Ok == true,
-                            (r1?.Ok == true ? (r1.Message ?? "已保存录像") : (r1?.Message ?? "保存失败")) + clamped);
+                        string setup = RecordingSetupError(a, flow.AccountId, cfg, out var target);
+                        if (setup.Length > 0) return (false, setup);
+                        if (target == null || target.Id != accountId || sessionId <= 0)
+                            return (false, "无法确认目标账号的在线会话，请检查账号与 RDP 连接。");
+                        if (FlowNodeCatalog.RecordingIssue(a, cfg.Settings.RecordKeepSeconds) is { } issue)
+                            return (false, issue.Message);
+                        var result = await DesktopRecording.ExecuteAsync(flow, a, target, sessionId, cfg, ct, allowed)
+                            .ConfigureAwait(false);
+                        string receipt = string.IsNullOrWhiteSpace(result.Directory) ? result.Message
+                            : result.Message + " · 保存目录 " + result.Directory;
+                        return (result.Ok, receipt);
                     }
 
                     case FlowNodeType.ActDelay:
@@ -1399,8 +1401,39 @@ namespace SoulLink.Services
                 LocalLaunchOwner(id, sessionId, cfg) == sid && WtsSessionQuery.ReadIdentity(sessionId)?.LogonTime == identity.LogonTime;
         }
 
+        internal static int RecordingMaxSeconds(AppConfig cfg) => Math.Clamp(cfg.Settings.RecordKeepSeconds, 5, 600) / 2;
+
+        internal static (int Before, int After) RecordingWindow(FlowNode node, AppConfig cfg)
+        {
+            var (before, after) = FlowNodeCatalog.ReplayWindow(node);
+            if (FlowNodeCatalog.LegacyReplay(node))
+            {
+                int half = Math.Clamp(before, 1, RecordingMaxSeconds(cfg));
+                return (half, half);
+            }
+            return (before == 0 ? Math.Clamp(cfg.Settings.RecordKeepSeconds, 5, 600) : before, after);
+        }
+
+        internal static string RecordingSetupError(FlowNode node, string flowAccount, AppConfig cfg, out Account? target)
+        {
+            target = FlowActionBinding.ResolveTarget(node, flowAccount, cfg, out string error);
+            if (target == null) return error;
+            if (!AccountScope.UsesLocalDelivery(target) || AccountScope.IsPrimaryUser(target, cfg))
+                return "录像仅支持本机的 RDP 子会话，请选择其他账号。";
+            return cfg.Settings.RecordAccountIds?.Contains(target.Id) == true ? "" : FlowNodeCatalog.RecordingSetup;
+        }
+
+        internal static string RecordingReceipt(RelayClient.RelayResponse? reply)
+        {
+            if (reply == null) return "未收到保存录像回执。";
+            string message = string.IsNullOrWhiteSpace(reply.Message)
+                ? (reply.Ok ? "已保存录像" : "保存录像失败") : reply.Message;
+            // 封装失败时代理也会返回保留原始流的目录，不能把它当作 MP4 成功回执。
+            return string.IsNullOrWhiteSpace(reply.Info) ? message : message + " · 保存目录 " + reply.Info;
+        }
+
         /// <summary>录制回放目录用的标签：用户名-昵称。</summary>
-        private static string UserTagOf(string id, AppConfig cfg)
+        internal static string UserTagOf(string id, AppConfig cfg)
         {
             var acc = cfg.Accounts.FirstOrDefault(a => a.Id == id);
             if (acc == null) return "";

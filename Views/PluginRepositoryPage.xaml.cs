@@ -25,7 +25,9 @@ namespace SoulLink.Views
         private CancellationTokenSource? _developerKitOperation;
         private (string Endpoint, string Username, bool SignedIn) _account;
         private const string CategoryRegion = ModuleLayoutSettings.RepositoryCategories;
-        private bool ShowingClients => _category == ModuleLayoutSettings.ClientCategory;
+        private bool ShowingClients => _category == ModuleLayoutSettings.ClientCategory && Query.Length == 0;
+        private string Query => RepositoryQuery.Text.Trim();
+        private PluginRow[] _categoryRows = [];
         private string _category = "soullink";
         private readonly Button[] _categoryTabs;
         private string? _moduleId;
@@ -50,6 +52,7 @@ namespace SoulLink.Views
         internal void OnPageActivated()
         {
             if (_active) return;
+            ResetFilters();
             _active = true;
             RefreshAutoUpdateButton();
             RefreshDeveloperKit();
@@ -87,6 +90,7 @@ namespace SoulLink.Views
             LoginNotice.Visibility = _account.SignedIn ? Visibility.Collapsed : Visibility.Visible;
             CatalogStatus.Visibility = EmptyState.Visibility = Visibility.Collapsed;
             PluginList.ItemsSource = null;
+            _categoryRows = [];
 
             if (!_active) return;
             if (_operation is { } operation)
@@ -102,11 +106,40 @@ namespace SoulLink.Views
 
         internal void SelectCategory(string category)
         {
-            if (_category != category) RepositoryCards.ScrollToTop();
+            ResetFilters();
             _category = category;
             CloseModule();
             _returnFocus = null;
             RefreshSnapshot();
+        }
+
+        private void ResetFilters()
+        {
+            RepositoryQuery.TextChanged -= RepositoryQuery_Changed;
+            RepositoryQuery.Clear();
+            RepositoryQuery.TextChanged += RepositoryQuery_Changed;
+            FilterAll.IsChecked = true;
+            RepositoryCards.ScrollToTop();
+        }
+
+        private void RepositoryQuery_Changed(object sender, TextChangedEventArgs e)
+        {
+            if (!_active) return;
+            FilterAll.IsChecked = true;
+            Filter_Click(sender, e);
+        }
+
+        private void Filter_Click(object sender, RoutedEventArgs e)
+        {
+            if (ModuleWorkspace.IsVisible) CloseModule();
+            RepositoryCards.ScrollToTop();
+            RefreshSnapshot();
+        }
+
+        private void ClearSearch_Click(object sender, RoutedEventArgs e)
+        {
+            RepositoryQuery.Clear();
+            RepositoryQuery.Focus();
         }
 
         private void ResetCategoryOrder_Click(object sender, RoutedEventArgs e)
@@ -125,7 +158,11 @@ namespace SoulLink.Views
             for (int i = 0; i < order.Length; i++)
             {
                 var tab = _categoryTabs.First(item => (string)item.Tag == order[i]);
-                tab.SetResourceReference(ForegroundProperty, order[i] == _category ? "DesktopAccent" : "TextPrimary");
+                bool selected = Query.Length == 0 && order[i] == _category;
+                tab.SetResourceReference(ForegroundProperty, selected ? "DesktopAccent" : "TextSecondary");
+                if (selected) tab.SetResourceReference(BackgroundProperty, "DesktopSelection");
+                else tab.ClearValue(BackgroundProperty);
+                tab.FontWeight = selected ? FontWeights.SemiBold : FontWeights.Normal;
                 if (CategoryTabs.Children[i] == tab) continue;
                 CategoryTabs.Children.Remove(tab);
                 CategoryTabs.Children.Insert(i, tab);
@@ -165,8 +202,8 @@ namespace SoulLink.Views
 
         private void SelectAllAutoUpdates_Click(object sender, RoutedEventArgs e)
         {
-            if (PluginList.ItemsSource is PluginRow[] rows)
-                SetUpdates(rows.Where(r => r.Installed), CategoryUpdates.IsChecked == true);
+            if (!ShowingClients && Query.Length == 0)
+                SetUpdates(_categoryRows.Where(r => r.Installed), CategoryUpdates.IsChecked == true);
         }
 
         private void SetUpdates(IEnumerable<PluginRow> rows, bool on)
@@ -193,7 +230,7 @@ namespace SoulLink.Views
         private void RefreshAutoUpdateButton()
         {
             AutoUpdateButton.IsChecked = App.Config.Settings.AutoUpdateDesktopModules;
-            var rows = (PluginList.ItemsSource as PluginRow[] ?? []).Where(r => r.Installed).ToArray();
+            var rows = _categoryRows.Where(r => r.Installed).ToArray();
             CategoryUpdates.IsEnabled = rows.Length > 0;
             int count = rows.Count(r => r.UpdateSelected);
             CategoryUpdates.IsChecked = count == 0 ? false : count == rows.Length ? true : null;
@@ -370,6 +407,7 @@ namespace SoulLink.Views
             if (!_active) return;
             CloseModule();
             _returnFocus = null;
+            ResetFilters();
             var module = DesktopPlugins.Snapshot().FirstOrDefault(item => item.Id == id);
             if (module != null) _category = CategoryFor(module);
             RefreshSnapshot();
@@ -464,7 +502,10 @@ namespace SoulLink.Views
         private void LoginSettings_Click(object sender, RoutedEventArgs e)
         {
             if (Window.GetWindow(this) is MainWindow window)
+            {
                 window.NavigateTo("settings");
+                window.SettingsView.ShowSettingsSection(window.SettingsView.NetworkTab);
+            }
         }
 
         private void Package_Click(object sender, RoutedEventArgs e)
@@ -523,6 +564,7 @@ namespace SoulLink.Views
                         cancellation.ThrowIfCancellationRequested();
                         CloseModule();
                         _category = CategoryFor(imported.Plugin);
+                        ResetFilters();
                         actionFailed = imported.Plugin.Error != null;
                         result = PackageResult(imported.Plugin, imported.Version, "导入");
                     }
@@ -601,23 +643,44 @@ namespace SoulLink.Views
 
             RefreshOpenModule();
             RefreshCategories();
+            string query = Query;
+            bool searching = query.Length > 0;
+            bool Matches(string? text) => text?.Contains(query, StringComparison.OrdinalIgnoreCase) == true;
+            bool showAll = FilterAll.IsChecked == true;
             var modules = ShowingClients ? Visibility.Collapsed : Visibility.Visible;
-            ModuleActions.Visibility = ModuleNotices.Visibility = CategoryUpdates.Visibility = PluginList.Visibility = modules;
-            CoopClientCard.Visibility = RemoteClientCard.Visibility = MobileClientCards.Visibility =
-                ShowingClients ? Visibility.Visible : Visibility.Collapsed;
-            DeveloperKitCard.Visibility = _category == "soullink" ? Visibility.Visible : Visibility.Collapsed;
+            ModuleActions.Visibility = AutoUpdateButton.Visibility = modules;
+            ModuleNotices.Visibility = FilterBar.Visibility = PluginList.Visibility = modules;
+            ClientNotice.Visibility = ShowingClients ? Visibility.Visible : Visibility.Collapsed;
+            SearchHint.Visibility = ClearSearch.Visibility = searching ? Visibility.Visible : Visibility.Collapsed;
+            bool kit = searching ? Matches("SoulLink 第三方模块开发 教程 接口说明 项目模板 示例模块") : _category == "soullink";
+            DeveloperKitCard.Visibility = kit && showAll ? Visibility.Visible : Visibility.Collapsed;
+
+            bool clients = ShowingClients || searching;
+            bool coop = clients && Matches("SoulLink 联机狗粮独立客户端 EXE 和说明");
+            bool remote = clients && Matches("SoulLink 独立远控客户端 EXE");
+            var mobile = _mobileClients.Where(c => clients && (Matches(c.Name) || Matches(c.Action))).ToArray();
+            int clientCount = mobile.Length + (coop ? 1 : 0) + (remote ? 1 : 0);
+            CoopClientCard.Visibility = showAll && coop ? Visibility.Visible : Visibility.Collapsed;
+            RemoteClientCard.Visibility = showAll && remote ? Visibility.Visible : Visibility.Collapsed;
+            MobileClientCards.Visibility = showAll && mobile.Length > 0 ? Visibility.Visible : Visibility.Collapsed;
+            if (MobileClientCards.ItemsSource is not MobileClient[] previousMobile || !previousMobile.SequenceEqual(mobile))
+                MobileClientCards.ItemsSource = mobile;
+            if (showAll && clientCount > 0) LoadClientVersions();
+            else StopClientVersions();
             if (ShowingClients)
             {
-                EmptyState.Visibility = Visibility.Collapsed;
+                EmptyState.Visibility = CategoryUpdates.Visibility = Visibility.Collapsed;
                 PluginList.ItemsSource = null;
-                LoadClientVersions();
+                _categoryRows = [];
                 return;
             }
-            StopClientVersions();
+
             var repositoryOrder = DesktopPlugins.ModuleEntrances().Where(entry => entry.Slot == ModuleUiSlots.Repository)
                 .ToDictionary(entry => entry.Id, entry => entry.Order, StringComparer.Ordinal);
             var plugins = DesktopPlugins.Snapshot()
-                .Where(plugin => plugin.Id != DesktopPlugins.RouteUploadId && CategoryFor(plugin) == _category)
+                .Where(plugin => plugin.Id != DesktopPlugins.RouteUploadId && (searching
+                    ? Matches(plugin.Name) || Matches(plugin.Author) || Matches(plugin.Description) || Matches(plugin.Id)
+                    : CategoryFor(plugin) == _category))
                 .OrderBy(plugin => CategoryOrder(plugin.Id))
                 .ThenBy(plugin => repositoryOrder.GetValueOrDefault(plugin.Id))
                 .ThenBy(plugin => repositoryOrder.ContainsKey(plugin.Id) ? plugin.Id : "", StringComparer.Ordinal)
@@ -627,7 +690,7 @@ namespace SoulLink.Views
             var previous = PluginList.ItemsSource as PluginRow[];
             var byId = previous?.ToDictionary(row => row.Id, StringComparer.Ordinal);
             var pinnedIds = ModuleLayoutSettings.PinnedIds().ToHashSet(StringComparer.Ordinal);
-            var rows = plugins.Select(plugin =>
+            _categoryRows = plugins.Select(plugin =>
             {
                 bool pinned = pinnedIds.Contains(plugin.Id);
                 if (byId?.GetValueOrDefault(plugin.Id) is { } row && row.Matches(plugin, signedIn))
@@ -638,13 +701,20 @@ namespace SoulLink.Views
                 }
                 return new PluginRow(plugin, signedIn, pinned);
             }).ToArray();
+            var installed = _categoryRows.Where(row => row.Installed).ToArray();
+            var updates = installed.Where(row => row.CanDownloadOrUpdate).ToArray();
+            var rows = FilterUpdates.IsChecked == true ? updates : FilterInstalled.IsChecked == true ? installed : _categoryRows;
+            FilterAll.Content = $"全部 {_categoryRows.Length + clientCount + (kit ? 1 : 0)}";
+            FilterInstalled.Content = $"已安装 {installed.Length}";
+            FilterUpdates.Content = $"可更新 {updates.Length}";
+            CategoryUpdates.Visibility = searching ? Visibility.Collapsed : Visibility.Visible;
+            RefreshAutoUpdateButton();
             if (previous == null || !previous.SequenceEqual(rows))
             {
                 var focused = PluginList.IsKeyboardFocusWithin &&
                               Keyboard.FocusedElement is Button { DataContext: PluginRow row } button
                     ? (row.Id, button.Name) : ((string, string)?)null;
                 PluginList.ItemsSource = rows;
-                RefreshAutoUpdateButton();
                 if (focused != null) RestoreListFocus(focused);
             }
             if (_detailsId != null)
@@ -657,9 +727,10 @@ namespace SoulLink.Views
             string? catalogError = signedIn ? DesktopPlugins.CatalogError : null;
             CatalogStatus.Text = catalogError;
             CatalogStatus.Visibility = string.IsNullOrWhiteSpace(catalogError) ? Visibility.Collapsed : Visibility.Visible;
-            EmptyState.Visibility = plugins.Length == 0 && _category != "soullink"
+            EmptyState.Visibility = rows.Length == 0 && !(showAll && (kit || clientCount > 0))
                 ? Visibility.Visible : Visibility.Collapsed;
-            EmptyStateText.Text = signedIn && string.IsNullOrWhiteSpace(catalogError)
+            EmptyStateText.Text = searching || !showAll ? "没有符合条件的项目。请更改搜索内容或筛选条件。"
+                : signedIn && string.IsNullOrWhiteSpace(catalogError)
                 ? "仓库暂时没有模块。"
                 : "本机暂无已安装的模块。";
         }
@@ -687,6 +758,14 @@ namespace SoulLink.Views
             public event PropertyChangedEventHandler? PropertyChanged;
             public string Id => plugin.Id;
             public string Name => plugin.Name;
+            public string Glyph => CategoryFor(plugin) switch
+            {
+                "communications" => "\uE8BD",
+                "official-data" => "\uE9D2",
+                "executor" => "\uE768",
+                "bgi" => "\uE7FC",
+                _ => "\uE74C"
+            };
             private DesktopModuleEntryInfo? _entry;
             // Placement for an inactive community module requires opening its signed bundle.
             // Only the details view binds to Entry.

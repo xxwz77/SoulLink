@@ -7,7 +7,7 @@ using SoulLink.Services;
 
 namespace SoulLink.Plugins.ExecutorMaps;
 
-public sealed class ExecutorMapsPlugin : IDesktopSidebarModule, IDesktopDataSource, IDesktopModuleUpdateGuard
+public sealed class ExecutorMapsPlugin : IDesktopDataSource, IDesktopModuleUpdateGuard
 {
     public string Id => "executor-maps";
     private readonly object gate = new();

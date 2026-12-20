@@ -70,6 +70,10 @@ internal sealed partial class CoopRoomSettingsApi
             "role_unavailable" => "该角色当前不可参与匹配，请检查角色状态。",
             "room_exists" => "已创建同类房间，请刷新房间。",
             "invalid_roster" => "请检查房间人数和成员 UID。",
+            "invalid_round" or "invalid_generation" => "轮次或重组进度已变化，请刷新房间后重新上线。",
+            "round_incomplete" => "本轮仍有集合点未完成，请核对队伍进度和执行器版本。",
+            "pot_ride_capacity" => "当前发车队伍已满，请稍后再试。",
+            "pot_entry_not_found" => "未找到本车记录，请刷新房间后重新上线。",
             _ => null
         };
         string message = reason ?? status switch
@@ -104,7 +108,7 @@ internal sealed partial class CoopRoomSettingsApi
         bool completed = false, release = true;
         string operation = "join";
         bool retried = false, recording = false;
-        int activeRound = 0, generation = 0;
+        int activeRound = 0, generation = 0, saved = 0;
         string? incident = null;
         var pickups = new System.Collections.Generic.Dictionary<string, int>();
         async Task<Reply> Record(string reason, CancellationToken token)
@@ -120,7 +124,40 @@ internal sealed partial class CoopRoomSettingsApi
             if (!current()) throw new OperationCanceledException();
             var reply = await SendPotAsync(session, body, token).ConfigureAwait(false);
             if (!current()) throw new OperationCanceledException();
+            if (reply.State == "aborted")
+            {
+                // The ride has already ended. Don't blame each remaining seat for
+                // the original failure or send another leave.
+                release = false;
+                var error = new InvalidDataException();
+                error.Data[UserMessage] = activeRound == 0
+                    ? "匹配席位已释放，请刷新房间后重新上线。"
+                    : $"第 {activeRound} 轮已中止，请在发车记录查看终止原因和席位。";
+                throw error;
+            }
             return reply;
+        }
+        async Task<bool> ReportFailure(Exception error)
+        {
+            if (!recording || activeRound == 0 || !release || error.Data["PotCode"] is "coop_maintenance")
+                return false;
+            string failure = ct.IsCancellationRequested ? "cancelled" : incident ??
+                (error is TimeoutException or TaskCanceledException ? "timeout" :
+                    error is HttpRequestException ? "network" : "execution");
+            if (failure is "login-repeat" or "login-failed")
+                error.Data[UserMessage] = failure == "login-repeat" ? "再次异地登录，已放弃本车。" : "重登未能恢复原账号，已放弃本车。";
+            using var limit = new CancellationTokenSource(3000);
+            // A failure report is scoped to a generation. A bare leave isn't.
+            // If the response is lost, let the lease expire instead of cancelling
+            // a replacement generation started by another player.
+            release = failure == "cancelled";
+            try
+            {
+                var reply = await Record(failure, limit.Token);
+                return reply.Generation > generation && !ct.IsCancellationRequested && current();
+            }
+            catch (Exception) { /* Keep the original failure. */ }
+            return false;
         }
         var poll = new { version, op = "poll", id };
         // Only a status read is safe to repeat. Keep the retry within the existing lease.
@@ -137,12 +174,15 @@ internal sealed partial class CoopRoomSettingsApi
         }
         try
         {
-            var result = await Send(new { version, op = "join", id, uid = job.Self, job.Avatar, job.Routes,
+            // An unconfigured avatar must not force a character change in the worker.
+            var result = await Send(new { version, op = "join", id, uid = job.Self,
+                avatar = job.Avatar.Length == 0 ? "未知角色" : job.Avatar, job.Routes,
                 room = room?.Id ?? "", invite }, ct);
             operation = "poll";
             while (result.State == "waiting" && result.Capacity == size && result.Count >= 1 && result.Count <= size)
             {
-                progress("已上线，等待盗罐队员就绪。");
+                progress($"已上线，等待盗罐队员就绪（{result.Count}/{size}）。" +
+                    (result.NeedKazuha ? "还需要一名枫原万叶。" : ""));
                 await Task.Delay(2000, ct);
                 result = await Poll(ct);
             }
@@ -157,6 +197,7 @@ internal sealed partial class CoopRoomSettingsApi
                 {
                     activeRound = round;
                     pickups.Clear();
+                    saved = 0;
                     generation = 0;
                 }
                 string host = hosts[round - 1];
@@ -165,7 +206,13 @@ internal sealed partial class CoopRoomSettingsApi
                 {
                     if (reply.State != "matched" || reply.Team != team || reply.Count != size || reply.Round != round ||
                         reply.Host != host || reply.Members == null || !members.SequenceEqual(reply.Members) ||
-                        reply.Hosts == null || !hosts.SequenceEqual(reply.Hosts)) throw new InvalidDataException();
+                        reply.Hosts == null || !hosts.SequenceEqual(reply.Hosts))
+                    {
+                        // Never send a failure report or a leave for an assignment
+                        // whose identity no longer matches our verified team.
+                        release = false;
+                        throw new InvalidDataException();
+                    }
                 }
                 Validate(result);
                 recording = result.Generation.HasValue;
@@ -179,7 +226,9 @@ internal sealed partial class CoopRoomSettingsApi
                 string prefix = $"第 {round}/{hosts.Length} 轮 · 房主 {host} · ";
                 progress(prefix + "正在准备本轮");
                 int step = 0, route = result.SkipRoutes;
-                int saved = pickups.Values.Sum();
+                PotSyncPlan? plan = null;
+                using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                bool recovering = false;
                 void Progress(string message)
                 {
                     if (recording && message.StartsWith("ride:", StringComparison.Ordinal))
@@ -192,6 +241,10 @@ internal sealed partial class CoopRoomSettingsApi
                         }
                         else if (message == "ride:login-start")
                         {
+                            if (retried) throw new InvalidDataException();
+                            Volatile.Write(ref recovering, true);
+                            // Allow the worker's two-minute login, UID check and report.
+                            life.CancelAfter(TimeSpan.FromMinutes(3));
                             retried = true;
                             incident = "login-failed";
                             progress(prefix + "检测到异地登录，尝试重新登录一次");
@@ -201,10 +254,8 @@ internal sealed partial class CoopRoomSettingsApi
                     }
                     progress(prefix + Describe(message));
                 }
-                using var life = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                void CheckProgress(Reply reply)
+                void CheckGeneration(Reply reply)
                 {
-                    Validate(reply);
                     if ((reply.Generation ?? 0) == generation) return;
                     if (reply.Generation > generation)
                     {
@@ -214,31 +265,75 @@ internal sealed partial class CoopRoomSettingsApi
                     }
                     throw new InvalidDataException();
                 }
+                void CheckProgress(Reply reply, bool heartbeat = false)
+                {
+                    Validate(reply);
+                    // Another seat can finish login first. Renew this seat while
+                    // the worker verifies the original UID. It cannot meet any
+                    // new barriers until it has reported its own recovery.
+                    if (heartbeat && Volatile.Read(ref recovering) && reply.Generation > generation)
+                    {
+                        if (reply.Generation > size || reply.Passed != 0 ||
+                            reply.SkipRoutes < result.SkipRoutes || reply.SkipRoutes >= job.Routes.Length)
+                            throw new InvalidDataException();
+                        return;
+                    }
+                    CheckGeneration(reply);
+                }
                 async Task Meet(string point, CancellationToken token)
                 {
                     if (recording && point == "ride:recovered" && incident == "login-failed")
                     {
-                        var resumed = await Record("login-retry", token);
+                        // The worker only emits this after verifying the UID. A lost
+                        // report response may now be reconciled by polling.
                         incident = null;
+                        Reply resumed;
+                        try { resumed = await Record("login-retry", token); }
+                        finally
+                        {
+                            life.CancelAfter(Timeout.InfiniteTimeSpan);
+                            Volatile.Write(ref recovering, false);
+                        }
                         if (resumed.Generation > generation) Volatile.Write(ref regroup, true);
                         else if (route != job.Routes.Length) throw new InvalidDataException();
                         return;
                     }
+                    if (Volatile.Read(ref recovering)) throw new InvalidDataException();
                     if (recording && saved != pickups.Values.Sum())
                     {
                         try
                         {
-                            await Record("", token);
+                            var snapshot = await Record("", token);
                             saved = pickups.Values.Sum();
+                            CheckGeneration(snapshot);
                         }
                         catch (HttpRequestException) { /* retry the cumulative snapshot at the next barrier */ }
+                        catch (TaskCanceledException) when (!token.IsCancellationRequested) { /* report timed out */ }
                     }
-                    if (step switch
-                        {
-                            0 => point != "ready",
-                            1 => point != "party",
-                            _ => route >= job.Routes.Length || !point.StartsWith(job.Routes[route] + "/", StringComparison.Ordinal)
-                        }) throw new InvalidDataException();
+                    if (step < 2)
+                    {
+                        if (point != (step == 0 ? "ready" : "party")) throw new InvalidDataException();
+                        await Arrive(point, token);
+                        return;
+                    }
+                    if (route >= job.Routes.Length) throw new InvalidDataException();
+                    plan ??= new PotSyncPlan(job.Routes[route]);
+                    string[] arrivals;
+                    try { arrivals = plan.Accept(point); }
+                    catch (InvalidDataException error)
+                    {
+                        error.Data[UserMessage] = prefix + job.Routes[route] + " 线集合点顺序异常，请核对路线与执行器版本。";
+                        throw;
+                    }
+                    foreach (string arrival in arrivals) await Arrive(arrival, token);
+                    if (point.EndsWith("/end", StringComparison.Ordinal))
+                    {
+                        ++route;
+                        plan = null;
+                    }
+                }
+                async Task Arrive(string point, CancellationToken token)
+                {
                     ++step;
                     var reply = await Send(new { version, op = "meet", id, round, point, step, generation }, token).ConfigureAwait(false);
                     CheckProgress(reply);
@@ -250,7 +345,6 @@ internal sealed partial class CoopRoomSettingsApi
                         CheckProgress(reply);
                     }
                     if (reply.Passed != step) throw new InvalidDataException();
-                    if (point.EndsWith("/end", StringComparison.Ordinal)) ++route;
                 }
                 async Task KeepAlive()
                 {
@@ -259,31 +353,60 @@ internal sealed partial class CoopRoomSettingsApi
                         while (true)
                         {
                             await Task.Delay(9000, life.Token).ConfigureAwait(false);
-                            CheckProgress(await Poll(life.Token).ConfigureAwait(false));
+                            CheckProgress(await Poll(life.Token).ConfigureAwait(false), heartbeat: true);
                         }
                     }
                     catch (OperationCanceledException) when (life.IsCancellationRequested) { }
                     catch { life.Cancel(); throw; }
                 }
-                var heartbeat = KeepAlive();
                 try
                 {
-                    operation = "execute";
-                    await execute(account, JsonSerializer.Serialize(assignment), Progress,
-                        dispatch, () => current() && ReferenceEquals(session, SoulLink.Services.RemoteLink.CoopOwnerSession), Meet, life.Token);
-                    if (!Volatile.Read(ref regroup) && route != job.Routes.Length) throw new InvalidDataException();
+                    var heartbeat = KeepAlive();
+                    try
+                    {
+                        operation = "execute";
+                        await execute(account, JsonSerializer.Serialize(assignment), Progress,
+                            dispatch, () => current() && ReferenceEquals(session, SoulLink.Services.RemoteLink.CoopOwnerSession), Meet, life.Token);
+                        if (!Volatile.Read(ref regroup) && route != job.Routes.Length) throw new InvalidDataException();
+                    }
+                    finally
+                    {
+                        life.Cancel();
+                        await heartbeat;
+                    }
                 }
-                catch (Exception) when (Volatile.Read(ref regroup) && !ct.IsCancellationRequested) { }
-                finally
+                catch (Exception error) when (!ct.IsCancellationRequested && current() && recording && release &&
+                    !Volatile.Read(ref recovering) && incident != "login-repeat")
                 {
-                    life.Cancel();
-                    await heartbeat;
+                    // A worker can fail while another member is rejoining, before
+                    // our next heartbeat observes the generation change.
+                    if (!Volatile.Read(ref regroup))
+                    {
+                        bool changed = false;
+                        using var probe = CancellationTokenSource.CreateLinkedTokenSource(ct);
+                        probe.CancelAfter(3000);
+                        try
+                        {
+                            var latest = await Send(poll, probe.Token);
+                            Validate(latest);
+                            changed = latest.Generation > generation;
+                        }
+                        catch (Exception e) when (!ct.IsCancellationRequested &&
+                            e is HttpRequestException or TimeoutException or TaskCanceledException)
+                        {
+                            // Keep the worker's error if this optional status read fails.
+                        }
+                        if (!changed && !await ReportFailure(error)) throw;
+                        Volatile.Write(ref regroup, true);
+                    }
                 }
                 if (Volatile.Read(ref regroup))
                 {
+                    incident = null;
                     result = await Poll(ct);
                     Validate(result);
-                    if (!(result.Generation > generation)) throw new InvalidDataException();
+                    if (!(result.Generation > generation) || result.SkipRoutes < route) throw new InvalidDataException();
+                    release = true;
                     progress(prefix + "队员重新登录，重新组队并继续未完成路线");
                     round--;
                     continue;
@@ -304,21 +427,19 @@ internal sealed partial class CoopRoomSettingsApi
         }
         catch (Exception error)
         {
-            if (recording && activeRound > 0 && error.Data["PotCode"] is not "coop_maintenance")
-            {
-                using var limit = new CancellationTokenSource(3000);
-                string failure = ct.IsCancellationRequested ? "cancelled" : incident ??
-                    (error is HttpRequestException ? "network" : error is TimeoutException ? "timeout" : "execution");
-                try { await Record(failure, limit.Token); }
-                catch (Exception) { /* The original failure and lease release take precedence. */ }
-                if (failure is "login-repeat" or "login-failed")
-                    error.Data[UserMessage] = failure == "login-repeat" ? "再次异地登录，已放弃本车。" : "重登未能恢复原账号，已放弃本车。";
-            }
+            await ReportFailure(error);
             error.Data["PotStep"] = operation;
             if (operation == "join" && error is HttpRequestException { StatusCode: { } status } && (int)status is >= 400 and < 500)
                 release = false;
             if (error is HttpRequestException && error.Data[UserMessage] == null)
                 error.Data[UserMessage] = "无法连接盗罐服务，请检查登录与网络。";
+            error.Data[UserMessage] ??= error switch
+            {
+                TimeoutException or TaskCanceledException => "等待队员或联机服务响应超时，请核对网络和同车进度。",
+                InvalidDataException => "盗罐队伍或轮次校验失败，请刷新房间后重新上线。",
+                OperationCanceledException => "账号授权或会话状态已变化，已停止本次任务。",
+                _ => "盗罐执行中断，请检查本会话的执行器日志。"
+            };
             progress(ct.IsCancellationRequested ? "已停止" : error.Data[UserMessage] as string ?? "匹配或执行中断，已停止。");
             throw;
         }

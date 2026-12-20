@@ -21,7 +21,7 @@ internal sealed class GatheringRunner(GatheringStore store, GatheringDispatch di
         if (!plan.IsDue(clock.GetUtcNow())) return GatheringRunResult.NotDue;
         byte[] route = await GatheringRoute.PrepareAsync(plan, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
-        await dispatch(account, Operation, Request(plan.Uid, route), progress, authorized, ct).ConfigureAwait(false);
+        await dispatch(account, Operation, Request(route), progress, authorized, ct).ConfigureAwait(false);
         ct.ThrowIfCancellationRequested();
         if (!authorized()) throw new OperationCanceledException(ct);
         try
@@ -34,9 +34,9 @@ internal sealed class GatheringRunner(GatheringStore store, GatheringDispatch di
         }
     }
 
-    internal static string Request(string uid, byte[] route) => JsonSerializer.Serialize(new
+    internal static string Request(byte[] route) => JsonSerializer.Serialize(new
     {
-        Root = "", Seat = 0, Settings = "", Self = uid, Host = "", Members = Array.Empty<string>(),
+        Root = "", Seat = 0, Settings = "", Self = "", Host = "", Members = Array.Empty<string>(),
         Avatar = "", Routes = new[] { "BGI" }, GamePath = (string?)null, Solo = true, TeamName = "", FileRoute = route,
     });
 }

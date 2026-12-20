@@ -1211,8 +1211,8 @@ namespace SoulLink.Services
                 (string RunId, string Json) openState = default;
                 var batch = RunRecordStore.CaptureIngest(() => {
                     using var _ = RunRecordCollector.EnterBackfillMode();
-                    RunRecordCollector.RestoreIngestState(e.RecordAccount, current, restoreState, lanFile?.UtcOffset);
-                    if (notifyFileChanged) RunRecordCollector.OnFileChanged(e.RecordAccount, current, lanFile?.UtcOffset);
+                    if (notifyFileChanged)
+                        RunRecordCollector.BeginIngestFile(e.RecordAccount, current, restoreState, lanFile?.UtcOffset);
                     if (chunk.Length > 0)
                         RunRecordCollector.Feed(e.RecordAccount, new BgiLogBatch(chunk, current, stream: bs.LogStream,
                                 sourceUtcOffset: lanFile?.UtcOffset),
@@ -1528,8 +1528,8 @@ namespace SoulLink.Services
             if (chunk.Length > 0 || e.NotifyFileChanged || previous != e.ReadCursor.CommittedOffset)
             {
                 var batch = RunRecordStore.CaptureIngest(() => {
-                    RunRecordCollector.RestoreIngestState(e.RecordAccount, e.LogFile, e.RestoreIngestState, e.SourceUtcOffset);
-                    if (e.NotifyFileChanged) RunRecordCollector.OnFileChanged(e.RecordAccount, e.LogFile, e.SourceUtcOffset);
+                    if (e.NotifyFileChanged)
+                        RunRecordCollector.BeginIngestFile(e.RecordAccount, e.LogFile, e.RestoreIngestState, e.SourceUtcOffset);
                     if (chunk.Length > 0) ProcessChunk(e, chunk, len, write.Ticks);
                 }, e.RecordAccount);
                 e.NotifyFileChanged = false;

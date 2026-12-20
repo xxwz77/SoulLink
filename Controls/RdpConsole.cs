@@ -2661,7 +2661,7 @@ namespace SoulLink.Controls
             var reconnectLogin = reconnectToken.CanBeCanceled ? expectedSession : null;
             int generation = ConnectionGeneration;
             if (UsesFreeRdp)
-                return MatchesConnectedTarget(account) && account.RdpBackend == RdpClientBackend.FreeRdp
+                return reconnectLogin == null && MatchesConnectedTarget(account) && account.RdpBackend == RdpClientBackend.FreeRdp
                     ? (true, "FreeRDP 已连接。") : (false, "请先重新连接画面。");
             await _freeRdpClose;
             if (!await WaitForNativeDisconnectAsync(authorize))
@@ -2701,6 +2701,8 @@ namespace SoulLink.Controls
             // 已经连着就别再连：同一会话的第二个客户端会把第一个踢下线
             if (HasNativeConnection)
             {
+                if (reconnectLogin != null)
+                    return (false, "Windows RDP 控件已恢复连接，未重新拨号。请确认原画面。");
                 if (_lanConnection != lanAgent || _localSessionConnection != localSession || _connectedTarget != requestedTarget)
                     return (false, "当前画面仍使用旧的连接配置，请先手动重新连接。");
                 Debug("已有连接，跳过重复 ConnectAsync");

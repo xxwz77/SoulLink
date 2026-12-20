@@ -74,7 +74,7 @@ internal sealed class LanAgentConnection : IDisposable
         using var response = await _client.GetAsync("v1/check", ct).ConfigureAwait(false);
         var result = await ReadAsync<CheckResponse>(response, ct).ConfigureAwait(false);
         if (result.Status != "paired" || result.AccountId != accountId)
-            throw new InvalidDataException("A 端返回的配对账号或状态不符。");
+            throw new InvalidDataException("控制端返回的配对账号或状态不符。");
     }
 
     internal async Task<long> GetCursorAsync(string name, string source, CancellationToken ct)
@@ -108,7 +108,7 @@ internal sealed class LanAgentConnection : IDisposable
     {
         response.EnsureSuccessStatusCode();
         return await response.Content.ReadFromJsonAsync<T>(LanAgentConfiguration.Json, ct).ConfigureAwait(false)
-            ?? throw new InvalidDataException("A 端返回了空的响应。");
+            ?? throw new InvalidDataException("控制端返回了空的响应。");
     }
 
     public void Dispose() => _client.Dispose();

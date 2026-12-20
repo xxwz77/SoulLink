@@ -1,0 +1,158 @@
+<UserControl x:Class="SoulLink.Views.RunLogPage"
+             xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+             xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             FontFamily="{StaticResource UiFont}" Foreground="{DynamicResource TextPrimary}">
+    <DockPanel>
+        <Border DockPanel.Dock="Top" Style="{StaticResource DesktopCard}" Padding="0" Margin="0,0,0,14">
+            <StackPanel>
+                <WrapPanel Margin="16,16,16,0" TextElement.FontSize="12">
+                    <WrapPanel.Resources>
+                        <Style TargetType="TextBlock">
+                            <Setter Property="VerticalAlignment" Value="Center" />
+                            <Setter Property="Foreground" Value="{DynamicResource TextSecondary}" />
+                        </Style>
+                    </WrapPanel.Resources>
+                    <TextBlock Text="账号" />
+                    <ComboBox x:Name="Owner" Width="108" MinHeight="36" DisplayMemberPath="Label" Margin="8,0,14,4"
+                              AutomationProperties.Name="账号" SelectionChanged="Owner_Changed" />
+                    <TextBlock Text="日期" />
+                    <DatePicker x:Name="Day" Style="{StaticResource GlassDayPicker}" MinHeight="36" Margin="8,0,14,4"
+                                AutomationProperties.Name="日期" SelectedDateChanged="Owner_Changed" />
+                    <TextBlock Text="运行" />
+                    <ComboBox x:Name="Run" Width="170" MinHeight="36" DisplayMemberPath="Label" Margin="8,0,14,4"
+                              AutomationProperties.Name="运行" SelectionChanged="Run_Changed" />
+                </WrapPanel>
+                <Grid Margin="16,8,16,12">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="*" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
+                    <TextBox x:Name="Query" MinHeight="36" Padding="9,5" ToolTip="搜索事件或原文"
+                             VerticalContentAlignment="Center" AutomationProperties.Name="搜索事件或原文" KeyDown="Query_KeyDown" />
+                    <TextBlock IsHitTestVisible="False" Text="搜索事件或原文" FontSize="12" Foreground="{DynamicResource TextSecondary}"
+                               Margin="11,0" VerticalAlignment="Center">
+                        <TextBlock.Style>
+                            <Style TargetType="TextBlock">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Text, ElementName=Query}" Value="">
+                                        <Setter Property="Visibility" Value="Visible" />
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </TextBlock.Style>
+                    </TextBlock>
+                    <Button Grid.Column="1" Style="{StaticResource DesktopButton}" Padding="9,5" MinHeight="36" Margin="8,0" Click="Search_Click">
+                        <StackPanel Orientation="Horizontal">
+                            <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE721;" Margin="0,0,8,0" VerticalAlignment="Center" />
+                            <TextBlock Text="搜索" FontSize="12" />
+                        </StackPanel>
+                    </Button>
+                    <Button Grid.Column="2" Content="重置" Style="{StaticResource DesktopLink}" Click="Reset_Click" />
+                    <Button Grid.Column="3" x:Name="OpenBrowser" Content="网页运行分析  ↗" Margin="14,0,0,0"
+                            Style="{StaticResource DesktopButton}" VerticalAlignment="Center" Click="OpenBrowser_Click" />
+                </Grid>
+                <Border BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1,0,0" Padding="18,10">
+                <WrapPanel TextElement.FontSize="12" MinHeight="31">
+                    <WrapPanel x:Name="Levels" VerticalAlignment="Center" />
+                    <Button Content="仅警告及以上" Style="{StaticResource DesktopLink}" FontSize="12" Click="Warnings_Click" />
+                    <Button Content="全部等级" Style="{StaticResource DesktopLink}" FontSize="12" Click="AllLevels_Click" />
+                </WrapPanel>
+                </Border>
+            </StackPanel>
+        </Border>
+        <Border Style="{StaticResource DesktopCard}" Padding="0,0,0,8">
+            <DockPanel>
+                <DockPanel DockPanel.Dock="Top" Margin="18,10" MinHeight="36">
+                    <CheckBox x:Name="Follow" DockPanel.Dock="Right" Content="跟随最新" IsChecked="True"
+                              Margin="14,0,0,0" Click="Follow_Click" VerticalAlignment="Center" />
+                    <Border DockPanel.Dock="Right" Padding="3" Background="{DynamicResource DesktopRow}"
+                            CornerRadius="{DynamicResource GlassControlRadius}">
+                        <StackPanel Orientation="Horizontal">
+                            <RadioButton x:Name="Events" Content="事件" IsChecked="True" Padding="12,5" Checked="Mode_Changed" />
+                            <RadioButton x:Name="Raw" Content="原文" Padding="12,5" Checked="Mode_Changed" />
+                        </StackPanel>
+                    </Border>
+                    <StackPanel Orientation="Horizontal">
+                        <TextBlock x:Name="Heading" Text="日志事件" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
+                        <Border Background="{DynamicResource DesktopRow}" CornerRadius="6" Padding="8,2" Margin="9,0" VerticalAlignment="Center">
+                            <TextBlock x:Name="Count" FontSize="12" Foreground="{DynamicResource TextSecondary}" />
+                        </Border>
+                    </StackPanel>
+                </DockPanel>
+                <DockPanel DockPanel.Dock="Bottom" Margin="16,10,16,2" MinHeight="32">
+                    <Button x:Name="More" DockPanel.Dock="Left" Margin="0,0,12,0" Content="加载更多" Style="{StaticResource DesktopLink}" Click="More_Click" Visibility="Collapsed" />
+                    <TextBlock x:Name="Notice" VerticalAlignment="Center" FontSize="12" Foreground="{DynamicResource TextSecondary}"
+                               TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite" />
+                </DockPanel>
+                <Border DockPanel.Dock="Bottom" x:Name="Details" Visibility="Collapsed" Padding="16,10" Background="{DynamicResource DesktopRow}">
+                    <DockPanel>
+                        <Button DockPanel.Dock="Right" Content="查看运行" Style="{StaticResource DesktopLink}" Click="Inspect_Click" VerticalAlignment="Top" />
+                        <TextBox x:Name="DetailText" MaxHeight="100" VerticalScrollBarVisibility="Auto" TextWrapping="Wrap"
+                                 IsReadOnly="True" BorderThickness="0" Background="Transparent" AutomationProperties.Name="日志详情" />
+                    </DockPanel>
+                </Border>
+                <ListBox x:Name="Rows" BorderThickness="0" Background="Transparent" Padding="0" SelectionChanged="Rows_Changed"
+                         ScrollViewer.HorizontalScrollBarVisibility="Disabled" VirtualizingPanel.VirtualizationMode="Recycling"
+                         AutomationProperties.Name="运行日志列表">
+                    <ListBox.ItemContainerStyle>
+                        <Style TargetType="ListBoxItem">
+                            <Setter Property="HorizontalContentAlignment" Value="Stretch" />
+                            <Setter Property="Template">
+                                <Setter.Value>
+                                    <ControlTemplate TargetType="ListBoxItem">
+                                        <Border x:Name="Panel" Padding="17,10" MinHeight="42" BorderThickness="0,1,0,0"
+                                                BorderBrush="{DynamicResource StrokeSoft}" Background="Transparent">
+                                            <ContentPresenter />
+                                        </Border>
+                                        <ControlTemplate.Triggers>
+                                            <Trigger Property="IsMouseOver" Value="True">
+                                                <Setter TargetName="Panel" Property="Background" Value="{DynamicResource DesktopRow}" />
+                                            </Trigger>
+                                            <Trigger Property="IsSelected" Value="True">
+                                                <Setter TargetName="Panel" Property="Background" Value="{DynamicResource DesktopSelection}" />
+                                            </Trigger>
+                                        </ControlTemplate.Triggers>
+                                    </ControlTemplate>
+                                </Setter.Value>
+                            </Setter>
+                        </Style>
+                    </ListBox.ItemContainerStyle>
+                    <ListBox.ItemTemplate>
+                        <DataTemplate>
+                            <Grid VerticalAlignment="Center" TextElement.FontSize="13" ToolTip="{Binding Description}" TextElement.Foreground="{DynamicResource TextPrimary}">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="68" />
+                                    <ColumnDefinition Width="82" />
+                                    <ColumnDefinition Width="70" />
+                                    <ColumnDefinition Width="*" />
+                                    <ColumnDefinition Width="18" />
+                                </Grid.ColumnDefinitions>
+                                <TextBlock Text="{Binding Time}" FontSize="12" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
+                                <TextBlock Grid.Column="1" Text="{Binding Entry.Caption}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis" Margin="0,0,8,0" />
+                                <TextBlock Grid.Column="2" Text="{Binding Kind}">
+                                    <TextBlock.Style>
+                                        <Style TargetType="TextBlock">
+                                            <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
+                                            <Style.Triggers>
+                                                <DataTrigger Binding="{Binding Tone}" Value="Critical"><Setter Property="Foreground" Value="{DynamicResource RoseBrush}" /></DataTrigger>
+                                                <DataTrigger Binding="{Binding Tone}" Value="Failed"><Setter Property="Foreground" Value="{DynamicResource RoseBrush}" /></DataTrigger>
+                                                <DataTrigger Binding="{Binding Tone}" Value="Warning"><Setter Property="Foreground" Value="{DynamicResource AmberBrush}" /></DataTrigger>
+                                                <DataTrigger Binding="{Binding Tone}" Value="Completed"><Setter Property="Foreground" Value="{DynamicResource MintBrush}" /></DataTrigger>
+                                                <DataTrigger Binding="{Binding Tone}" Value="Raw"><Setter Property="Foreground" Value="{DynamicResource TextSecondary}" /></DataTrigger>
+                                            </Style.Triggers>
+                                        </Style>
+                                    </TextBlock.Style>
+                                </TextBlock>
+                                <TextBlock Grid.Column="3" Text="{Binding Message}" TextTrimming="CharacterEllipsis" />
+                                <TextBlock Grid.Column="4" Text="›" Foreground="{DynamicResource TextSecondary}" HorizontalAlignment="Right" />
+                            </Grid>
+                        </DataTemplate>
+                    </ListBox.ItemTemplate>
+                </ListBox>
+            </DockPanel>
+        </Border>
+    </DockPanel>
+</UserControl>

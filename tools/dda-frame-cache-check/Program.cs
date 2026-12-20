@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Runtime.InteropServices;
 using SoulLink.Services;
 using Vortice;
 using Vortice.Direct3D;
@@ -9,9 +10,14 @@ using Vortice.DXGI;
 const BindingFlags InstanceMembers = BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public;
 const BindingFlags StaticMembers = BindingFlags.Static | BindingFlags.NonPublic | BindingFlags.Public;
 var agentAssembly = typeof(MfFrameEncoder).Assembly;
+// A slow test or a broken fallback must never read the interactive display.
+NativeLibrary.SetDllImportResolver(agentAssembly, (name, _, _) =>
+    name.Equals("user32.dll", StringComparison.OrdinalIgnoreCase) || name.Equals("gdi32.dll", StringComparison.OrdinalIgnoreCase)
+        ? throw new InvalidOperationException("Synthetic fixture cannot open the desktop")
+        : IntPtr.Zero);
 var captureType = agentAssembly.GetType("SoulLink.Relay.DxgiDdaCapture", throwOnError: true)!;
 var recorderType = agentAssembly.GetType("SoulLink.Relay.SessionRecorder", throwOnError: true)!;
-using var capture = (IDisposable)Activator.CreateInstance(captureType, nonPublic: true)!;
+using var capture = (IDisposable)Activator.CreateInstance(captureType, InstanceMembers, null, [true], null)!;
 
 void SetField(string name, object? value) => captureType.GetField(name, InstanceMembers)!.SetValue(capture, value);
 object? Invoke(string method, params object?[] args) => captureType.GetMethod(method, InstanceMembers)!.Invoke(capture, args);
@@ -100,6 +106,17 @@ SetField("_lastBgra", oldCpuFrame);
 SetField("_lastWidth", 2);
 SetField("_lastHeight", 2);
 Check(ReferenceEquals(ReadLatest().Pixels, oldCpuFrame), "CPU fallback starts with the cached CPU frame");
+
+bool BlocksFallback() => (bool)captureType.GetProperty("BlocksCaptureFallback", InstanceMembers)!.GetValue(capture)!;
+Check(!BlocksFallback(), "ordinary first-frame timeouts retain the normal fallback chain");
+foreach (int code in new[] { unchecked((int)0x80070005), unchecked((int)0x887A002B), unchecked((int)0x887A0028) })
+{
+    Invoke("ObserveAcquisitionError", code);
+    Invoke("ObserveProtection", new OutduplFrameInfo { LastMouseUpdateTime = 1 });
+    Check(BlocksFallback() && ReadLatest() == (null, 0, 0), "access denial blocks fallback and stale pixels until a present");
+    Invoke("ObserveProtection", new OutduplFrameInfo { LastPresentTime = 1 });
+    Check(!BlocksFallback() && ReadLatest().Pixels == null, "a fresh unmasked present restores access without reviving old pixels");
+}
 
 var gpuFrame = CopyFrame(device, context, 2, 2, 24, 1);
 Check(captureType.GetField("_lastBgra", InstanceMembers)!.GetValue(capture) == null && Sequence() == 1,
@@ -192,6 +209,8 @@ Invoke("ObserveProtection", new OutduplFrameInfo { AccumulatedFrames = 1 });
 Check(CanUseBitBlt(visibleDesktop) && !CanUseBitBlt(visibleDesktop, width: SampleWidth + 1),
     "an unmasked desktop present allows a same-size BitBlt frame");
 Invoke("ObserveProtection", new OutduplFrameInfo { ProtectedContentMaskedOut = true });
+Invoke("ObserveAcquisitionError", unchecked((int)0x80004005));
+Check(BlocksFallback() && ReadLatest().Pixels == null, "a transient device error cannot lift protection or reuse older pixels");
 Check(!CanUseBitBlt(visibleDesktop), "a protected update immediately blocks BitBlt");
 Invoke("ObserveProtection", new OutduplFrameInfo { LastMouseUpdateTime = 1 });
 Check(!CanUseBitBlt(visibleDesktop), "pointer-only updates cannot clear a protected desktop");

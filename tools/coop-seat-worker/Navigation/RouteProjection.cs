@@ -84,9 +84,7 @@ internal sealed partial class SeatNavigation
     private sealed class RouteProjection
     {
         private readonly List<(int Index, WorldPoint Point, GameWindow.NavigationOverlay.Mark Mark)> _line = [];
-        private readonly Queue<WorldPoint> _trail = new();
         private int _cursor;
-        private long _lastPaint;
         private int _progressIndex = -1;
         private WorldPoint? _passed;
 
@@ -298,10 +296,8 @@ internal sealed partial class SeatNavigation
             return new(center.X + (int)Math.Round(x*cos + y*sin),center.Y + (int)Math.Round(y*cos - x*sin));
         }
 
-        public void Observe(GameWindow.NavigationOverlay? overlay, WorldPoint here, double scale, double rotation)
+        public void Observe(WorldPoint here)
         {
-            if (_trail.Count == 0 || _trail.Last().DistanceTo(here) >= .55) _trail.Enqueue(here);
-            if (_trail.Count > 48) _trail.Dequeue();
             while (_cursor+1 < _line.Count && _line[_cursor].Index == _line[_cursor+1].Index &&
                    _line[_cursor].Mark is not (Mark.Finish or Mark.Pickup))
             {
@@ -310,7 +306,6 @@ internal sealed partial class SeatNavigation
                 ++_cursor;
             }
             ConfirmProgress(here);
-            Paint(overlay, here, scale, rotation);
         }
 
         internal Point[] ProjectRoute(WorldPoint here, double scale, double rotation)
@@ -328,66 +323,42 @@ internal sealed partial class SeatNavigation
             return plan;
         }
 
-        // Projection is display-only. A terrain estimate must never move
-        // the route cursor or append to the measured trail.
-        internal void Paint(GameWindow.NavigationOverlay? overlay, WorldPoint here, double scale, double rotation,
-            bool estimate = false)
+        // Sample only the visible section. Never advance the controller with
+        // a predicted position or draw across an action, turn or return leg.
+        internal WorldPoint[] Near(WorldPoint here)
         {
-            if (overlay == null || Environment.TickCount64 - _lastPaint < 145) return;
-            Point Pixel(WorldPoint p) => Project(here,p,scale,rotation);
-            _lastPaint = Environment.TickCount64;
-            // Split only the display at the last confirmed progress.
-            // No map vertex moves. Future overlapping legs remain visible.
-            var plan = ProjectRoute(here, scale, rotation);
-            WorldPoint start = Passed ?? ActiveSegment?.Start ?? _origin;
-            int completed = _cursor + 1 + 31 * _curves.Keys.Count(i => i < _cursor);
-            var done = plan.Take(completed).ToList();
-            if (Passed is { } progress && _curves.TryGetValue(_cursor, out var active))
+            if (ActiveSegment is not { } segment) return [];
+            var (foot, along) = segment.Locate(here);
+            if (foot.DistanceTo(here) > Math.Max(3, segment.Tolerance)) return [];
+            List<WorldPoint> result = [foot];
+            double remaining = 12;
+            for (int i = _cursor; i < _line.Count && remaining > .01 && result.Count < 48; ++i)
             {
-                double length = active.Project(progress).Distance;
-                for (int k = 1; k < 32; k++) done.Add(Pixel(active.At(k * length / 32)));
-            }
-            if (Passed is { } passed) done.Add(Pixel(passed));
-            var line = new List<Point> { Pixel(start) };
-            var targets = new List<(Point,Mark)>();
-            var colors = new List<string>();
-            for (int j = _cursor; j < _line.Count; ++j)
-            {
-                var end = _line[j].Point;
-                double d = start.DistanceTo(end);
-                if (_curves.TryGetValue(j, out var curve))
+                WorldPoint end = _line[i].Point;
+                if (_curves.TryGetValue(i, out var curve))
                 {
-                    double from = j == _cursor ? curve.Project(start).Distance : 0;
-                    for (int k = 1; k < 32; k++)
-                    {
-                        line.Add(Pixel(curve.At(from + k * (curve.Length - from) / 32)));
-                        colors.Add("run");
-                    }
-                    colors.Add("run");
+                    double start = i == _cursor ? along : 0;
+                    double through = Math.Min(curve.Length, start + remaining);
+                    for (double at = start + .5; at < through; at += .5) result.Add(curve.At(at));
+                    result.Add(curve.At(through));
+                    remaining -= through - start;
                 }
-                else if (d > .01 && _paces.TryGetValue(end,out var v))
+                else
                 {
-                    double remaining = d;
-                    void Split(double radius)
+                    var last = result[^1];
+                    double length = last.DistanceTo(end);
+                    if (length > remaining)
                     {
-                        if (radius <= 0 || radius >= remaining) return;
-                        colors.Add(v.AtDistance(remaining));
-                        line.Add(Pixel(new(end.X+(start.X-end.X)*radius/d,end.Y+(start.Y-end.Y)*radius/d)));
-                        remaining = radius;
+                        double fraction = remaining / length;
+                        result.Add(new(last.X + fraction * (end.X-last.X), last.Y + fraction * (end.Y-last.Y)));
+                        break;
                     }
-                    Split(v.RunAt);
-                    Split(v.PreciseAt);
-                    colors.Add(v.AtDistance(remaining));
+                    if (length > .01) result.Add(end);
+                    remaining -= length;
                 }
-                else colors.Add("run");
-                line.Add(Pixel(end));
-                if (_line[j].Mark != Mark.None) targets.Add((line[^1],_line[j].Mark));
-                start = end;
-                // A return leg can lie directly on top of the incoming line.
-                if (_line[j].Mark == Mark.Pickup && j > _cursor) break;
+                if (_line[i].Mark != Mark.None) break;
             }
-            overlay.Draw(line.ToArray(), _trail.Select(Pixel).ToArray(), targets.ToArray(), colors.ToArray(),
-                plan, done.ToArray(), estimate);
+            return result.ToArray();
         }
 
         // Do not chase isolated noisy fixes. Use the confirmed arrow and

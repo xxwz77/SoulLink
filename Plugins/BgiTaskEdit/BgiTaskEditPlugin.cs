@@ -76,7 +76,7 @@ internal sealed class EditorView : Grid
             int port = _lease.GetBackendPort(taskEdit: true, token);
             if (port == 0 || !await WebHost.WaitForManagedTaskEditAsync(port, token))
             {
-                if (!token.IsCancellationRequested) Failed(failure);
+                if (!token.IsCancellationRequested) Failed(failure, "relay-unavailable");
                 return;
             }
             if (token.IsCancellationRequested) return;
@@ -129,24 +129,32 @@ internal sealed class EditorView : Grid
             core.NavigationCompleted += (_, e) =>
             {
                 if (token.IsCancellationRequested || e.WebErrorStatus == CoreWebView2WebErrorStatus.OperationCanceled) return;
-                if (e.IsSuccess && e.HttpStatusCode == 200) _notice.Visibility = Visibility.Collapsed;
-                else _ = Dispatcher.InvokeAsync(() =>
+                if (e.IsSuccess && e.HttpStatusCode == 200)
                 {
-                    if (!token.IsCancellationRequested) Failed("任务编辑页面加载失败，请确认模块已启用并重试。");
-                });
+                    _notice.Visibility = Visibility.Collapsed;
+                    ApplicationLog.Write(DesktopPlugins.BgiTaskEditId, "operation=open result=ready");
+                }
+                else
+                {
+                    string reason = $"navigation-{e.WebErrorStatus} status={e.HttpStatusCode}";
+                    _ = Dispatcher.InvokeAsync(() =>
+                    {
+                        if (!token.IsCancellationRequested) Failed("任务编辑页面加载失败，请确认模块已启用并重试。", reason);
+                    });
+                }
             };
             core.Navigate($"http://127.0.0.1:{port}/taskedit/?frame=1");
         }
         catch (Exception) when (token.IsCancellationRequested) { }
         catch (Exception ex)
         {
-            App.AppendErrorLog("BgiTaskEdit.Open", ex);
-            Failed(failure);
+            Failed(failure, ex.GetType().Name);
         }
     }
 
-    private void Failed(string message)
+    private void Failed(string message, string reason)
     {
+        ApplicationLog.Write(DesktopPlugins.BgiTaskEditId, $"operation=open result=failed reason={reason}");
         Close();
         _message.Text = message;
         _notice.Visibility = _retry.Visibility = Visibility.Visible;

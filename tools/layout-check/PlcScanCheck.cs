@@ -92,10 +92,84 @@ public static class PlcScanCheck
             "等待后按最新状态启动一次一条龙，本轮结束释放锁存");
     }
 
+    private static async Task PathNotifications()
+    {
+        var at = new DateTime(2026, 11, 18, 12, 0, 0);
+        var events = new List<(HashSet<string> Path, bool Failed)>();
+        async Task Finished(HashSet<string> path, bool failed)
+        {
+            await Task.Yield();
+            events.Add((path, failed));
+        }
+        Task<FlowRunner.RunResult> Run(AutomationFlow flow, int second, Func<FlowNode, bool> read,
+            Func<FlowNode, Task<FlowActionResult>>? write = null) =>
+            PlcScanEngine.ScanWithCausesAsync(flow, n => Task.FromResult<PlcSignal>(read(n)),
+                (n, _) => write == null ? Ok(n) : write(n), false, now: at.AddSeconds(second), pathFinished: Finished);
+
+        var flow = Graph();
+        var start = C("start");
+        var record = A("record");
+        var delay = A("delay", FlowNodeType.ActDelay);
+        delay.Set("seconds", "5");
+        var finish = End();
+        flow.Nodes.AddRange([start, record, delay, finish]);
+        Link(flow, start, record); Link(flow, record, delay); Link(flow, delay, finish);
+        await Run(flow, 0, n => n == start);
+        await Run(flow, 1, _ => false);
+        Check(events.Count == 0, "串联动作成功、等待挂起和空扫描均不通知收尾");
+        await Run(flow, 2, n => n.Id == "c");
+        Check(events.Count == 1 && !events[0].Failed && events[0].Path.SetEquals(["c", "a"]),
+            "独立普通末端只通知自己的连通分支");
+        await Run(flow, 5, _ => false);
+        await Run(flow, 6, n => n == start);
+        Check(events.Count == 2 && !events[1].Failed && events[1].Path.SetEquals(["start", "record", "delay", "end"]),
+            "等待到期到达当天完成后通知一次，后续扫描不重复");
+
+        events.Clear();
+        var failure = Graph();
+        var sibling = A("sibling");
+        failure.Nodes.Add(sibling);
+        Link(failure, failure.FindNode("c")!, sibling);
+        await Run(failure, 0, _ => true, n => Task.FromResult(new FlowActionResult { Ok = n == sibling }));
+        await Run(failure, 1, _ => false);
+        Check(events.Count == 1 && events[0].Failed && events[0].Path.SetEquals(["c", "a", "sibling"]),
+            "同一分支成功和失败并存只通知一次失败");
+
+        events.Clear();
+        foreach (bool daily in new[] { false, true })
+        {
+            var pending = Graph(daily);
+            var unknown = A("unknown");
+            pending.Nodes.Add(unknown);
+            Link(pending, pending.FindNode("c")!, unknown);
+            var result = await Run(pending, 0, _ => true, n => n == unknown
+                ? Task.FromResult(new FlowActionResult { OutcomeUnknown = true }) : Ok(n));
+            await Run(pending, 1, _ => true);
+            Check(result.OutcomeUnknown && events.Count == 0, (daily ? "当天完成" : "普通末端") + "有待确认回执不通知收尾");
+        }
+
+        foreach (bool daily in new[] { false, true })
+        {
+            events.Clear();
+            var reset = Graph();
+            var wait = A("wait", FlowNodeType.ActDelay);
+            reset.Nodes.Add(wait);
+            Link(reset, reset.FindNode("a")!, wait);
+            if (daily) { var end = End(); reset.Nodes.Add(end); Link(reset, wait, end); }
+            await Run(reset, 0, _ => true);
+            reset.RunResetRequested = true;
+            bool notifiedBeforeRestart = false;
+            await Run(reset, 1, _ => true, n => { notifiedBeforeRestart = events.Count == 1; return Ok(n); });
+            Check(notifiedBeforeRestart && events.Count == 1 && !events[0].Failed && events[0].Path.SetEquals(reset.Nodes.Select(n => n.Id)),
+                (daily ? "有 END" : "无 END") + "手动重置先通知旧轮结束，再执行新轮");
+        }
+    }
+
     public static async Task<int> Main(string[] args)
     {
         if (args is ["--manual-delay-live"]) { await ManualLoginDelay(true); return fails; }
         await ManualLoginDelay(false);
+        await PathNotifications();
         var t=new DateTime(2026,11,18,4,0,0);
         // 无 END：循环执行——条件重新满足就再次执行，不设日界。
         int count=0;var f=Graph();

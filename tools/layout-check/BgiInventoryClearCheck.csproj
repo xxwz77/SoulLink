@@ -9,6 +9,7 @@
   <ItemGroup>
     <Compile Include="BgiInventoryClearCheck.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.Inventory.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.InventorySources.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.InventoryHistory.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.InventoryRetention.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.InventorySubscription.cs" />

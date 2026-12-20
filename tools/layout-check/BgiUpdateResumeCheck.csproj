@@ -10,5 +10,7 @@
     <Compile Include="BgiUpdateResumeCheck.cs" />
     <Compile Include="..\..\Services\BgiDragonContinuation.cs" />
     <Compile Include="..\..\Services\BgiProcessProbe.cs" />
+    <Compile Include="..\..\Services\BgiAssistantShutdown.cs" />
+    <Compile Include="..\..\Services\BgiUpdater.Progress.cs" />
   </ItemGroup>
 </Project>

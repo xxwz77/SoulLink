@@ -7,13 +7,14 @@
         <Style x:Key="AnalysisRow" TargetType="ListViewItem">
             <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
             <Setter Property="FontSize" Value="13" />
-            <Setter Property="MinHeight" Value="36" />
+            <Setter Property="MinHeight" Value="41" />
+            <Setter Property="Padding" Value="4,0" />
             <Setter Property="HorizontalContentAlignment" Value="Stretch" />
             <Setter Property="FocusVisualStyle" Value="{DynamicResource {x:Static SystemParameters.FocusVisualStyleKey}}" />
             <Setter Property="Template">
                 <Setter.Value>
                     <ControlTemplate TargetType="ListViewItem">
-                        <Border x:Name="Row" Background="Transparent" Padding="4,0" CornerRadius="6"
+                        <Border x:Name="Row" Background="Transparent" Padding="{TemplateBinding Padding}"
                                 BorderThickness="0,0,0,1" BorderBrush="{DynamicResource StrokeSoft}">
                             <ContentPresenter HorizontalAlignment="Stretch" VerticalAlignment="Center" />
                         </Border>
@@ -39,55 +40,63 @@
             <RowDefinition Height="Auto" />
         </Grid.RowDefinitions>
 
-        <!-- 标题条 -->
-        <Grid Grid.Row="0" Margin="2,0,2,10">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition Width="Auto" />
-            </Grid.ColumnDefinitions>
-            <StackPanel Grid.Column="0" Orientation="Horizontal" VerticalAlignment="Center">
-                <TextBlock Text="数据中心" FontSize="22" FontWeight="Bold"
-                           Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" />
-                <TextBlock x:Name="SubTitle" Text="" FontSize="12" Margin="10,0,0,0"
-                           VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
-            </StackPanel>
-            <Border Grid.Column="1" CornerRadius="18" Background="{DynamicResource DesktopPanel}"
-                    BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="1" Padding="2">
-                <StackPanel Orientation="Horizontal">
-                    <DatePicker x:Name="AnalysisDay" SelectedDateChanged="AnalysisDay_Changed"
-                        AutomationProperties.Name="运行分析日期">
-                        <DatePicker.Style>
-                            <Style TargetType="DatePicker" BasedOn="{StaticResource GlassDayPicker}">
-                                <Style.Triggers>
-                                    <DataTrigger Binding="{Binding IsSelected, ElementName=AnalysisTab}" Value="False">
-                                        <Setter Property="Visibility" Value="Collapsed" />
-                                    </DataTrigger>
-                                </Style.Triggers>
-                            </Style>
-                        </DatePicker.Style>
-                    </DatePicker>
-                    <Button x:Name="BtnRefresh" Style="{StaticResource DesktopLink}" Click="BtnRefresh_Click"
-                            ToolTip="刷新" AutomationProperties.Name="刷新数据" Padding="10,6">
-                        <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="14" />
-                    </Button>
-                </StackPanel>
-            </Border>
-        </Grid>
-
-        <Border x:Name="AccountScopeBar" Grid.Row="1" Visibility="Collapsed" Margin="0,0,0,8"
-                Padding="10,4" CornerRadius="8" Background="{DynamicResource DesktopPanel}"
-                BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="1">
-            <DockPanel>
-                <Button DockPanel.Dock="Right" Content="全部账号" Style="{StaticResource DesktopLink}"
-                        Click="ShowAllAccounts_Click" />
-                <Button DockPanel.Dock="Right" Content="返回概览" Style="{StaticResource DesktopLink}"
-                        Click="ReturnToOverview_Click" />
+        <DockPanel Margin="0,19,0,21" MinHeight="40">
+            <Button DockPanel.Dock="Right" Content="←  返回概览" Style="{StaticResource DesktopButton}"
+                    VerticalAlignment="Center" Click="ReturnToOverview_Click" />
+            <StackPanel x:Name="AccountScopeBar" DockPanel.Dock="Right" Visibility="Collapsed" Orientation="Horizontal">
                 <TextBlock x:Name="AccountScopeText" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
-                           Foreground="{DynamicResource TextPrimary}" FontWeight="SemiBold" />
-            </DockPanel>
-        </Border>
+                           MaxWidth="165" Foreground="{DynamicResource TextSecondary}" />
+                <Button Content="全部账号" Style="{StaticResource DesktopButton}" VerticalAlignment="Center"
+                        Margin="10,0" Click="ShowAllAccounts_Click" />
+            </StackPanel>
+            <TextBlock Text="数据中心" Style="{StaticResource PageHeading}" FontSize="26" VerticalAlignment="Center" />
+        </DockPanel>
 
-        <TabControl x:Name="DataTabs" Grid.Row="2" Grid.RowSpan="2" Padding="0" Background="Transparent" BorderThickness="0" SelectionChanged="DataTabs_SelectionChanged">
+        <DockPanel Grid.Row="1" Grid.RowSpan="2" VerticalAlignment="Top" Height="38" Panel.ZIndex="1"
+                   Margin="390,0,0,0" LastChildFill="True">
+            <Button DockPanel.Dock="Right" x:Name="BtnRefresh" Style="{StaticResource DesktopButton}" Click="BtnRefresh_Click"
+                    ToolTip="刷新" AutomationProperties.Name="刷新数据" Padding="9,6" VerticalAlignment="Center">
+                <TextBlock Text="&#xE72C;" FontFamily="Segoe MDL2 Assets" FontSize="14" />
+            </Button>
+            <ComboBox DockPanel.Dock="Right" x:Name="AccountDataOwner" DisplayMemberPath="Label" SelectedValuePath="Id"
+                      Margin="0,0,10,0" Width="146" VerticalAlignment="Center" AutomationProperties.Name="账号数据范围"
+                      SelectionChanged="DataOwner_Changed">
+                <ComboBox.Style>
+                    <Style TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsSelected, ElementName=AccountDataTab}" Value="False">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </ComboBox.Style>
+            </ComboBox>
+            <TextBlock x:Name="SubTitle" FontSize="12" Margin="0,0,12,0" TextAlignment="Right" TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}">
+                <TextBlock.Style>
+                    <Style TargetType="TextBlock">
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsSelected, ElementName=RunLogTab}" Value="True">
+                                <Setter Property="Visibility" Value="Collapsed" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
+        </DockPanel>
+
+        <TabControl x:Name="DataTabs" Grid.Row="1" Grid.RowSpan="3" Padding="0" Background="Transparent" BorderThickness="0" SelectionChanged="DataTabs_SelectionChanged">
+            <TabControl.Template>
+                <ControlTemplate TargetType="TabControl">
+                    <DockPanel>
+                        <Border DockPanel.Dock="Top" HorizontalAlignment="Left" Margin="0,0,0,17" Padding="3" MinHeight="36"
+                                Style="{StaticResource DesktopCard}" CornerRadius="{DynamicResource GlassControlRadius}">
+                            <TabPanel IsItemsHost="True" KeyboardNavigation.TabNavigation="Once" />
+                        </Border>
+                        <ContentPresenter x:Name="PART_SelectedContentHost" ContentSource="SelectedContent" />
+                    </DockPanel>
+                </ControlTemplate>
+            </TabControl.Template>
             <TabItem x:Name="AnalysisTab" Header="运行分析">
                 <TabItem.Resources>
                     <Style x:Key="AnalysisHeader" TargetType="GridViewColumnHeader">
@@ -104,13 +113,16 @@
                     </Style>
 
                     <Style x:Key="AnalysisRunRow" TargetType="ListViewItem" BasedOn="{StaticResource AnalysisRow}">
+                        <Setter Property="Padding" Value="18,0" />
+                        <Setter Property="MinHeight" Value="53" />
                         <Setter Property="AutomationProperties.Name" Value="{Binding AccessibleName}" />
                     </Style>
                     <Style x:Key="AnalysisItemRow" TargetType="ListViewItem" BasedOn="{StaticResource AnalysisRow}">
-                        <Setter Property="MinHeight" Value="42" />
+                        <Setter Property="Padding" Value="18,0" />
+                        <Setter Property="MinHeight" Value="52" />
                     </Style>
 
-                    <Style x:Key="AnalysisFilter" TargetType="ToggleButton">
+                    <Style x:Key="AnalysisFilter" TargetType="RadioButton">
                         <Setter Property="Foreground" Value="{DynamicResource TextPrimary}" />
                         <Setter Property="FontSize" Value="12" />
                         <Setter Property="FontWeight" Value="SemiBold" />
@@ -119,8 +131,8 @@
                         <Setter Property="FocusVisualStyle" Value="{DynamicResource {x:Static SystemParameters.FocusVisualStyleKey}}" />
                         <Setter Property="Template">
                             <Setter.Value>
-                                <ControlTemplate TargetType="ToggleButton">
-                                    <Border x:Name="Plate" Background="Transparent" CornerRadius="6" Padding="8,3">
+                                <ControlTemplate TargetType="RadioButton">
+                                    <Border x:Name="Plate" Background="Transparent" CornerRadius="6" Padding="12,4">
                                         <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center" />
                                     </Border>
                                     <ControlTemplate.Triggers>
@@ -128,7 +140,7 @@
                                             <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopRow}" />
                                         </Trigger>
                                         <Trigger Property="IsChecked" Value="True">
-                                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopSelection}" />
+                                            <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopPanel}" />
                                             <Setter Property="Foreground" Value="{DynamicResource DesktopAccent}" />
                                         </Trigger>
                                         <Trigger Property="IsEnabled" Value="False">
@@ -154,13 +166,18 @@
                         <Setter Property="Template">
                             <Setter.Value>
                                 <ControlTemplate TargetType="ContentControl">
-                                    <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
+                                    <Border HorizontalAlignment="Left" VerticalAlignment="Center" CornerRadius="6" Padding="9,5">
+                                        <Grid>
+                                            <Border Margin="-9,-5" CornerRadius="6" Background="{TemplateBinding Foreground}" Opacity="0.11" />
+                                            <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
                                         <Path Data="{Binding Tag, RelativeSource={RelativeSource TemplatedParent}}"
                                               Stroke="{TemplateBinding Foreground}" StrokeThickness="1.25"
                                               StrokeStartLineCap="Round" StrokeEndLineCap="Round" StrokeLineJoin="Round"
                                               Stretch="Uniform" Width="13" Height="13" Margin="0,0,5,0" VerticalAlignment="Center" />
                                         <ContentPresenter VerticalAlignment="Center" />
-                                    </StackPanel>
+                                            </StackPanel>
+                                        </Grid>
+                                    </Border>
                                 </ControlTemplate>
                             </Setter.Value>
                         </Setter>
@@ -201,19 +218,34 @@
                         <RowDefinition Height="*" />
                         <RowDefinition x:Name="AnalysisDetailsRow" Height="0" />
                     </Grid.RowDefinitions>
-                    <DockPanel Margin="8,12,8,20">
-                        <StackPanel DockPanel.Dock="Right" Orientation="Horizontal" VerticalAlignment="Bottom">
-                            <Button Content="今天" Style="{StaticResource DesktopLink}" Click="AnalysisToday_Click" />
-                            <Button x:Name="AnalysisOpenBrowser" Content="浏览器打开" Style="{StaticResource DesktopLink}"
-                                    Click="AnalysisOpenBrowser_Click" />
-                        </StackPanel>
+                    <Border Style="{StaticResource DesktopCard}" Padding="0" Margin="0,0,0,17">
                         <StackPanel>
-                            <TextBlock Text="运行分析" FontSize="22" FontWeight="Bold" Margin="0,0,0,5"
-                                       Foreground="{DynamicResource TextPrimary}" />
-                            <TextBlock x:Name="AnalysisSummary" FontSize="12" TextTrimming="CharacterEllipsis"
-                                       Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite" />
+                            <DockPanel Margin="19,15" MinHeight="70">
+                                <Button DockPanel.Dock="Right" x:Name="AnalysisOpenBrowser" Content="浏览器打开  ↗"
+                                        Style="{StaticResource DesktopButton}" VerticalAlignment="Center" Click="AnalysisOpenBrowser_Click" />
+                                <WrapPanel VerticalAlignment="Center">
+                                    <TextBlock Text="账号" VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" Margin="0,0,8,0" />
+                                    <ComboBox x:Name="AnalysisOwner" DisplayMemberPath="Label" SelectedValuePath="Id" MinWidth="96" MinHeight="36" MaxWidth="175"
+                                              AutomationProperties.Name="运行分析账号" VerticalAlignment="Center" SelectionChanged="DataOwner_Changed" />
+                                    <StackPanel Margin="10,0,0,0">
+                                    <TextBlock Text="运行日期" FontSize="12" Foreground="{DynamicResource TextSecondary}" Margin="0,0,0,12" />
+                                    <DatePicker x:Name="AnalysisDay" SelectedDateChanged="AnalysisDay_Changed" Style="{StaticResource GlassDayPicker}"
+                                                AutomationProperties.Name="运行分析日期" Width="177" MinHeight="36" />
+                                    </StackPanel>
+                                    <Button VerticalAlignment="Center" Content="昨天" Style="{StaticResource DesktopLink}" Click="AnalysisYesterday_Click" Margin="6,0,0,0" />
+                                    <Button VerticalAlignment="Center" Content="今天" Style="{StaticResource DesktopLink}" Click="AnalysisToday_Click" />
+                                </WrapPanel>
+                            </DockPanel>
+                            <Border Background="{DynamicResource DesktopRow}" BorderThickness="0,1,0,0"
+                                    BorderBrush="{DynamicResource StrokeSoft}" CornerRadius="0,0,13,13" Padding="19,10">
+                            <DockPanel>
+                                <TextBlock x:Name="AnalysisPickSummary" DockPanel.Dock="Right" FontSize="12" Foreground="{DynamicResource TextSecondary}" />
+                                <TextBlock x:Name="AnalysisSummary" FontSize="12" TextTrimming="CharacterEllipsis"
+                                           Foreground="{DynamicResource TextSecondary}" AutomationProperties.LiveSetting="Polite" />
+                            </DockPanel>
+                            </Border>
                         </StackPanel>
-                    </DockPanel>
+                    </Border>
 
                     <Grid Grid.Row="1" x:Name="AnalysisPanels" SizeChanged="AnalysisPanels_SizeChanged">
                         <Grid.ColumnDefinitions>
@@ -227,27 +259,29 @@
                             <RowDefinition x:Name="AnalysisPicksRow" Height="*" MaxHeight="352" />
                         </Grid.RowDefinitions>
 
-                        <Border Style="{StaticResource DesktopCard}" Padding="15,12">
+                        <Border Style="{StaticResource DesktopCard}" Padding="0" VerticalAlignment="Top" MinHeight="147">
                             <DockPanel>
-                                <DockPanel DockPanel.Dock="Top" Margin="4,0,0,8">
-                                    <StackPanel DockPanel.Dock="Right" Orientation="Horizontal">
-                                        <ToggleButton x:Name="AnalysisFailedOnly" Content="失败 0" Style="{StaticResource AnalysisFilter}"
-                                                      Checked="AnalysisFilter_Changed" Unchecked="AnalysisFilter_Changed" />
-                                        <ToggleButton x:Name="AnalysisAllRows" Content="全部 0" Style="{StaticResource AnalysisFilter}"
-                                                      Checked="AnalysisFilter_Changed" Unchecked="AnalysisFilter_Changed" />
-                                    </StackPanel>
+                                <DockPanel DockPanel.Dock="Top" Margin="19,12" MinHeight="36">
+                                    <Border DockPanel.Dock="Right" Background="{DynamicResource DesktopRow}" CornerRadius="{DynamicResource GlassControlRadius}" Padding="3">
+                                        <StackPanel Orientation="Horizontal">
+                                            <RadioButton x:Name="AnalysisRecent" Content="最近" IsChecked="True" Style="{StaticResource AnalysisFilter}" Checked="AnalysisFilter_Changed" />
+                                            <RadioButton x:Name="AnalysisFailedOnly" Content="失败 0" Style="{StaticResource AnalysisFilter}" Checked="AnalysisFilter_Changed" />
+                                            <RadioButton x:Name="AnalysisAllRows" Content="全部 0" Style="{StaticResource AnalysisFilter}" Checked="AnalysisFilter_Changed" />
+                                        </StackPanel>
+                                    </Border>
                                     <TextBlock Text="运行记录" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"
                                                Foreground="{DynamicResource TextPrimary}" />
                                 </DockPanel>
-                                <Grid DockPanel.Dock="Top" Margin="4,0,10,3" Height="21"
+                                <Border DockPanel.Dock="Top" Background="{DynamicResource DesktopRow}" BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1">
+                                <Grid Margin="18,0" Height="35"
                                       TextElement.Foreground="{DynamicResource TextSecondary}" TextElement.FontSize="12">
                                     <Grid.ColumnDefinitions>
-                                        <ColumnDefinition Width="74" />
-                                        <ColumnDefinition Width="54" />
-                                        <ColumnDefinition Width="*" />
-                                        <ColumnDefinition Width="72" />
-                                        <ColumnDefinition Width="52" />
-                                        <ColumnDefinition Width="105" />
+                                        <ColumnDefinition Width="1.5*" />
+                                        <ColumnDefinition Width="1*" />
+                                        <ColumnDefinition Width="2.4*" />
+                                        <ColumnDefinition Width="1.5*" />
+                                        <ColumnDefinition Width="1*" />
+                                        <ColumnDefinition Width="1.5*" />
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="开始时间" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="1" Text="账号" VerticalAlignment="Center" />
@@ -256,6 +290,7 @@
                                     <TextBlock Grid.Column="4" Text="拾取" VerticalAlignment="Center" />
                                     <TextBlock Grid.Column="5" Text="记录状态" VerticalAlignment="Center" />
                                 </Grid>
+                                </Border>
                                 <Grid>
                                     <ListView x:Name="AnalysisRuns" ItemContainerStyle="{StaticResource AnalysisRunRow}"
                                               Background="Transparent" BorderThickness="0" Padding="0"
@@ -265,12 +300,12 @@
                                             <DataTemplate>
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="74" />
-                                                        <ColumnDefinition Width="54" />
-                                                        <ColumnDefinition Width="*" />
-                                                        <ColumnDefinition Width="72" />
-                                                        <ColumnDefinition Width="52" />
-                                                        <ColumnDefinition Width="105" />
+                                                        <ColumnDefinition Width="1.5*" />
+                                                        <ColumnDefinition Width="1*" />
+                                                        <ColumnDefinition Width="2.4*" />
+                                                        <ColumnDefinition Width="1.5*" />
+                                                        <ColumnDefinition Width="1*" />
+                                                        <ColumnDefinition Width="1.5*" />
                                                     </Grid.ColumnDefinitions>
                                                     <TextBlock Text="{Binding StartTime}" ToolTip="{Binding StartTime}"
                                                                FontWeight="SemiBold" VerticalAlignment="Center" />
@@ -294,9 +329,9 @@
                             </DockPanel>
                         </Border>
 
-                        <Border Grid.Row="2" x:Name="AnalysisPickPanel" Style="{StaticResource DesktopCard}" Padding="14,12">
+                        <Border Grid.Row="2" x:Name="AnalysisPickPanel" Style="{StaticResource DesktopCard}" Padding="0" VerticalAlignment="Top" MinHeight="115">
                             <DockPanel>
-                                <DockPanel DockPanel.Dock="Top" Margin="2,0,2,8" MinHeight="27">
+                                <DockPanel DockPanel.Dock="Top" Margin="19,0" MinHeight="61">
                                     <TextBlock x:Name="AnalysisPickKindCount" DockPanel.Dock="Right" Text="—"
                                                FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
                                                Foreground="{DynamicResource TextSecondary}" />
@@ -307,26 +342,39 @@
                                     <ListView x:Name="AnalysisPicks" ItemContainerStyle="{StaticResource AnalysisItemRow}"
                                               Background="Transparent" BorderThickness="0" Padding="0"
                                               AutomationProperties.Name="拾取明细" ScrollViewer.HorizontalScrollBarVisibility="Disabled"
-                                              MaxHeight="252" VerticalAlignment="Top" KeyboardNavigation.TabNavigation="Once">
+                                              MaxHeight="364" VerticalAlignment="Top" KeyboardNavigation.TabNavigation="Once">
                                         <ListView.ItemTemplate>
                                             <DataTemplate>
                                                 <Grid>
                                                     <Grid.ColumnDefinitions>
-                                                        <ColumnDefinition Width="26" />
+                                                        <ColumnDefinition Width="40" />
+                                                        <ColumnDefinition Width="Auto" />
                                                         <ColumnDefinition Width="*" />
                                                         <ColumnDefinition Width="Auto" />
                                                     </Grid.ColumnDefinitions>
-                                                    <TextBlock Text="{Binding Rank, StringFormat={}{0:00}}" FontSize="12" VerticalAlignment="Center"
-                                                               Foreground="{DynamicResource TextSecondary}" />
-                                                    <TextBlock Grid.Column="1" Text="{Binding Name}" ToolTip="{Binding Name}"
-                                                               TextTrimming="CharacterEllipsis" Margin="0,0,6,0" VerticalAlignment="Center" />
-                                                    <TextBlock Grid.Column="2" Text="{Binding Count, StringFormat={}{0:N0}}" FontWeight="Bold"
+                                                    <Border CornerRadius="9" Width="31" Height="31" HorizontalAlignment="Left"
+                                                            Background="{DynamicResource DesktopSelection}" ToolTip="{Binding Rank}">
+                                                        <Path Stroke="{DynamicResource DesktopAccent}" StrokeThickness="1.25" StrokeLineJoin="Round"
+                                                              Width="16" Height="16" Stretch="Uniform"
+                                                              Data="M1,4 L8,0 L15,4 V12 L8,16 L1,12 Z M1,4 L8,8 L15,4 M8,8 V16 M4.5,2 L11.5,6" />
+                                                    </Border>
+                                                    <TextBlock Grid.Column="1" Text="{Binding Name}" ToolTip="{Binding Name}" MaxWidth="106"
+                                                               TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                                    <Grid Grid.Column="2" Margin="8,0" Height="4" VerticalAlignment="Center">
+                                                        <Border CornerRadius="2" Background="{DynamicResource StrokeMid}" />
+                                                        <Border CornerRadius="2" Background="{DynamicResource DesktopAccent}">
+                                                            <Border.RenderTransform>
+                                                                <ScaleTransform ScaleX="{Binding Ratio}" />
+                                                            </Border.RenderTransform>
+                                                        </Border>
+                                                    </Grid>
+                                                    <TextBlock Grid.Column="3" Text="{Binding Count, StringFormat={}{0:N0}}" FontWeight="Bold"
                                                                VerticalAlignment="Center" />
                                                 </Grid>
                                             </DataTemplate>
                                         </ListView.ItemTemplate>
                                     </ListView>
-                                    <TextBlock x:Name="AnalysisEmptyPicks" Visibility="Collapsed" Grid.ZIndex="1" Margin="2,10,2,0"
+                                    <TextBlock x:Name="AnalysisEmptyPicks" Visibility="Collapsed" Grid.ZIndex="1" Margin="18,10,18,0"
                                                FontSize="12" Foreground="{DynamicResource TextSecondary}" TextWrapping="Wrap" IsHitTestVisible="False" />
                                 </Grid>
                             </DockPanel>
@@ -373,6 +421,7 @@
                     </Border>
                 </Grid>
             </TabItem>
+            <TabItem x:Name="RunLogTab" Header="运行日志" />
             <TabItem x:Name="CollectionTab" Header="采集 CD">
                 <TabItem.Resources>
                     <Style x:Key="CollectionList" TargetType="ListView">
@@ -427,8 +476,10 @@
                         </Setter>
                     </Style>
                 </TabItem.Resources>
-                <DockPanel Margin="0,10,0,0">
-                    <Grid DockPanel.Dock="Top" Margin="2,0,2,10">
+                <DockPanel>
+                    <Border DockPanel.Dock="Top" Style="{StaticResource DesktopCard}" Margin="0,0,0,14">
+                    <StackPanel>
+                    <Grid Margin="2,0,2,10">
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="Auto" />
                             <ColumnDefinition Width="2*" MaxWidth="300" />
@@ -445,14 +496,16 @@
                         <TextBlock x:Name="CollectionNotice" Grid.Column="4" Margin="12,0,0,0" Style="{StaticResource CollectionNote}"
                                    ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" AutomationProperties.LiveSetting="Polite" />
                     </Grid>
-                    <DockPanel DockPanel.Dock="Top" Margin="2,0,2,8">
-                        <Button DockPanel.Dock="Right" Content="选择 JS 目录" Padding="10,4" Margin="8,0,0,0"
+                    <DockPanel DockPanel.Dock="Top" Margin="2,0,2,0">
+                        <Button DockPanel.Dock="Right" Style="{StaticResource DesktopButton}" Content="选择 JS 目录" Padding="10,4" Margin="8,0,0,0"
                                 Click="CollectionChoose_Click" IsEnabled="{Binding ElementName=CollectionSession, Path=HasItems}" />
                         <Button DockPanel.Dock="Right" x:Name="CollectionReset" Content="恢复跟随会话" Visibility="Collapsed"
                                 Padding="10,4" Margin="8,0,0,0" Click="CollectionReset_Click" />
                         <TextBlock x:Name="CollectionPath" Style="{StaticResource CollectionNote}"
                                    ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" />
                     </DockPanel>
+                    </StackPanel>
+                    </Border>
                     <Grid>
                         <Grid.ColumnDefinitions>
                             <ColumnDefinition Width="32*" MinWidth="240" MaxWidth="410" />
