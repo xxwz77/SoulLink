@@ -1,5 +1,7 @@
 using System;
 using System.IO;
+using System.Runtime.CompilerServices;
+using System.Runtime.Loader;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
@@ -21,7 +23,7 @@ public sealed class BgiTaskEditPlugin : IDesktopSidebarModule
     {
         if (view is not EditorView editor) return;
         if (active) editor.Open();
-        else editor.ReleaseIfSaved();
+        else if (editor.InUse) editor.ReleaseIfSaved();
     }
 
     public bool TrySuspendForUpdate() => _editor?.InUse != true;
@@ -47,7 +49,7 @@ internal sealed class EditorView : Grid
         VerticalAlignment = VerticalAlignment.Center };
     private WebHost.OfficialRelayLease? _lease;
     private CancellationTokenSource? _opening;
-    private WebView2? _browser;
+    private FrameworkElement? _browser;
     private int _activation;
     internal bool InUse => _opening != null;
 
@@ -60,10 +62,38 @@ internal sealed class EditorView : Grid
         Children.Add(_notice);
     }
 
-    internal async void Open()
+    // A running single-file host can lose access to its embedded dependencies
+    // when its on-disk image is replaced. Keep the pair in this module context.
+    private static readonly Lazy<bool> BrowserLibraries = new(() =>
+    {
+        var assembly = typeof(EditorView).Assembly;
+        var context = AssemblyLoadContext.GetLoadContext(assembly)!;
+        foreach (var name in new[] { "Microsoft.Web.WebView2.Core.dll", "Microsoft.Web.WebView2.Wpf.dll" })
+        {
+            using var source = assembly.GetManifestResourceStream(name) ?? throw new InvalidDataException(name);
+            context.LoadFromStream(source);
+        }
+        return true;
+    });
+
+    internal void Open()
     {
         _activation++;
         if (InUse) return;
+        try
+        {
+            _ = BrowserLibraries.Value;
+            OpenBrowser();
+        }
+        catch (Exception ex)
+        {
+            Failed("无法加载编辑器组件，请在模块仓库重新安装 BGI 任务编辑。", ex.GetType().Name);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private async void OpenBrowser()
+    {
         _message.Text = "正在打开 BGI 任务编辑器…";
         _notice.Visibility = Visibility.Visible;
         _retry.Visibility = Visibility.Collapsed;
@@ -81,7 +111,7 @@ internal sealed class EditorView : Grid
             }
             if (token.IsCancellationRequested) return;
             failure = "无法打开任务编辑器。请确认已安装 Microsoft Edge WebView2 Runtime，并重试。";
-            var browser = _browser = new WebView2
+            var browser = new WebView2
             {
                 CreationProperties = new CoreWebView2CreationProperties
                 {
@@ -90,6 +120,7 @@ internal sealed class EditorView : Grid
                     IsInPrivateModeEnabled = true,
                 },
             };
+            _browser = browser;
             AutomationProperties.SetName(browser, "BGI 任务编辑");
             Children.Add(browser);
             await browser.EnsureCoreWebView2Async();
@@ -166,7 +197,7 @@ internal sealed class EditorView : Grid
         try
         {
             // The repository removes the page on navigation. Retain unsaved edits until the user returns.
-            if (_browser?.CoreWebView2 is { } core &&
+            if (_browser is WebView2 { CoreWebView2: { } core } &&
                 await core.ExecuteScriptAsync("!!(window.onbeforeunload || window.TE?.app?.saving)") == "true") return;
         }
         catch (Exception ex) when (ex is InvalidOperationException or System.Runtime.InteropServices.COMException) { }
@@ -183,7 +214,7 @@ internal sealed class EditorView : Grid
         {
             _browser = null;
             Children.Remove(browser);
-            browser.Dispose();
+            ((IDisposable)browser).Dispose();
         }
         _lease?.Dispose();
         _lease = null;
