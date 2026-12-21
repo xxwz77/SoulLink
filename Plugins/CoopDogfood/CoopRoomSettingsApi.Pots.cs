@@ -15,7 +15,7 @@ internal sealed partial class CoopRoomSettingsApi
 {
     private sealed record Reply(string State, int Count, string? Team, string[]? Members, int Passed, bool NeedKazuha,
         int Capacity, string[]? Hosts, int Round, string? Host, PotRoom? Room, PotRoom[]? Rooms, PotRoom? PublicRoom,
-        Ride[]? Rides, int? Generation, int SkipRoutes);
+        Ride[]? Rides, int? Generation, int SkipRoutes, int? RouteVersion);
 
     internal async Task<PotRoom[]> RoomsAsync(object payload, CancellationToken ct)
     {
@@ -63,6 +63,7 @@ internal sealed partial class CoopRoomSettingsApi
         {
             "coop_maintenance" => "维护期间已禁止联机，请等待管理员解除。",
             "invalid_version" => "联机服务尚未支持当前盗罐匹配版本。",
+            "invalid_operation" => "联机服务尚未支持当前盗罐操作。",
             "invalid_routes" => "请在角色配置中核对出战角色，并至少选择一条 07 至 10 路线。",
             "room_routes_changed" => "房间路线已变化，请刷新房间。",
             "seat_busy" => "该角色已有在线席位，请先下线或等待席位释放。",
@@ -175,9 +176,20 @@ internal sealed partial class CoopRoomSettingsApi
         try
         {
             // An unconfigured avatar must not force a character change in the worker.
-            var result = await Send(new { version, op = "join", id, uid = job.Self,
+            bool negotiate = job.PotRoutesV2;
+            Task<Reply> Join() => Send(new { version, op = negotiate ? "join-v3" : "join", id, uid = job.Self,
                 avatar = job.Avatar.Length == 0 ? "未知角色" : job.Avatar, job.Routes,
                 room = room?.Id ?? "", invite }, ct);
+            Reply result;
+            try { result = await Join(); }
+            catch (HttpRequestException error) when (negotiate && error.StatusCode == HttpStatusCode.BadRequest &&
+                error.Data["PotCode"] is "invalid_operation")
+            {
+                // Only an explicit rejection proves that the first join did not take a seat.
+                negotiate = false;
+                progress("匹配暂不支持 SL 路线，本车使用旧版路线。");
+                result = await Join();
+            }
             operation = "poll";
             while (result.State == "waiting" && result.Capacity == size && result.Count >= 1 && result.Count <= size)
             {
@@ -191,6 +203,11 @@ internal sealed partial class CoopRoomSettingsApi
                 members.Length != size || room != null && !members.SequenceEqual(room.Roster))
                 throw new InvalidDataException();
             string team = result.Team!;
+            int? planVersion = result.RouteVersion;
+            if (negotiate ? planVersion is not (2 or 3) : planVersion is not (null or 2))
+                throw new InvalidDataException("未确认联机路线版本。");
+            bool sl = planVersion == 3;
+            if (negotiate) progress(sl ? "全员已确认 SL 路线。" : "队伍中有旧版成员，本车统一使用旧版路线。");
             for (int round = 1; round <= hosts.Length; round++)
             {
                 if (activeRound != round)
@@ -204,7 +221,10 @@ internal sealed partial class CoopRoomSettingsApi
                 bool regroup = false;
                 void Validate(Reply reply)
                 {
-                    if (reply.State != "matched" || reply.Team != team || reply.Count != size || reply.Round != round ||
+                    // A legacy seat can see the optional v2 acknowledgement
+                    // appear mid-ride. A negotiated plan must never change.
+                    bool wrongPlan = negotiate ? reply.RouteVersion != planVersion : reply.RouteVersion is not (null or 2);
+                    if (reply.State != "matched" || wrongPlan || reply.Team != team || reply.Count != size || reply.Round != round ||
                         reply.Host != host || reply.Members == null || !members.SequenceEqual(reply.Members) ||
                         reply.Hosts == null || !hosts.SequenceEqual(reply.Hosts))
                     {
@@ -220,7 +240,7 @@ internal sealed partial class CoopRoomSettingsApi
                 if (result.Passed != 0 || generation < 0 || generation > size ||
                     result.SkipRoutes < 0 || result.SkipRoutes >= job.Routes.Length ||
                     generation == 0 && result.SkipRoutes != 0) throw new InvalidDataException();
-                var assignment = job with { Members = [host, .. members.Where(m => m != host)], Host = host,
+                var assignment = job with { PotRoutesV2 = sl, Members = [host, .. members.Where(m => m != host)], Host = host,
                     Routes = job.Routes[result.SkipRoutes..], RideEvents = recording, ReloginUsed = recording && retried };
                 if (!PotRoutes.ValidJob(assignment)) throw new InvalidDataException();
                 string prefix = $"第 {round}/{hosts.Length} 轮 · 房主 {host} · ";
@@ -317,7 +337,7 @@ internal sealed partial class CoopRoomSettingsApi
                         return;
                     }
                     if (route >= job.Routes.Length) throw new InvalidDataException();
-                    plan ??= new PotSyncPlan(job.Routes[route]);
+                    plan ??= new PotSyncPlan(job.Routes[route], sl);
                     string[] arrivals;
                     try { arrivals = plan.Accept(point); }
                     catch (InvalidDataException error)

@@ -15,10 +15,36 @@ public sealed partial class CoopPotsPlugin : IDesktopSidebarModule, IDesktopData
     private CancellationTokenSource? running;
     private Task? pending;
     private static string Folder => ExecutorFiles.Folder(AppIdentity.DataDir, "联机罐子", "路线文件");
+    private static string SlFolder => ExecutorFiles.Folder(AppIdentity.DataDir, "联机罐子", "SL路线文件");
     public void Start()
     {
-        ExecutorFiles.SeedRoutes(GetType().Assembly, Folder);
+        Seed(Folder, SlFolder);
         lock (gate) paused = false;
+    }
+    internal static void Seed(string legacy, string current)
+    {
+        var assembly = typeof(CoopPotsPlugin).Assembly;
+        foreach (var key in assembly.GetManifestResourceNames().Where(k => k.StartsWith("Route/", StringComparison.Ordinal)))
+        {
+            var name = key[6..];
+            var id = name[..2];
+            byte[] Asset(string resource, string hash)
+            {
+                using var stream = assembly.GetManifestResourceStream(resource) ?? throw new InvalidDataException();
+                var data = new byte[checked((int)stream.Length)];
+                stream.ReadExactly(data);
+                if (Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(data)) != hash)
+                    throw new InvalidDataException("联机路线资源与发布版本不符。");
+                return data;
+            }
+            var next = Asset(key, PotRoutes.Hashes[id]);
+            var original = PotRoutes.LegacyHashes.TryGetValue(id, out var hash)
+                ? Asset("Legacy/" + id + ".json", hash) : next;
+            // Leave v1 usable after rollback. Carry user edits forward once,
+            // without overwriting either editable copy on later activations.
+            var previous = ExecutorFiles.Read(ExecutorFiles.Route(legacy, name, original));
+            ExecutorFiles.Route(current, name, previous.AsSpan().SequenceEqual(original) ? next : previous);
+        }
     }
     public bool TrySuspendForUpdate()
     {
@@ -40,8 +66,12 @@ public sealed partial class CoopPotsPlugin : IDesktopSidebarModule, IDesktopData
         lock (gate)
         {
             if (paused) throw new OperationCanceledException();
-            if (operation != "pot-routes-v1") throw new NotSupportedException();
-            return ExecutorFiles.RouteSnapshot(GetType().Assembly, Folder);
+            return ExecutorFiles.RouteSnapshot(GetType().Assembly, operation switch
+            {
+                "pot-routes-v1" => Folder,
+                PotRoutes.SnapshotV2 => SlFolder,
+                _ => throw new NotSupportedException()
+            });
         }
     }
 
@@ -106,7 +136,7 @@ public sealed partial class CoopPotsPlugin : IDesktopSidebarModule, IDesktopData
         var stop = ActionButton("停止", panel);
         stop.IsEnabled = false;
         panel.Children.Add(status);
-        panel.Children.Add(Label("路线文件夹\n" + Folder));
+        panel.Children.Add(Label("SL 路线文件夹\n" + SlFolder + "\n旧版执行器路线文件夹\n" + Folder));
 
         target.SelectionChanged += (_,_) =>
         {

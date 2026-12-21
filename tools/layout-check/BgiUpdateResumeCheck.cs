@@ -35,6 +35,7 @@ using (var child = StartFixture())
 }
 
 await CheckAssistantAsync();
+await CheckParallelUpdateAsync();
 CheckProgress(online: false, targets: 1, backup: false);
 CheckProgress(online: true, targets: 3, backup: true);
 Console.WriteLine("Assistant shutdown and BGI batch progress checks passed.");
@@ -159,6 +160,75 @@ static async Task CheckAssistantAsync()
     Check(attempts == 2 && created == disposed, "Persistent failure should stop with its original error");
 }
 
+static async Task CheckParallelUpdateAsync()
+{
+    // Two independent installations. One assistant is already gone on the second
+    // snapshot, the other's BGI scan sees an unrelated PID in its exit window.
+    var progress = new BgiUpdater.BatchProgress(null, online: false);
+    progress.Preparing(true);
+    Check(progress.Percent == 40, "Unexpected local preparation progress");
+    await Task.WhenAll(Task.Run(() => Prepare(1)), Task.Run(() => Prepare(2)));
+    progress.StartCopy(1, 2, false);
+    progress.FileWritten();
+    progress.FileWritten();
+    Check(progress.Result(2, 2, false).Percent == 100, "One batch required a second update");
+
+    async Task Prepare(int account)
+    {
+        int stops = 0, assistantScans = 0, bgiScans = 0, disposed = 0, created = 0;
+        Probe New(int id) { created++; return new Probe(id, () => disposed++); }
+        List<Probe> Assistants() => BgiUpdateProcessScan.Find("assistant",
+            () => ++assistantScans switch
+            {
+                1 => new[] { New(account) },
+                2 when account == 1 => new[] { New(-1) },
+                _ => Array.Empty<Probe>()
+            }, p => p.Pid, p => p.Pid < 0 ? throw new Win32Exception(5) : (p.Pid == account, null),
+            _ => false, default);
+        var shutdown = new BgiAssistantShutdown();
+        await shutdown.CloseAsync(Assistants, () => { }, (p, _) =>
+        {
+            Check(p.Pid == account && ++stops == 1, "Repeated stop or crossed account");
+            return Task.CompletedTask;
+        }, _ => { }, false, default);
+
+        var bgi = BgiUpdateProcessScan.Find("BGI",
+            () => ++bgiScans == 1 && account == 2 ? new[] { New(account), New(-2) } : new[] { New(account) },
+            p => p.Pid, p => p.Pid < 0 ? throw new InvalidOperationException("other process exiting") : (true, null),
+            _ => false, default);
+        Check(bgi.Count == 1 && bgi[0].Pid == account && disposed == created - 1, "Stale scan survived");
+        bgi[0].Dispose();
+        await shutdown.CloseAsync(Assistants, () => { }, (_, _) => throw new Exception("second stop"),
+            _ => { }, true, default);
+        Check(stops == 1 && created == disposed && bgiScans == account && assistantScans == 5 - account,
+            "Incorrect scan count or handle leak");
+    }
+
+    int reads = 0;
+    void Scan(Func<Probe,(bool, string?)> inspect, CancellationToken ct = default) =>
+        BgiUpdateProcessScan.Find("BGI", () => new[] { new Probe(++reads, () => { }) }, p => p.Pid, inspect, _ => false, ct);
+    await RejectAsync<InvalidOperationException>(() => { Scan(_ => throw new Win32Exception(5)); return Task.CompletedTask; });
+    Check(reads == 4, "Persistent access denial was ignored or retried without bound");
+    await RejectAsync<InvalidOperationException>(() => { Scan(_ => (false, "owner conflict")); return Task.CompletedTask; });
+    Check(reads == 5, "Ownership conflict was retried");
+    using var stop = new CancellationTokenSource();
+    await RejectAsync<OperationCanceledException>(() =>
+    {
+        Scan(_ => { stop.Cancel(); throw new Win32Exception(5); }, stop.Token);
+        return Task.CompletedTask;
+    });
+    Check(reads == 6, "Cancellation allowed another scan");
+    Check(BgiUpdateProcessScan.IsOriginalRunning(1, 10, 1, 10, false) &&
+        !BgiUpdateProcessScan.IsOriginalRunning(1, 10, 1, 10, true), "Original handle not honored");
+    foreach (int id in new[] { 1, 2 })
+        await RejectAsync<InvalidOperationException>(() =>
+        {
+            BgiUpdateProcessScan.IsOriginalRunning(1, 10, id, 20, true);
+            return Task.CompletedTask;
+        });
+    Console.WriteLine("PASS single parallel batch, stale assistant and BGI scans, denied access, owner, cancellation, PID reuse and restart");
+}
+
 static void CheckProgress(bool online, int targets, bool backup)
 {
     var sink = new ProgressSink();
@@ -194,6 +264,12 @@ static void CheckProgress(bool online, int targets, bool backup)
     Check(batch.Result(targets - 1, targets, false).Percent < 100 &&
         batch.Result(targets, targets, true).Percent < 100 && batch.Result(0, 0, false).Percent < 100 &&
         batch.Result(targets, targets, false).Percent == 100, "Incorrect final update status");
+}
+
+sealed class Probe(int pid, Action dispose) : IDisposable
+{
+    public int Pid => pid;
+    public void Dispose() => dispose();
 }
 
 sealed class Assistant(Action dispose) : IDisposable

@@ -232,8 +232,10 @@ internal static partial class CoopMainOnlineRuntime
                     Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, dispatch.MayLaunch, ct,
                     prepareAfterStop: solo ? current => CoopRideLaunch.TryApplySoloGroup(fullExe, SoloGroup(flow), sessionId, current) : null)
                     .ConfigureAwait(false);
-                if (!launched.Ok && afterRide && launched.Pid > 0 && owns())
+                // Window readiness alone must not consume the after-ride execution receipt.
+                if (afterRide && (!launched.Ok || launched.BgiForegroundConfirmed != true) && launched.Pid > 0)
                 {
+                    if (!owns()) return new() { OutcomeUnknown = true, Message = "后续任务所属会话已变化。" };
                     using var child = Process.GetProcessById(launched.Pid);
                     var owner = BrokerSecurity.InspectProcess(child.Id);
                     var start = child.StartTime.ToUniversalTime();
@@ -242,11 +244,12 @@ internal static partial class CoopMainOnlineRuntime
                     {
                         var binding = new FlowBgiRunReceipt(fullExe, name, dragon, child.Id, start, baseline.Day,
                             baseline.Offset, baseline.Identity, baseline.Fingerprint);
-                        if (BgiDataCenter.HasVerifiedExecution(binding))
+                        if (BgiDataCenter.HasVerifiedExecution(binding) && owns())
                             return new() { Ok = true, ReceiptVerifiedExecuted = true, BgiRun = binding,
                                 Message = "已从本次 BetterGI 进程核实后续任务启动。" };
                         return new() { OutcomeUnknown = true, BgiRun = binding, Message = "等待本次 BetterGI 任务启动记录。" };
                     }
+                    return new() { OutcomeUnknown = true, Message = "未确认本次 BetterGI 后续任务的进程身份。" };
                 }
                 if (!launched.Ok)
                     return dispatch.Refused(launched.Message, launched.Pid, launched.DispatchRoute == "角色代理",

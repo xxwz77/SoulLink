@@ -49,7 +49,7 @@ internal sealed partial class SeatNavigation
         internal bool CanRestart(Exception error, bool traversing, bool scanning, CancellationToken ct,
             bool soloTeleport = false)
         {
-            if (error is not NavigationFailure || ct.IsCancellationRequested || scanning ||
+            if (error is not NavigationFailure { CameraUnconfirmed: false } || ct.IsCancellationRequested || scanning ||
                 Attempts >= MaxAttempts)
                 return false;
             // Only a confirmed nearby revival can interrupt a pending solo teleport.

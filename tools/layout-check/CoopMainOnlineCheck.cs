@@ -727,6 +727,43 @@ try
     Directory.CreateDirectory(Path.GetDirectoryName(manualSettingsPath)!);
     File.WriteAllText(exe, "fixture");
     BgiPathResolver.Executable = exe;
+    CheckRoleLaunchReceipt();
+    void CheckRoleLaunchReceipt()
+    {
+        const string owner = "S-1-5-21-Fixture";
+        var request = DateTimeOffset.UtcNow.AddSeconds(-10);
+        long started = BgiProcessProbe.StartedTicks = request.UtcTicks + 1;
+        var yielded = new RelayClient.RelayResponse(false, "roleBgiStartV4", 1234, false, started);
+        SystemLauncher.Result Read(RelayClient.RelayResponse? reply, int existing = 0, Func<bool>? current = null,
+            int session = 42, string sid = owner, string? image = null) =>
+            RoleBgiLaunchReceipt.Read(reply, existing, session, sid, image ?? exe, request.UtcTicks, current ?? (() => true), "");
+        foreach (var stamp in new long?[] { started, null })
+        {
+            var result = Read(yielded with { BgiReadyStartUtcTicks = stamp });
+            Require(result is { Ok: true, BgiWindowReady: true, BgiForegroundConfirmed: false, Pid: 1234 }
+                && CoopHostLaunchReceipt.Verify(result, 42, owner, exe, request, () => true)?.Ticks == started,
+                "a responsive new role window survives declined foreground and establishes a verified departure, including old V4");
+            Require(Read(yielded with { Ok = true, BgiForegroundConfirmed = true, BgiReadyStartUtcTicks = stamp })
+                is { Ok: true, BgiWindowReady: true, BgiForegroundConfirmed: true }, "focused startup succeeds");
+        }
+        var activate = yielded with { BgiReadyStartUtcTicks = 0 };
+        Require(Read(activate, 1234) is { Ok: false, BgiAlreadyRunning: true } &&
+            Read(activate with { Ok = true, BgiForegroundConfirmed = true }, 1234) is { Ok: true, BgiAlreadyRunning: true } &&
+            !Read(activate, 3456).Ok, "an existing instance must receive focus, with the expected PID");
+        int checks = 0;
+        Require(!Read(null).Ok && !Read(yielded with { BgiChildPid = 0 }).Ok &&
+            !Read(yielded with { Info = "other" }).Ok && !Read(yielded with { BgiForegroundConfirmed = null }).Ok &&
+            !Read(yielded with { Ok = true }).Ok && !Read(yielded with { BgiReadyStartUtcTicks = started + 1 }).Ok &&
+            !Read(activate).Ok && !Read(yielded, current: () => ++checks == 1).Ok &&
+            !Read(yielded, session: 43).Ok && !Read(yielded, sid: "changed").Ok && !Read(yielded, image: exe + ".other").Ok,
+            "missing, inconsistent or unauthorized replies cannot acknowledge a new process");
+        BgiProcessProbe.StartedTicks = request.UtcTicks - 1;
+        Require(!Read(yielded with { BgiReadyStartUtcTicks = null }).Ok, "legacy replies cannot reuse an old process");
+        BgiProcessProbe.StartedTicks = started;
+        BgiProcessProbe.Exited = true;
+        Require(!Read(yielded).Ok, "a process exiting during confirmation cannot be accepted");
+        BgiProcessProbe.Exited = false;
+    }
     var manualPorts = new TestPresence(selection);
     var manualJournal = SqliteCoopJournal.CreateNew(Path.Combine(data.FullName, "manual.sqlite"), Guid.NewGuid());
     var manualHost = new NativeCoopHost(manualJournal, manualPorts, manualPorts, TimeProvider.System);

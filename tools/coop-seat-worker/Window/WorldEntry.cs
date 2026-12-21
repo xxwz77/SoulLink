@@ -35,7 +35,7 @@ internal sealed class WorldEntry : DoorPrompt
         return true;
     }
 
-    internal static async Task<GameWindow> WaitAsync(bool launching, Action<string> update, CancellationToken ct, Func<GameScreen, OpenCvSharp.Mat, string>? consult = null, bool soloRecovery = false,
+    internal static async Task<GameWindow> WaitAsync(bool launching, Action<string> update, CancellationToken ct, Func<bool> exclusive, Func<GameScreen, OpenCvSharp.Mat, string>? consult = null, bool soloRecovery = false,
         Func<GameWindow, Task>? remoteLogin = null)
     {
         var watch = Stopwatch.StartNew();
@@ -48,7 +48,7 @@ internal sealed class WorldEntry : DoorPrompt
         int retries = 0, poll = launching ? 900 : 550;
         string? lastCaptureError = null;
         bool receivedFrame = false;
-        var startup = new GameWindow.StartupActivation();
+        var startup = new GameWindow.StartupActivation(exclusive, () => limit - watch.Elapsed > TimeSpan.FromSeconds(7), update);
         GameWindow? game = null;
         string? last = null;
         void Status(string message)
@@ -72,6 +72,7 @@ internal sealed class WorldEntry : DoorPrompt
                 catch (Exception error) when (error is InvalidOperationException or TimeoutException or System.Runtime.InteropServices.COMException)
                 {
                     ct.ThrowIfCancellationRequested();
+                    if (error is NavigationFailure { ReasonCode: "bettergi-running" }) throw;
                     bool bound = game != null;
                     game?.Dispose();
                     game = null;

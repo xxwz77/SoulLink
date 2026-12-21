@@ -143,6 +143,7 @@ internal static class LaunchForeground
             if (budget < remaining) remaining = budget;
             bool sawWindow = false, sawUsableWindow = false, restoreRequested = false;
             int attempts = 0;
+            var shortcut = new StartupDesktopShortcut();
             Outcome? lastAttempt = null;
             while (wait.Elapsed < remaining)
             {
@@ -198,6 +199,14 @@ internal static class LaunchForeground
                     {
                         if (!retryable || !useForegroundInputQueue || ++attempts >= 3) return result;
                         lastAttempt = result;
+                        // Keep the final attempt for restoring this exact BetterGI process.
+                        if (shortcut.ShouldTry(window, remaining - wait.Elapsed > TimeSpan.FromSeconds(1)) &&
+                            TryShowDesktopForBgi(target, window, pid, desktop, ct, authorize, out uint shortcutTick))
+                        {
+                            restoreRequested = false;
+                            desktop = desktop with { LastInput = shortcutTick };
+                            if (ct.WaitHandle.WaitOne(350)) return new(false, "切换桌面后已取消前台确认。");
+                        }
                     }
                 }
 
@@ -212,6 +221,22 @@ internal static class LaunchForeground
         {
             return new(false, "窗口确认中断：系统未能继续验证目标桌面或进程。");
         }
+    }
+
+    private static bool TryShowDesktopForBgi(SafeProcessHandle target, IntPtr window, int pid,
+        DesktopSnapshot desktop, CancellationToken ct, Func<bool>? authorize, out uint tick)
+    {
+        tick = desktop.LastInput;
+        var image = new StringBuilder(32768);
+        int length = image.Capacity;
+        if (!QueryFullProcessImageNameW(target, 0, image, ref length) ||
+            !BgiSessionLaunch.TryExecutable(image.ToString(), out _)) return false;
+        var foreground = GetForegroundWindow();
+        return StartupDesktopShortcut.TryShow(foreground, desktop.LastInput, () =>
+            CheckDesktop(desktop, ct, authorize) == null && WaitForSingleObject(target, 0) == 258 &&
+            FindResponsiveWindow(pid) == window && !IsIconic(window) && !HasKeyboardFocus(foreground, pid) &&
+            (WindowPid(foreground) == pid || ReadForegroundState(desktop, foreground) == ForegroundState.Unchanged),
+            ct, out tick);
     }
 
     private static bool IsCurrentSession(int sessionId)

@@ -29,9 +29,11 @@ internal sealed class WorldPreflight
     internal static async Task<T> BindAsync<T>(Func<GameWindow.StartupActivation, T> open,
         Func<bool> exclusive, Action<string> progress, CancellationToken ct)
     {
-        var startup = new GameWindow.StartupActivation();
+        int attempt = 0;
+        const int lastCheck = 6;
+        var startup = new GameWindow.StartupActivation(exclusive, () => lastCheck - attempt >= 3, progress);
         string? lastStatus = null;
-        for (int attempt = 0; ; attempt++)
+        for (; ; attempt++)
         {
             ct.ThrowIfCancellationRequested();
             if (!exclusive()) throw Failure("bettergi-running");
@@ -46,7 +48,7 @@ internal sealed class WorldPreflight
                 code = "window-unverified";
             }
             // Allow one final check after the six bounded asynchronous restore/activate attempts.
-            if (attempt >= 6) throw Failure(code);
+            if (attempt >= lastCheck) throw Failure(code);
             string status = code switch
             {
                 "window-unverified" => "等待本会话唯一可验证的原神窗口",

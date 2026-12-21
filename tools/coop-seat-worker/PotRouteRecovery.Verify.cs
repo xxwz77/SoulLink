@@ -16,7 +16,7 @@ internal sealed partial class SeatNavigation
         foreach (var id in PotRoutes.Hashes.Keys)
         {
             var file = Directory.EnumerateFiles(folder, id + "*.json").Single();
-            var route = SeatRoute.ReadFileRoute(File.ReadAllBytes(file), "茜特菈莉", out _);
+            var route = SeatRoute.Read(file, "茜特菈莉");
             if (id == "08")
                 foreach (int number in new[] { 6, 12 })
                     Require(route[number - 1] is { SyncPoint: "", Strategy: not null, Commands.Count: > 0 });
@@ -43,8 +43,7 @@ internal sealed partial class SeatNavigation
                         if (i < progress.ReplayThrough)
                         {
                             Require(!LootPoint(nodes, i) && node.SyncPoint == "" && node.Strategy == null);
-                            if (original.Action == "stop_flying" || id == "07" && node.Id == 3 ||
-                                id == "10" && node.Id is 13 or 14)
+                            if (original.Action == "stop_flying" || id == "10" && node.Id is 7 or 8)
                                 Require(node == original);
                             else if (node.Type != "teleport")
                                 Require(node.Commands.Count == 0 && node.Action == "" &&

@@ -31,6 +31,8 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
     public bool Diagnostics { get; init; }
     public bool MavuikaTravel { get; init; }
     public bool RideEvents { get; init; }
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool PotRoutesV2 { get; init; }
     public bool ReloginUsed { get; init; }
     public CoordinatorTicket? Coordinator { get; init; }
     internal const string FileRouteCapability = "bgi-file-route-v1";
@@ -55,7 +57,7 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
     internal bool IsWorldProbe => ExitOnly && Settings == EnsureWorld && Seat == 0 && Root == "" &&
         Self == "" && Host == "" && Members is [] && Routes is [] && Avatar == "" && GamePath == null &&
         !Solo && !NotifyLaunch && !TestGuest && !Watch && TeamName == "" && !Rotation && !SaveScreenshots &&
-        !RideEvents && !ReloginUsed && !MavuikaTravel && Fight == null && FileRoute == null &&
+        !RideEvents && !PotRoutesV2 && !ReloginUsed && !MavuikaTravel && Fight == null && FileRoute == null &&
         RouteData == null && MapData == null && Coordinator == null && ModuleScript == null && PotRoleImages == null;
 
     internal bool IsGuestRelease => PotRoleImages == null && ModuleScript == null && FileRoute == null && Seat == 0 && ExitOnly && !TestGuest && !Solo && !NotifyLaunch &&
@@ -157,6 +159,7 @@ internal static class ExecutionDiagnostics
         "assets" => "正在校验执行资源",
         "game-check" => "正在检查本会话的游戏和 BetterGI",
         "window-restore" => "正在还原原神窗口",
+        "window-desktop" => "已发送 Win+D，正在切回原神",
         "game-path" => "正在核验已绑定的原神位置",
         "launch-wait" => "等待本机错峰启动",
         "game-launch" => "正在启动原神",
@@ -328,6 +331,7 @@ internal static class ExecutionDiagnostics
     {
         "等待原神前台窗口" => "capture",
         "正在还原原神窗口" => "window-restore",
+        "已发送 Win+D，正在切回原神" => "window-desktop",
         "等待本会话唯一可验证的原神窗口" => "window",
         "请保持原神窗口在前台" => "foreground",
         "等待原神窗口尺寸稳定（16:9）" => "geometry",
@@ -527,12 +531,23 @@ internal static class PotRoutes
     internal const string ExitProbe = "solo-exit-v1";
     internal const string Exited = "已验证退出联机并返回单人世界";
     internal const string AlreadySolo = "已验证游戏操作，当前已是单人世界，未测试退出";
-    public static readonly Dictionary<string, string> Hashes = new()
+    internal const string SnapshotV2 = "pot-routes-v2";
+    internal static bool ReviewedSlRoutes(Dictionary<string, byte[]> routes, string[] selected) =>
+        selected.All(id => Hashes.TryGetValue(id, out var hash) &&
+            routes.Where(pair => pair.Key.StartsWith(id, StringComparison.Ordinal)).Select(pair => pair.Value)
+                .ToArray() is [var bytes] && Convert.ToHexString(SHA256.HashData(bytes)) == hash);
+    internal static readonly Dictionary<string, string> LegacyHashes = new()
     {
         ["07"] = "A422A8609922B02E9ABAAABC82582DB595E204392F0DE018429DD6BB4709FDAD",
-        ["08"] = "B56F5BA063A299478E2D04CB931697EDC8BCC824E75B99815DC4879A1A6AD767",
         ["09"] = "394FAF7E3406DDE371F25EC50654E02FA33C292B33EA14B4DE632A038BD1EE84",
         ["10"] = "8D01C97AA9A15DC1D93E7803A000F9D2657341AEE4FC7A8E62FF5A59DBDD2578",
+    };
+    public static readonly Dictionary<string, string> Hashes = new()
+    {
+        ["07"] = "9C9F8DB474186377916ABF3C785011E8E6791C53C4519470E8B97E4C5CD89FF7",
+        ["08"] = "B56F5BA063A299478E2D04CB931697EDC8BCC824E75B99815DC4879A1A6AD767",
+        ["09"] = "877EF9F922A68B56B95E4EB370081CD1D001D2F9FA658717DADBB5E9B1582B1D",
+        ["10"] = "4D2DDA124EC43DF73369C35200AA8A0D9728E4A66AAF1AB1CBE7B4E8206FF6F3",
     };
 
     public static string Resolve(string folder, string id)
@@ -562,6 +577,7 @@ internal static class PotRoutes
 
     internal static bool ValidJob(Job job)
     {
+        if (job.PotRoutesV2 && (!job.Rotation || job.Solo || job.TestGuest || job.ExitOnly || job.FileRoute != null)) return false;
         if (job.PotRoleImages is { } images && (job.Solo || job.TestGuest || job.ExitOnly || job.Members == null ||
             images.Count is < 1 or > 3 || images.Any(p => !RequiresPeerCheck(job, p.Key) || !ValidRoleImage(p.Value)))) return false;
         if (job.ModuleScript != null || job.Fight != null && job.FileRoute == null) return false;

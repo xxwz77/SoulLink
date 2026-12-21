@@ -35,7 +35,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
     public object? GetService(Type serviceType) =>
         serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature =>
 #if !LEGACY_EXECUTOR_HOST
-            feature is GuestDispatch.Script or PotRoutes.RoleImagesV1 ||
+            feature is GuestDispatch.Script or PotRoutes.RoleImagesV1 or PotRoutes.SnapshotV2 ||
 #endif
             feature is Job.EnsureWorld or Job.FileRouteCapability or Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
         serviceType == typeof(PublicTask) ? (PublicTask)ExecuteFileAsync :
@@ -219,7 +219,8 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
 
     private async Task RunAsync(string id, Job job, Meeting? meeting, Action<string> report, Func<bool> authorized, CancellationToken ct,
         Func<CancellationToken, Task<IDisposable>>? dispatch = null,
-        Func<string, CancellationToken, Task>? rendezvous = null, bool readLegacyGamePath = false, bool moduleScript = false)
+        Func<string, CancellationToken, Task>? rendezvous = null, bool readLegacyGamePath = false, bool moduleScript = false,
+        byte[]? localPotSnapshot = null)
     {
         // Never execute code supplied by task JSON, profile data or editable route files.
         if (job.ModuleScript != null || !moduleScript && job.MatchImage != null) throw new InvalidDataException();
@@ -275,11 +276,13 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 if (!job.IsGuestRelease && job.FileRoute == null && !job.ExitOnly)
                 {
                     bool guest = job.TestGuest || job.Seat != 0;
-                    var snapshot = ModuleMessaging.ModuleData(guest ? "coop-dogfood" : "coop-pots",
-                        guest ? "guest-routes-v1" : "pot-routes-v1", id);
+                    var snapshot = localPotSnapshot ?? ModuleMessaging.ModuleData(guest ? "coop-dogfood" : "coop-pots",
+                        guest ? "guest-routes-v1" : job.PotRoutesV2 ? PotRoutes.SnapshotV2 : "pot-routes-v1", id);
                     routes = JsonSerializer.Deserialize<Dictionary<string,byte[]>>(snapshot);
                     if (routes == null || routes.Count == 0 || routes.Values.Sum(v => (long)v.Length) > Job.FileLimit)
                         throw new InvalidDataException("请核对路线文件及大小。");
+                    if (job.PotRoutesV2 && !PotRoutes.ReviewedSlRoutes(routes, job.Routes))
+                        throw new InvalidDataException("匹配后 SL 路线已变化，请重新匹配。");
                 }
 #endif
                 if (!Current()) throw new OperationCanceledException();
@@ -436,13 +439,29 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
         bool solo = jobs.Values.Any(j => j.Solo);
         if (solo ? jobs.Count != 1 : jobs.Count is < 2 or > 4) throw new InvalidDataException();
         var meeting = solo ? null : new Meeting(jobs.Keys);
+        byte[]? localPotSnapshot = null;
+#if !LEGACY_EXECUTOR_HOST
+        // Pin one snapshot for the whole local group, even across hot updates.
+        if (jobs.Values.First() is { FileRoute: null, TestGuest: false, ExitOnly: false })
+        {
+            if (!authorized() || ModuleMessaging.ProfileKey != profile) throw new OperationCanceledException();
+            var account = jobs.Keys.First();
+            try { localPotSnapshot = ModuleMessaging.ModuleData("coop-pots", PotRoutes.SnapshotV2, account); }
+            catch (NotSupportedException)
+            {
+                localPotSnapshot = ModuleMessaging.ModuleData("coop-pots", "pot-routes-v1", account);
+                progress(account, "联机罐子模块尚未支持 SL 路线，使用旧版路线。");
+            }
+        }
+#endif
         Exception? first = null;
         async Task Member(string id, Job job)
         {
             try
             {
                 await RunAsync(id, job, meeting, point => progress(id, point),
-                    () => ModuleMessaging.ProfileKey == profile && authorized(), group.Token, dispatch).ConfigureAwait(false);
+                    () => ModuleMessaging.ProfileKey == profile && authorized(), group.Token, dispatch,
+                    localPotSnapshot: localPotSnapshot).ConfigureAwait(false);
                 if (!job.ExitOnly) progress(id, "完成");
             }
             catch (Exception error)

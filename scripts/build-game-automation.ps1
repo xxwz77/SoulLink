@@ -43,7 +43,8 @@ function Invoke-SeatBuild {
 
 Invoke-SeatBuild build "$root/tools/coop-seat-pack" @common -o "$build/assets"
 $assetArgs = @("$build/assets/SeatAssets.dll", $source, $worker)
-if ($ReviewedPotRoutes) { $assetArgs += (Resolve-Path -LiteralPath $ReviewedPotRoutes).Path }
+if (!$ReviewedPotRoutes) { $ReviewedPotRoutes = "$root/bgi-scripts/AAA_联机罐子/assets/routes" }
+$assetArgs += (Resolve-Path -LiteralPath $ReviewedPotRoutes).Path
 Invoke-SeatBuild @assetArgs
 $patch = (Resolve-Path -LiteralPath $ReviewedMinimap).Path
 if ((Get-FileHash -Algorithm SHA256 -LiteralPath $patch).Hash -ne '93C40DA0F21D0DE7200E6CF154CF845588459ECDAF206761C965FF5B1676BD64') {

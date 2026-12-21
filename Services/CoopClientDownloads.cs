@@ -15,7 +15,7 @@ internal static class CoopClientDownloads
 {
     internal const string FileName = "SoulLink.CoopClient.exe";
     internal const string ReadmeName = "SoulLink.CoopClient.README.md";
-    internal const string Version = "1.2.0";
+    internal const string Version = "1.3.0";
     private static Uri Repository => DirectoryFor("coop", Version);
 
     private sealed record Release(string Version, long Size, string Sha256, string Signature);

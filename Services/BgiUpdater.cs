@@ -304,8 +304,8 @@ namespace SoulLink.Services
             void RequireClosed()
             {
                 installation.RequireCurrent(update, ct);
-                EnsureUpdateAssistantClosed(installation.Target);
-                using var process = InspectUpdateBgi(installation.Target);
+                EnsureUpdateAssistantClosed(installation.Target, ct);
+                using var process = InspectUpdateBgi(installation.Target, ct);
                 if (process != null)
                     throw new InvalidOperationException("目标 BetterGI 仍在运行，请退出该实例后重试。");
             }

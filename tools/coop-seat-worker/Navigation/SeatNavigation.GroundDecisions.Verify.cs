@@ -16,20 +16,13 @@ internal sealed partial class SeatNavigation
         reference.ObserveCamera(new(7,0), 24, 1, 0, 740);
         if (!reference.CanFollow(745)) throw new InvalidDataException("实际镜头回执未被采纳。");
         for (int goal = -180; goal <= 180; goal++)
+        for (int camera = 0; camera < 360; camera += 15)
         {
-            double camera = 0;
-            double? held = null;
-            for (int i = 0; i < 9; i++)
-            {
-                var (key, turn) = RouteCourse.FollowCamera(goal, camera, held);
-                if (Math.Abs(turn) > 24 || Math.Abs(SeatVision.AngleDifference(goal,camera+key)) > 36.01 ||
-                    Math.Abs(SeatVision.AngleDifference(goal,camera+key+turn)) > 36.01)
-                    throw new InvalidDataException("转向时按键偏离路线。");
-                camera += turn;
-                held = key;
-            }
-            if (held != 0 || Math.Abs(SeatVision.AngleDifference(goal,camera)) > 6)
-                throw new InvalidDataException("长段未转为正向移动。");
+            var (key, turn) = RouteCourse.FollowCamera(goal, camera, false);
+            if (key != 0 || Math.Abs(turn) > 180 ||
+                Math.Abs(SeatVision.AngleDifference(goal, camera + turn)) > 4 ||
+                RouteCourse.FollowCamera(goal, camera, true) != (0d, 0d))
+                throw new InvalidDataException("普通地面行进应只使用前进键，转向未确认时不得重复旋转。");
         }
     }
 
@@ -82,6 +75,9 @@ internal sealed partial class SeatNavigation
         Check(course.TryCorrection(new(6,1),45) && !course.TryCorrection(new(6,.97),45) &&
             !course.TryCorrection(new(6,1),180) && course.TryCorrection(new(4,1),45), "受阻方向局部记忆");
         VerifyFollowingCamera();
+#if SOLO_MAP_REPLAY
+        VerifyNearbyStopAsync().GetAwaiter().GetResult();
+#endif
         Console.WriteLine("Ground decisions: repeated wait, action barriers, fresh landing and camera feedback passed.");
     }
 }

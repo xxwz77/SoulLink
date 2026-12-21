@@ -339,6 +339,18 @@ internal sealed partial class CoopWaitRoomControl
         {
             try
             {
+                if (SupportsCapability(engine, PotRoutes.SnapshotV2))
+                {
+                    try
+                    {
+                        var data = ModuleMessaging.ModuleData("coop-pots", PotRoutes.SnapshotV2, account);
+                        var routes = JsonSerializer.Deserialize<Dictionary<string,byte[]>>(data);
+                        if (routes != null && PotRoutes.ReviewedSlRoutes(routes, job.Routes))
+                            job = job with { PotRoutesV2 = true };
+                        else progress(account, "SL 路线有自定义改动，在线匹配使用旧版路线。");
+                    }
+                    catch (NotSupportedException) { progress(account, "联机罐子模块尚未支持 SL 路线，使用旧版路线。"); }
+                }
                 await _roomSettingsApi.MatchAsync(session, account, job, room, room?.Invites?.GetValueOrDefault(job.Self), ExecuteRound, _launchSettings.Queue.WaitForGameAsync,
                     () => Current() && !group.IsCancellationRequested, message => progress(account, message), group.Token);
                 progress(account, "完成");

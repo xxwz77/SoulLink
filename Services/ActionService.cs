@@ -117,7 +117,7 @@ namespace SoulLink.Services
         }
 
         private static bool MissingBgiForeground(SystemLauncher.Result result) =>
-            result.Ok && result.BgiForegroundConfirmed != true;
+            result.Ok && result.BgiForegroundConfirmed != true && !result.BgiWindowReady;
 
         private static async Task<ExecResult> LaunchAsync(Target t, string exePath, string? arguments,
             CancellationToken ct, bool bringToForeground, ProgramLaunchMode? launchMode, string? workingDirectory = null)

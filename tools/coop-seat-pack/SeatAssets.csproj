@@ -7,6 +7,8 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <Content Include="../../bgi-scripts/AAA_联机罐子/assets/routes/0*.json" Link="ReviewedRoutes/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+    <Content Include="../../bgi-scripts/AAA_联机罐子/assets/routes/10*.json" Link="ReviewedRoutes/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../Plugins/GameAutomation/Protocol.cs" Link="Protocol.cs" />
     <Compile Include="../coop-seat-worker/Script/GuestScriptResources.cs" Link="GuestScriptResources.cs" />
     <PackageReference Include="OpenCvSharp4" Version="4.11.0.20250507" />

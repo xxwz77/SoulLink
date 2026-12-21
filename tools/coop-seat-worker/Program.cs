@@ -37,6 +37,8 @@ internal static class Program
         if (args is ["--check-bgi", var folder, .. var options] && options.Length <= 1)
             return BgiRouteAudit.Run(folder, options.FirstOrDefault());
 #if SOLO_MAP_REPLAY
+        if (args is ["--verify-nav3d" or "--inspect-nav3d" or "--replay-nav3d" or "--trace-nav3d" or "--build-nav3d-map" or "--preview-nav3d", ..])
+            return NavOffline.Run(args);
         if (args is ["--verify-cells", var cellDir]) return SeatNavigation.VerifyCells(cellDir);
         if (args is ["--bench-map", var dir, var variant]) return SeatNavigation.BenchMap(dir, variant);
         if (args is ["--probe-import" or "--probe-pans", var routesDir, var dataDir])
@@ -461,7 +463,7 @@ internal static class Program
         {
             stage(value + " · ");
             entry(value);
-        }, ct, consult, soloRecovery: job.Solo && !job.ExitOnly,
+        }, ct, () => !Running("BetterGI"), consult, soloRecovery: job.Solo && !job.ExitOnly,
            remoteLogin: job.RideEvents ? RemoteLogin : null);
         // Only capture the verified game window after login, never the desktop or credentials.
         using var shots = job.Solo && job.SaveScreenshots ? new DebugShots() : null;

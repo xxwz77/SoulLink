@@ -1,13 +1,15 @@
 using System.Runtime.InteropServices;
 using System.Security.Principal;
+using SoulLink.Services;
 
 namespace SoulLink.CoopSeat;
 
 internal sealed partial class GameWindow
 {
-    // Shared across cold-start window recreation. Never used for navigation or input.
-    internal sealed class StartupActivation
+    // Only before the first frame. Keep the shortcut budget across window recreation.
+    internal sealed class StartupActivation(Func<bool> exclusive, Func<bool> timeLeft, Action<string> report)
     {
+        private readonly StartupDesktopShortcut desktop = new();
         private uint? firstInput;
         private int attempts;
 
@@ -29,6 +31,24 @@ internal sealed partial class GameWindow
             if (!GetLastInputInfo(ref input) ||
                 !MayAttempt(input.Time, minimized, foreground == target, game.CanActivate())) return;
 
+            if (!exclusive())
+                throw new NavigationFailure("BetterGI 仍在运行，未接管游戏") { ReasonCode = "bettergi-running" };
+            // Count a failed request only when a subsequent poll still finds the
+            // window in the background. Leave time for both restore and activation.
+            if (desktop.ShouldTry(target, !minimized && attempts > 1 && attempts <= 4 && timeLeft()) &&
+                StartupDesktopShortcut.TryShow(foreground, input.Time, StillCurrent, game._ct, out uint tick))
+            {
+                firstInput = tick;
+                report("已发送 Win+D，正在切回原神");
+                return;
+            }
+            bool StillCurrent()
+            {
+                var candidate = FindWindow();
+                using var process = candidate.Process;
+                return candidate.Window == target && candidate.Pid == game._pid && exclusive() && timeLeft() &&
+                    game.CanActivate() && !IsIconic(target) && GetForegroundWindow() == foreground;
+            }
             // Restore asynchronously. The outer loop rechecks the actual HWND before capture.
             if (minimized)
             {

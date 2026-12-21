@@ -4,6 +4,9 @@
 *.csproj text
 *.md text
 *.json text
+# The route contract checks the original byte stream on every platform.
+bgi-scripts/AAA_联机罐子/assets/routes/*.json -text
+Plugins/CoopPots/Legacy/*.json -text
 *.dll binary
 *.ico binary
 *.png binary

@@ -44,6 +44,7 @@ namespace SoulLink.Services
             public string DispatchRoute { get; set; } = "";
             internal long LaunchFileTime { get; set; }
             internal bool? BgiForegroundConfirmed { get; set; }
+            internal bool BgiWindowReady { get; set; }
             internal bool BgiAlreadyRunning { get; set; }
 
             public static Result Fail(string msg) => new Result { Ok = false, Message = msg };
@@ -302,18 +303,15 @@ namespace SoulLink.Services
                 await App.PrepareRdpForBgiAsync(binding, Current, ct).ConfigureAwait(false);
                 if (prepareAfterStop != null && (!replaceExisting || !Current() || !prepareAfterStop(Current)))
                     return Result.Fail("无法确认写入本次 BetterGI 任务配置，未启动任务。");
+                long requestedUtcTicks = DateTime.UtcNow.Ticks;
                 var reply = await relay.SendAsync(new { Cmd = command, RoleBgi = request with
                     { CheckOnly = false, ExistingPid = existing?.Pid ?? 0 } },
                     25000, ct, Current).ConfigureAwait(false);
-                if (reply is not { Ok: true, Info: command, BgiChildPid: > 0 and <= int.MaxValue, BgiForegroundConfirmed: true })
-                    return new Result { Pid = reply?.BgiChildPid is > 0 and <= int.MaxValue ? (int)reply.BgiChildPid : 0,
-                        DispatchRoute = "角色代理",
-                        Message = string.IsNullOrWhiteSpace(reply?.Message) ? "未收到角色代理的 BetterGI 前台确认，请查看目标会话。" : reply.Message };
-                if (relay.AccountId is { Length: > 0 } accountId) BgiRuntimeStatus.ReportLaunchAccepted(accountId, binding.SessionId);
-                return new Result { Ok = true, Pid = (int)reply.BgiChildPid, DispatchRoute = "角色代理", BgiForegroundConfirmed = true,
-                    BgiAlreadyRunning = existing != null, Message = existing != null
-                        ? $"已有 BetterGI 窗口已取得前台（PID {reply.BgiChildPid}），已保留当前任务。"
-                        : $"角色代理已确认 BetterGI 窗口在前台（PID {reply.BgiChildPid}）。{guard.Message}" };
+                var result = RoleBgiLaunchReceipt.Read(reply, existing?.Pid ?? 0, binding.SessionId, binding.OwnerSid,
+                    request.Exe, requestedUtcTicks, () => !ct.IsCancellationRequested && Current(), guard.Message);
+                if (result.Ok && relay.AccountId is { Length: > 0 } accountId)
+                    BgiRuntimeStatus.ReportLaunchAccepted(accountId, binding.SessionId);
+                return result;
             }
             finally { gate.Release(); }
         }

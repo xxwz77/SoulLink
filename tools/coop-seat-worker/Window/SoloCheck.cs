@@ -905,6 +905,7 @@ internal sealed class SoloCheck : IGameWindow
     public void KeyUp(string key) => (movementKeys ?? throw new NotSupportedException()).Add("-" + key);
     public void Press(string key)
     {
+        if (key == "SPACE" && movementKeys != null) { movementKeys.Add("tap-SPACE"); return; }
         if (expectedInput.TryPeek(out var next) && next == key) { expectedInput.Dequeue(); return; }
         if (key != "Escape" || backs == null) throw new NotSupportedException();
         backs++;
@@ -930,12 +931,12 @@ internal sealed class SoloCheck : IGameWindow
     }
     public void MouseDown(string button)
     {
-        if (button == "right" && movementKeys != null) { movementKeys.Add("+right"); return; }
+        if (button is "right" or "middle" && movementKeys != null) { movementKeys.Add("+" + button); return; }
         if (button != "left" || expectedInput.Dequeue() != "preset-down") throw new NotSupportedException();
     }
     public void MouseUp(string button)
     {
-        if (button == "right" && movementKeys != null) { movementKeys.Add("-right"); return; }
+        if (button is "right" or "middle" && movementKeys != null) { movementKeys.Add("-" + button); return; }
         if (button != "left" || expectedInput.Dequeue() != "preset-up") throw new NotSupportedException();
     }
     public void Wheel(int delta)

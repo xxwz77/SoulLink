@@ -12,6 +12,7 @@
     <Compile Include="CoopManualHostTasksStubs.cs" />
     <Compile Include="../../Plugins/CoopDogfood/CoopManualHostTasks.cs" />
     <Compile Include="../../Plugins/CoopDogfood/CoopHostLaunchReceipt.cs" />
+    <Compile Include="../../Services/RoleBgiLaunchReceipt.cs" />
     <Compile Include="../../Views/CoopPresenceAccess.HostRecovery.cs" />
     <Compile Include="../../Views/CoopPresenceAccess.Waiting.cs" />
     <Compile Include="../../Services/BgiTaskArguments.cs" />

@@ -22,7 +22,8 @@ internal static partial class SessionExplorer
 
     internal sealed class BgiReadinessException(string message) : Exception(message);
 
-    internal static (uint Pid, LaunchForeground.Outcome? Foreground) RunRoleBgi(BgiRequest request, CancellationToken ct = default)
+    internal static (uint Pid, LaunchForeground.Outcome? Foreground, long ReadyStartUtcTicks) RunRoleBgi(
+        BgiRequest request, CancellationToken ct = default)
     {
         using var current = Process.GetCurrentProcess();
         using var identity = WindowsIdentity.GetCurrent(TokenAccessLevels.Query | TokenAccessLevels.Duplicate);
@@ -47,6 +48,7 @@ internal static partial class SessionExplorer
             throw new InvalidOperationException("目标 Windows 登录会话或桌面已变更。");
         LaunchForeground.DesktopSnapshot? desktop = null;
         LaunchForeground.Outcome? foreground = null;
+        long readyStartUtcTicks = 0;
         if (!request.CheckOnly)
         {
             desktop = LaunchForeground.CaptureDesktop(current.SessionId, request.Session.OwnerSid, out string diagnostic);
@@ -55,19 +57,20 @@ internal static partial class SessionExplorer
             {
                 if (!string.IsNullOrWhiteSpace(request.Arguments)) throw new BgiReadinessException("已有 BetterGI 的前台请求不能附带参数。");
                 return ((uint)request.ExistingPid, LaunchForeground.ActivateExistingBgi(request.ExistingPid, exe, desktop, ct,
-                    () => Inspect(current.SessionId) == request.Session));
+                    () => Inspect(current.SessionId) == request.Session), 0);
             }
         }
         uint pid = CreateDesktopChild(token, exe, $"\"{exe}\" {request.Arguments}", directory,
             useDesktopEnvironment: true, inheritRoleToken: true, checkOnly: request.CheckOnly,
             confirm: (process, childPid) =>
             {
-                var (readyPid, activated) = ConfirmRoleBgiWindow(
+                var (readyPid, activated, started) = ConfirmRoleBgiWindow(
                     process, childPid, exe, request.Session, user, logonId, elevated, desktop, ct);
+                readyStartUtcTicks = started;
                 foreground ??= activated;
                 return readyPid;
             });
-        return (pid, foreground);
+        return (pid, foreground, readyStartUtcTicks);
     }
 
     private sealed record RoleProcess(uint Pid, SafeProcessHandle Handle, long Creation, uint Parent = 0);
@@ -86,7 +89,7 @@ internal static partial class SessionExplorer
 
         try
         {
-            var (pid, foreground) = ConfirmBgiWindow(shell, shellPid, image, desktop.Session, desktop, ct,
+            var (pid, foreground, _) = ConfirmBgiWindow(shell, shellPid, image, desktop.Session, desktop, ct,
                 Matches, authorize, fromExplorer: true);
             return ((int)pid, foreground ?? new(false, "未收到 BetterGI 的前台确认。"));
         }
@@ -96,7 +99,7 @@ internal static partial class SessionExplorer
     internal static SafeProcessHandle OpenBgiExplorer(uint shellPid) =>
         OpenRoleProcess(0x1000 | 0x100000, false, shellPid);
 
-    private static (uint Pid, LaunchForeground.Outcome? Foreground) ConfirmRoleBgiWindow(SafeProcessHandle rootHandle,
+    private static (uint Pid, LaunchForeground.Outcome? Foreground, long ReadyStartUtcTicks) ConfirmRoleBgiWindow(SafeProcessHandle rootHandle,
         uint pid, string image, Binding binding, SecurityIdentifier user, long logonId, bool elevated,
         LaunchForeground.DesktopSnapshot? desktop, CancellationToken ct)
         => ConfirmBgiWindow(rootHandle, pid, image, binding, desktop, ct,
@@ -104,7 +107,7 @@ internal static partial class SessionExplorer
                 token => RdpFileDropProtocol.MatchesRoleLaunchToken(token, user, binding.SessionId, logonId, elevated)),
             () => true, fromExplorer: false);
 
-    private static (uint Pid, LaunchForeground.Outcome? Foreground) ConfirmBgiWindow(SafeProcessHandle rootHandle,
+    private static (uint Pid, LaunchForeground.Outcome? Foreground, long ReadyStartUtcTicks) ConfirmBgiWindow(SafeProcessHandle rootHandle,
         uint pid, string image, Binding binding, LaunchForeground.DesktopSnapshot? desktop, CancellationToken ct,
         Func<SafeProcessHandle, bool> matches, Func<bool> authorize, bool fromExplorer)
     {
@@ -166,9 +169,14 @@ internal static partial class SessionExplorer
                             LaunchForeground.ActivateWithin((int)windowPid, ready.Creation, desktop,
                                 RoleBgiStartupLimit, RoleBgiStartupLimit - timer.Elapsed, ct, StillAuthorized,
                                 useForegroundInputQueue: true);
+                        // Focus can be declined after new input. Only attest a new instance
+                        // while its verified process still has a responsive window.
+                        if (!fromExplorer && foreground is { Confirmed: false } &&
+                            LaunchForeground.FindResponsiveWindow((int)windowPid) == IntPtr.Zero)
+                            throw new BgiReadinessException("BetterGI 进程已创建，但未能再次确认窗口就绪。");
                         if (!StillAuthorized())
                             throw new BgiReadinessException("BetterGI 进程已创建，但前台确认期间目标进程或会话已变化。");
-                        return (windowPid, foreground);
+                        return (windowPid, foreground, DateTime.FromFileTimeUtc(ready.Creation).Ticks);
                     }
                 }
 

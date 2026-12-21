@@ -2,7 +2,7 @@ namespace SoulLink.CoopSeat;
 
 internal sealed partial class SeatNavigation
 {
-    // No altitude or collision map is available. Limit exploration to a short strip
+    // Local probes do not certify a collision or altitude. Stay in a short strip
     // inside this leg. Never cache inferred obstacles across floors, rides or users.
     private sealed class LocalPath
     {
@@ -37,7 +37,7 @@ internal sealed partial class SeatNavigation
 
         // A* with four neighbours prevents diagonal corner cutting. Only return the
         // next step: a probe can slide, overshoot or encounter another obstruction.
-        internal Cell? Next(Cell start)
+        internal Cell? Next(Cell start, bool forwardOnly = false)
         {
             if (start == Goal || !Inside(start)) return null;
             var open = new PriorityQueue<Cell, int>();
@@ -50,7 +50,7 @@ internal sealed partial class SeatNavigation
                 Visit(new(at.Along + 1, at.Side));
                 Visit(new(at.Along, at.Side + hand));
                 Visit(new(at.Along, at.Side - hand));
-                Visit(new(at.Along - 1, at.Side));
+                if (!forwardOnly) Visit(new(at.Along - 1, at.Side));
 
                 void Visit(Cell cell)
                 {
@@ -96,10 +96,89 @@ internal sealed partial class SeatNavigation
         }
     }
 
-    private async Task<bool> TryLocalPathAsync(GroundTrack track, SeatMovement movement, Pose blocked, int attempt, SceneReading? sight)
+    private sealed class BlockedSteps
+    {
+        private int count, heldMs;
+        private WorldPoint first;
+        internal bool Observe(WorldPoint from, WorldPoint to, int held)
+        {
+            if (count == 0) first = from;
+            if (held <= 0 || from.DistanceTo(to) > .20 || first.DistanceTo(to) > .30 ||
+                first.DistanceTo(from) > .30)
+            {
+                heldMs = count = 0;
+                return false;
+            }
+            heldMs += held;
+            if (++count < 3 || heldMs < 240) return false;
+            heldMs = count = 0;
+            return true;
+        }
+    }
+
+    // Shared by continuous steering and stop/recheck pulses. The budget belongs
+    // to this command, not to the current controller instance or rejoin attempt.
+    private int _groundReleases;
+    private async Task<bool> ReleaseGroundContactAsync(GroundTrack track, SeatMovement movement, Pose blocked)
+    {
+        if (_groundReleases >= 2 || !track.CanRelease(blocked) || _liftPickup != null ||
+            _confirmedMapLayer is not string layer || !SameMeasuredFloor(layer)) return false;
+        var line = track.Segment;
+        movement.Stop();
+        _game.ReleaseAll();
+        _bearing.Reset();
+        track.ResetSamples();
+        try
+        {
+            var pose = await StablePotFixAsync(line.End, movement, layer);
+            if (!SameMeasuredFloor(layer) || !track.CanRelease(pose) ||
+                pose.Point.DistanceTo(blocked.Point) > .35) return true;
+            if (_groundReleases++ == 0)
+            {
+                await CenterAsync(pose.Arrow);
+                await Task.Delay(315, _ct);
+                var start = await StablePotFixAsync(line.End, movement, layer);
+                if (!SameMeasuredFloor(layer) || !track.CanRelease(start) ||
+                    start.Point.DistanceTo(pose.Point) > .35 ||
+                    Math.Abs(SeatVision.AngleDifference(start.Arrow!.Value, pose.Arrow!.Value)) > 12) return true;
+                var chord = track.RejoinChord(start.Point, start.Arrow.Value);
+                var keys = DirectionKeys(chord);
+                var aim = ProjectMotion(start.Point, start.Arrow.Value + chord, 2);
+                if (line.Along(aim) <= line.Along(start.Point) ||
+                    line.Offset(aim) > Math.Max(RouteCourse.SoftHalfWidth, line.Offset(start.Point))) return false;
+                Diagnostic?.Invoke("route-release-jump");
+                SoloProgress?.Invoke("确认地面受阻，沿当前路段起跳脱困");
+                _ct.ThrowIfCancellationRequested();
+                movement.Hold(keys.First, keys.Second, false);
+                try
+                {
+                    await Task.Delay(95, _ct);
+                    _ct.ThrowIfCancellationRequested();
+                    _game.Press("SPACE");
+                    await Task.Delay(275, _ct);
+                }
+                finally { movement.Stop(); }
+                await Task.Delay(550, _ct);
+                var landed = await StablePotFixAsync(line.End, movement, layer);
+                if (!SameMeasuredFloor(layer) || !track.CanRelease(landed) ||
+                    landed.Point.DistanceTo(start.Point) > .5) return true;
+                pose = landed;
+                _groundReleases++;
+            }
+            Diagnostic?.Invoke("route-release-side");
+            await TryLocalPathAsync(track, movement, pose, 1, null, layer);
+            return true;
+        }
+        finally { movement.Stop(); _bearing.Reset(); groundPace.ForgetSpeed(); }
+    }
+
+    private async Task<bool> TryLocalPathAsync(GroundTrack track, SeatMovement movement, Pose blocked, int attempt, SceneReading? sight,
+        string? releaseLayer = null)
     {
         var line = track.Segment;
-        if (blocked.WaitMs != 0 || blocked.Motion != SeatMotion.Normal || !track.BackOnLine(blocked.Point) ||
+        bool release = releaseLayer != null;
+        bool Inside(Pose fix) => release ? track.CanRelease(fix) && SameMeasuredFloor(releaseLayer!) : track.BackOnLine(fix.Point);
+        if (blocked.WaitMs != 0 || blocked.Motion != SeatMotion.Normal || !Inside(blocked) ||
             blocked.Point.DistanceTo(line.End) < 6 || blocked.Arrow == null) return false;
         double speed = groundPace.Recent(Environment.TickCount64);
         movement.Stop();
@@ -114,8 +193,8 @@ internal sealed partial class SeatNavigation
                 return true;
             }
             await Task.Delay(120, _ct);
-            var pose = await ReadPositionAsync();
-            if (!track.Settled(blocked, pose) || !track.BackOnLine(pose.Point)) return true;
+            var pose = await ReadPositionAsync(false, movement, line.End);
+            if (!track.Settled(blocked, pose) || !Inside(pose)) return true;
             var axis = pose.Arrow!.Value;
             double relative = SeatVision.AngleDifference(TargetHeading(pose.Point, line.End), axis);
             int hand = (relative > 0 ? 1 : -1) * (attempt == 1 ? 1 : -1);
@@ -125,13 +204,23 @@ internal sealed partial class SeatNavigation
             SoloProgress?.Invoke("确认地面受阻，短距离绕行并重新核对路线");
             Diagnostic?.Invoke("local-path");
             await CenterAsync(axis);
+            if (release)
+            {
+                await Task.Delay(315, _ct);
+                var fresh = await StablePotFixAsync(line.End, movement, releaseLayer);
+                if (!Inside(fresh) || pose.Point.DistanceTo(fresh.Point) > .35 ||
+                    Math.Abs(SeatVision.AngleDifference(fresh.Arrow!.Value, axis)) > 12) return true;
+                pose = fresh;
+            }
+            double limit = release ? Math.Max(2.85, line.Offset(pose.Point) + .35) : 2.85;
             int stalled = 0;
             for (int i = 0; i < 10; ++i)
             {
                 var cell = plan.Nearest(pose.Point);
-                if (plan.Next(cell) is not { } step) break;
+                if (plan.Next(cell, release) is not { } step) break;
                 var aim = plan.Point(step);
-                if (!track.WithinReach(aim) || line.Offset(aim) > 2.85) { plan.Block(step); continue; }
+                if (!track.WithinReach(aim) || line.Offset(aim) > limit ||
+                    release && line.Along(aim) < line.Along(pose.Point) - .15) { plan.Block(step); continue; }
                 var keys = DirectionKeys(SeatVision.AngleDifference(TargetHeading(pose.Point, aim), axis));
                 double remaining = pose.Point.DistanceTo(aim);
                 int ms = GroundTrack.Pulse(remaining, speed > 0 ? speed : 7);
@@ -140,10 +229,11 @@ internal sealed partial class SeatNavigation
                 try { await Task.Delay(ms, _ct); }
                 finally { movement.Stop(); }
                 await Task.Delay(135, _ct);
-                var next = await ReadPositionAsync();
+                var next = await ReadPositionAsync(false, movement, line.End);
                 double advanced = next.Point.DistanceTo(pose.Point);
                 if (next.WaitMs != 0 || next.Motion != SeatMotion.Normal || next.Arrow == null ||
-                    advanced > 2.4 || !track.WithinReach(next.Point) || line.Offset(next.Point) > 2.85) break;
+                    advanced > 2.4 || !track.WithinReach(next.Point) || line.Offset(next.Point) > limit ||
+                    release && !SameMeasuredFloor(releaseLayer!)) break;
                 if (remaining - next.Point.DistanceTo(aim) < .22)
                 {
                     if (++stalled >= 2) { plan.Block(step); stalled = 0; }

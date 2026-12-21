@@ -6,7 +6,7 @@
     <DefineConstants Condition="'$(LegacyExecutorHost)' == 'true'">$(DefineConstants);LEGACY_EXECUTOR_HOST</DefineConstants>
     <!-- 7.11.0 supports the task API but predates the grouped sidebar. -->
     <DefineConstants Condition="'$(PreGroupExecutorHost)' == 'true'">$(DefineConstants);PRE_GROUP_EXECUTOR_HOST</DefineConstants>
-    <Version>1.0.288</Version>
+    <Version>1.0.298</Version>
     <DebugType>none</DebugType>
   </PropertyGroup>
   <ItemGroup>

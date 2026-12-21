@@ -17,6 +17,7 @@ internal static class App
 
 namespace SoulLink.Relay
 {
+    internal static class SessionExplorer { internal const string BgiCommand = "roleBgiStartV4"; }
     internal static class BgiSessionLaunch
     {
         internal static bool TryExecutable(string path, out string absolute)
@@ -102,10 +103,16 @@ namespace SoulLink.Services
             type == "OneDragon" ? ["本车失败", "手动 日常", "定时 日常"] : ["正常后续"];
     }
 
+    internal static class RelayClient
+    {
+        internal sealed record RelayResponse(bool Ok, string Info, uint BgiChildPid, bool? BgiForegroundConfirmed,
+            long? BgiReadyStartUtcTicks = null, string Message = "");
+    }
+
     internal static class SystemLauncher
     {
-        internal sealed record Result(bool Ok, string Message, int Pid = 0, bool SessionMismatch = false, bool BgiAlreadyRunning = false,
-            string DispatchRoute = "", bool? BgiForegroundConfirmed = null);
+        internal sealed record Result(bool Ok = false, string Message = "", int Pid = 0, bool SessionMismatch = false, bool BgiAlreadyRunning = false,
+            string DispatchRoute = "", bool? BgiForegroundConfirmed = null, bool BgiWindowReady = false);
         internal static readonly List<string> Launches = [];
         internal static Action? BeforeDispatch;
         internal static Task<Result> LaunchRoleBgiAsync(int sessionId, string ownerSid, string exe, string arguments,
@@ -135,7 +142,8 @@ namespace SoulLink.Services
             => throw new NotSupportedException();
         internal static SafeProcessHandle TryOpenLive(int pid) => new(new IntPtr(pid), ownsHandle: false);
         internal static string ReadImage(SafeProcessHandle process) => BgiPathResolver.Executable;
-        internal static bool MatchesLiveSession(SafeProcessHandle process, int pid, int session, long startedTicksUtc) => true;
+        internal static bool Exited;
+        internal static bool MatchesLiveSession(SafeProcessHandle process, int pid, int session, long startedTicksUtc) => !Exited;
     }
 
     internal static class BrokerSecurity

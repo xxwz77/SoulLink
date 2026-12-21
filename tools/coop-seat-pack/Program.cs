@@ -67,7 +67,7 @@ void IncludeRoute(string path)
         nodes++;
     }
 }
-var pots = args.Length == 3 ? Path.GetFullPath(args[2]) : Path.Combine(source, "GameTask/AutoHoeing/Assets/【额外狗粮】至冬-盗罐者");
+var pots = args.Length == 3 ? Path.GetFullPath(args[2]) : Path.Combine(AppContext.BaseDirectory, "ReviewedRoutes");
 foreach (string key in PotRoutes.Hashes.Keys)
 {
     var file = PotRoutes.Resolve(pots, key);
@@ -87,8 +87,8 @@ foreach (var area in new[] { "度假村", "智障厅", "踏鞴砂" })
         File.Copy(file, Path.Combine(bundled, Path.GetFileName(file)));
     }
 }
-// The four reviewed pot routes have 73 positions and the three final guest files have 18.
-if (nodes != 73 + 18) throw new InvalidDataException("占位与盗罐路线节点数不符。");
+// The four reviewed pot routes have 69 positions and the three final guest files have 18.
+if (nodes != 69 + 18) throw new InvalidDataException("占位与盗罐路线节点数不符。");
 // Preflight / recovery statue of the original guest script.
 Include(2297.3, -823.8);
 Include(-256.0605, 628.7695);

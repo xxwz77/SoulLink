@@ -2,13 +2,47 @@ using OpenCvSharp;
 using System.Reflection;
 using System.Text.Json;
 using SoulLink.CoopSeat;
+using SoulLink.Services;
+using System.Runtime.InteropServices;
 
-var startup = new GameWindow.StartupActivation();
+var shortcut = new StartupDesktopShortcut();
+if (shortcut.ShouldTry(1, false) || shortcut.ShouldTry(1, true) || shortcut.ShouldTry(2, true) ||
+    shortcut.ShouldTry(2, false) || shortcut.ShouldTry(2, true) || !shortcut.ShouldTry(2, true) ||
+    shortcut.ShouldTry(2, true) || shortcut.ShouldTry(3, true) || shortcut.ShouldTry(3, true))
+    throw new InvalidDataException("Win+D must require consecutive failures on one window and never toggle twice.");
+if (Marshal.OffsetOf<StartupDesktopShortcut.Input>("Key").ToInt32() != IntPtr.Size ||
+    Marshal.OffsetOf<StartupDesktopShortcut.Input>("Time").ToInt32() != IntPtr.Size + 8)
+    throw new InvalidDataException("Incorrect native keyboard layout.");
+for (uint sent = 0; sent <= 4; sent++)
+{
+    var delivered = new List<(ushort Key, uint Flags)>();
+    int calls = 0;
+    bool ok = StartupDesktopShortcut.SendChord(123, (count, keys, size) =>
+    {
+        if (size != (IntPtr.Size == 8 ? 40 : 28) || keys.Length != count ||
+            keys.Any(key => key.Type != 1 || key.Time != 123))
+            throw new InvalidDataException("Invalid keyboard input batch.");
+        uint accepted = calls++ == 0 ? sent : count;
+        delivered.AddRange(keys.Take((int)accepted).Select(x => (x.Key, x.Flags)));
+        return accepted;
+    });
+    (ushort, uint)[] expected = sent switch
+    {
+        0 => [],
+        1 => [(0x5B, 1), (0x5B, 3)],
+        _ => [(0x5B, 1), (0x44, 0), (0x44, 2), (0x5B, 3)]
+    };
+    if (ok != (sent == 4) || !delivered.SequenceEqual(expected))
+        throw new InvalidDataException("Partial shortcut input left a key pressed.");
+}
+Console.WriteLine("PASS Win+D fallback gating, keyboard ABI and partial-send cleanup.");
+
+var startup = new GameWindow.StartupActivation(() => true, () => true, _ => { });
 if (startup.MayAttempt(1, false, true, true) || startup.MayAttempt(1, false, false, false) ||
     !startup.MayAttempt(2, true, true, true) || !startup.MayAttempt(2, false, false, true) ||
     startup.MayAttempt(3, false, false, true))
     throw new InvalidDataException("Unsafe startup activation policy.");
-var blocked = new GameWindow.StartupActivation();
+var blocked = new GameWindow.StartupActivation(() => true, () => true, _ => { });
 if (Enumerable.Range(0, 20).Count(_ => blocked.MayAttempt(2, false, false, true)) != 6)
     throw new InvalidDataException("Unbounded foreground requests.");
 Console.WriteLine("PASS startup restore, foreground, owner, user input and retry bounds.");

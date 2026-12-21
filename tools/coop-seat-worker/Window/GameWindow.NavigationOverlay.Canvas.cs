@@ -20,6 +20,8 @@ internal sealed partial class GameWindow
 
             public void Dispose()
             {
+                _backdrop?.Dispose();
+                _backdrop = null;
                 if (_old != 0) SelectObject(_dc, _old);
                 if (_bitmap != 0) DeleteObject(_bitmap);
                 foreach (var font in _fonts.Values) DeleteObject(font);
@@ -106,6 +108,9 @@ internal sealed partial class GameWindow
                 foreach (var obstacle in view.Obstacles)
                     if (obstacle.Contour.Length >= 3) Include(obstacle.Bounds);
                 foreach (var label in _labels) Include(label.Materials == null && label.Hint == null ? label.Box : label.Box | label.Source);
+                if (view.Status != null) Include(StatusPanel);
+                if (view.Map != null) Include(MapPanel);
+                if (view.Map?.Surface?.Follow != null) Include(FollowPanel);
                 if (content.Width == 0) { ResetLayout(); return false; }
                 const int margin = 20;
                 var scaled = new Rect(Scale(content.X - margin), Scale(content.Y - margin),
@@ -135,7 +140,40 @@ internal sealed partial class GameWindow
                         Stroke(.48 + 1.65 * depth), LineTypes.AntiAlias);
                 }
                 DrawLabels(pixels);
-                return HasPath || faces.Any(o => o.Contour.Length >= 3) || _labels.Count != 0;
+                if (view.Status != null) DrawStatus(pixels, view.Status);
+                if (view.Map != null) DrawMap(pixels, view.Map);
+                if (view.Map?.Surface?.Follow is { } follow) DrawFollow(pixels, view.Map, follow);
+                return view.Status != null || view.Map != null || HasPath || faces.Any(o => o.Contour.Length >= 3) || _labels.Count != 0;
+            }
+
+            private static readonly Rect StatusPanel=new(24,265,400,167);
+            private unsafe void DrawStatus(Mat pixels,RunStatus status)
+            {
+                var p=Local(StatusPanel.TopLeft);
+                var box=new Rect(p,new Size(Scale(StatusPanel.Width),Scale(StatusPanel.Height)));
+                using var panel=new Mat(pixels,box);
+                panel.SetTo(new Scalar(36,25,14,213));
+                Cv2.Rectangle(panel,new Rect(0,0,Stroke(4),panel.Height),new Scalar(201,226,40,255),-1);
+                nint old=SelectObject(_dc,Font(Stroke(17)));
+                try
+                {
+                    void Row(string text,int y,uint ink)
+                    {
+                        var r=new NativeRect { Left=p.X+Scale(14),Right=p.X+Scale(389),
+                            Top=p.Y+Scale(y),Bottom=p.Y+Scale(y+25) };
+                        SetTextColor(_dc,ink);
+                        DrawTextW(_dc,text,-1,ref r,0x8824);
+                    }
+                    Row(status.Title,5,0xfff8ea);
+                    Row(status.Metrics,31,0xabea63);
+                    Row(status.Gpu,57,0xabea63);
+                    for(int i=0;i<status.Rows.Length;i++)
+                        Row(status.Rows[i],84+i*26,i==status.Rows.Length-1 ? 0xffffffu : 0xd9c8b5u);
+                }
+                finally { if(old!=0) SelectObject(_dc,old); GdiFlush(); }
+                for(int y=0;y<panel.Height;y++)
+                    foreach(ref var v in new Span<Vec4b>((void*)panel.Ptr(y),panel.Width))
+                        v.Item3=Math.Max(v.Item3,Math.Max((byte)213,Math.Max(v.Item0,Math.Max(v.Item1,v.Item2))));
             }
 
             internal static void VerifyMotion()

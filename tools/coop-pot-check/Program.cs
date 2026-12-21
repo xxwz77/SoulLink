@@ -12,21 +12,24 @@ static void Check(bool valid, string phase)
 
 // Derive expected meetings from the reviewed route nodes independently
 // of the compatibility adapter, including runs of co-located actions.
-static string[] Points(string route, bool compact)
+static string[] Points(string route, bool compact, bool sl = false)
 {
-    using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, route + ".slroute.json")));
-    var nodes = json.RootElement.GetProperty("steps").EnumerateArray().ToArray();
-    bool Same(int i, int j) => j >= 0 && j < nodes.Length &&
-        nodes[j].GetProperty("sync").GetString()!.StartsWith("fight_", StringComparison.Ordinal) &&
-        JsonElement.DeepEquals(nodes[i].GetProperty("at"), nodes[j].GetProperty("at"));
+    bool legacy = !sl && PotRoutes.LegacyHashes.ContainsKey(route);
+    var file = legacy ? "Legacy/" + route + ".json" : route + ".slroute.json";
+    using var json = JsonDocument.Parse(File.ReadAllBytes(Path.Combine(AppContext.BaseDirectory, file)));
+    var nodes = json.RootElement.GetProperty(legacy ? "positions" : "steps").EnumerateArray().ToArray();
+    string? Sync(int i) => nodes[i].TryGetProperty(legacy ? "sync_point_id" : "sync", out var id) ? id.GetString() : null;
+    bool Same(int i, int j) => i >= 0 && j < nodes.Length &&
+        Sync(i) is { Length: > 0 } && Sync(j) is { Length: > 0 } &&
+        nodes[j].GetProperty(legacy ? "action_params" : "arguments").GetString() == "wait(0.5)";
     var points = new List<string>();
     for (int i = 0; i < nodes.Length; i++)
     {
         var node = nodes[i];
-        if (!compact && node.GetProperty("kind").GetString() == "teleport")
+        if (!compact && node.GetProperty(legacy ? "type" : "kind").GetString() == "teleport")
             points.Add(route + "/tp_" + node.GetProperty("id").GetInt32());
-        if (node.GetProperty("sync").GetString() is not { Length: > 0 } fight) continue;
-        if (!compact || !Same(i, i - 1)) points.Add(route + "/" + fight);
+        if (Sync(i) is not { Length: > 0 } fight) continue;
+        if (!compact || !Same(i - 1, i)) points.Add(route + "/" + fight);
         if (!Same(i, i + 1)) points.Add(route + "/loot_" + fight[6..]);
     }
     points.Add(route + "/end");
@@ -34,24 +37,26 @@ static string[] Points(string route, bool compact)
 }
 
 foreach (var route in PotRoutes.Hashes.Keys)
+foreach (bool sl in new[] { false, true })
 {
-    var full = Points(route, false);
+    var full = Points(route, false, sl);
     foreach (bool compact in new[] { false, true })
     {
-        var input = Points(route, compact);
-        var plan = new PotSyncPlan(route);
+        if (sl && compact) continue;
+        var input = Points(route, compact, sl);
+        var plan = new PotSyncPlan(route, sl);
         Check(input.SelectMany(plan.Accept).SequenceEqual(full), "barriers " + route);
         for (int skip = 0; skip < input.Length - 1; skip++)
         {
             // An initial fight is also the legitimate compact format.
-            if (skip == 0 && !compact) continue;
-            plan = new PotSyncPlan(route);
+            if (skip == 0 && !compact && !sl) continue;
+            plan = new PotSyncPlan(route, sl);
             foreach (string next in input.Take(skip)) plan.Accept(next);
             try { plan.Accept(input[skip + 1]); throw new InvalidOperationException("accepted skipped point"); }
             catch (InvalidDataException) { }
         }
     }
-    var replay = new PotSyncPlan(route);
+    var replay = new PotSyncPlan(route, sl);
     foreach (string point in full)
     {
         Check(replay.Accept(point).Single() == point, "full");
@@ -59,7 +64,7 @@ foreach (var route in PotRoutes.Hashes.Keys)
     }
 }
 
-foreach (string mode in new[] { "legacy", "compact", "login", "stale-poll", "stale-report",
+foreach (string mode in new[] { "sl", "mixed", "old-service", "missing-version", "legacy", "compact", "login", "stale-poll", "stale-report",
                                "peer-abort", "worker-error", "poll-lost", "report-lost", "pickup-timeout", "cancel" })
     await Scenario(mode);
 // Exercise the actual heartbeat twice while the slower seat is still
@@ -79,15 +84,25 @@ static async Task Scenario(string mode)
     string[] members = ["100000001", "100000002", "100000003", "100000004"];
     string[] routes = ["07", "08", "09", "10"];
     int round = 1, generation = 0, skip = 0, passed = 0, attempts = 0, reports = 0, leaves = 0;
+    bool negotiate = mode is "sl" or "mixed" or "old-service" or "missing-version";
+    bool sl = mode == "sl";
+    int joins = 0;
     object Status() => new { state = "matched", count = 4, team, members, hosts = members,
+        routeVersion = sl ? 3 : mode == "mixed" || mode == "old-service" && attempts > 0 ? 2 : (int?)null,
         round, host = members[round - 1], passed, generation = mode == "legacy" ? (int?)null : generation, skipRoutes = skip };
     void Regroup() { generation = 1; skip = 1; passed = 0; }
-    string[] Expected() => ["ready", "party", .. routes.Skip(skip).SelectMany(route => Points(route, false))];
+    string[] Expected() => ["ready", "party", .. routes.Skip(skip).SelectMany(route => Points(route, false, sl))];
     object Reply(JsonElement body)
     {
         switch (body.GetProperty("op").GetString())
         {
+            case "join-v3":
+                Check(negotiate && ++joins == 1, "v3 negotiation");
+                if (mode == "old-service") return new HttpResponseMessage(HttpStatusCode.BadRequest)
+                    { Content = JsonContent.Create(new { error = "invalid_operation" }) };
+                return Status();
             case "join":
+                Check(!negotiate || mode == "old-service" && joins == 1, "unexpected fallback");
                 Check(body.GetProperty("avatar").GetString() == "未知角色", "blank avatar on join");
                 return Status();
             case "poll":
@@ -130,12 +145,13 @@ static async Task Scenario(string mode)
     }
     using var http = new HttpClient(new LocalTransport(Reply));
     var api = new CoopRoomSettingsApi(http);
-    var job = new Job("", 0, "", members[0], "", [], "", routes, null, Rotation: true);
+    var job = new Job("", 0, "", members[0], "", [], "", routes, null, Rotation: true) { PotRoutesV2 = negotiate };
     async Task Run(string id, string request, Action<string> progress, Func<CancellationToken, Task<IDisposable>> dispatch,
         Func<bool> current, Func<string, CancellationToken, Task> meet, CancellationToken ct)
     {
         ++attempts;
         var task = JsonSerializer.Deserialize<Job>(request)!;
+        Check(task.PotRoutesV2 == sl && mode != "missing-version", "confirmed route version required before dispatch");
         Check(task.Avatar == "" && task.Members[0] == members[round - 1] && task.Routes.SequenceEqual(routes.Skip(skip)) &&
             task.RideEvents == (mode != "legacy") && task.ReloginUsed == (mode is "login" or "double-login" && attempts > 1), "assignment");
         await meet("ready", ct);
@@ -148,7 +164,7 @@ static async Task Scenario(string mode)
         if (mode == "pickup-timeout" && attempts == 1) progress("ride:item:教官");
         foreach (var route in task.Routes)
         {
-            foreach (string point in Points(route, mode == "compact")) await meet(point, ct);
+            foreach (string point in Points(route, mode == "compact", sl)) await meet(point, ct);
             if (attempts != 1 || route != "07") continue;
             if (mode == "login" || concurrent)
             {
@@ -183,6 +199,7 @@ static async Task Scenario(string mode)
             _ => throw new InvalidOperationException(), () => true, _ => { }, cancel.Token);
         Check(round == 4 && attempts == (mode is "login" or "double-login" or "stale-poll" or "stale-report" ? 5 : 4), "rotation");
     }
+    catch (InvalidDataException) when (mode == "missing-version" && attempts == 0 && joins == 1) { return; }
     catch (InvalidDataException ex) when (mode is "peer-abort" or "login-abort" or "login-roster" &&
         ex.Data["SoulLink.GameAutomation.UserMessage"] is string) { }
     catch (IOException ex) when (mode is "worker-error" or "poll-lost" or "report-lost" or "login-failed" && ex.Message == "worker") { }
@@ -205,7 +222,8 @@ sealed class LocalTransport(Func<JsonElement, object> reply) : HttpMessageHandle
     protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
     {
         var data = await request.Content!.ReadFromJsonAsync<JsonElement>(ct);
-        return new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(reply(data)) };
+        var result = reply(data);
+        return result as HttpResponseMessage ?? new HttpResponseMessage(HttpStatusCode.OK) { Content = JsonContent.Create(result) };
     }
 }
 

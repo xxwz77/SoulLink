@@ -10,6 +10,8 @@ internal sealed record SeatWaypoint(int Id, WorldPoint Point, string Type, strin
     [System.Text.Json.Serialization.JsonInclude]
     internal string? Strategy { get; init; }
     [System.Text.Json.Serialization.JsonInclude]
+    internal bool RetryMapOnMiss { get; init; }
+    [System.Text.Json.Serialization.JsonInclude]
     internal string? RouteLog { get; init; }
     [System.Text.Json.Serialization.JsonInclude]
     internal bool LandingDelaySpecified { get; init; }
@@ -44,6 +46,17 @@ internal readonly record struct SeatCommand(string Name, string Key = "", int A 
 
 internal static partial class SeatRoute
 {
+    private static bool RetryOnMissingFix(JsonElement ext) =>
+        ext.ValueKind == JsonValueKind.Object && ext.EnumerateObject().All(p => p.Name == "misidentification" ||
+            (p.Name is "description" or "monster_tag" && p.Value.ValueKind == JsonValueKind.String && p.Value.GetString() == "")) &&
+        ext.TryGetProperty("misidentification", out var rule) && rule.ValueKind == JsonValueKind.Object &&
+        rule.EnumerateObject().Count() == 3 && rule.TryGetProperty("type", out var kinds) &&
+        kinds.ValueKind == JsonValueKind.Array && kinds.GetArrayLength() == 1 && kinds[0].ValueKind == JsonValueKind.String &&
+        kinds[0].GetString() == "unrecognized" && rule.TryGetProperty("handling_mode", out var mode) &&
+        mode.ValueKind == JsonValueKind.String && mode.GetString() == "mapRecognition" &&
+        rule.TryGetProperty("arrival_time", out var delay) && delay.ValueKind == JsonValueKind.Number &&
+        delay.TryGetInt32(out var ms) && ms == 0;
+
     private static readonly HashSet<string> MovementKeys = new(StringComparer.OrdinalIgnoreCase)
     {
         "W", "A", "S", "D", "E", "F", "Q", "R", "T", "SPACE", "SHIFT", "CTRL", "1", "2", "3", "4"
@@ -55,7 +68,7 @@ internal static partial class SeatRoute
             throw new ArgumentException("路线必须使用绝对路径。", nameof(fullPath));
 
         if (ExecutionData.Route(fullPath) is { } edited)
-            return ReadFileRoute(edited, avatar, out _);
+            return WithPotMeetings(ReadFileRoute(edited, avatar, out _), edited);
         var bytes = File.ReadAllBytes(fullPath);
         if (SharedCompute.Current is { } shared)
             return shared.Route(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)), avatar);
@@ -67,7 +80,22 @@ internal static partial class SeatRoute
         using var json = Document(bytes);
         if (json.RootElement.TryGetProperty("format", out _))
             return SoulRoute.Parse(bytes).Compile(avatar);
-        return ParseOriginal(json.RootElement, bytes, avatar, out _, null);
+        return WithPotMeetings(ParseOriginal(json.RootElement, bytes, avatar, out _, null), bytes);
+    }
+
+    // The reviewed SL exports omit the multiplayer labels. Only the pot
+    // snapshot/embedded route contract supplies them. Arbitrary BGI imports,
+    // named path skills and explicit synchronisation stay untouched.
+    internal static SeatWaypoint[] WithPotMeetings(SeatWaypoint[] nodes, byte[] bytes)
+    {
+        if (nodes.Any(n => n.SyncPoint.Length != 0) ||
+            !PotRoutes.Hashes.ContainsValue(Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes))))
+            return nodes;
+        int fight = 0;
+        for (int i = 0; i < nodes.Length; ++i)
+            if (nodes[i] is { Type: "target", Action: "combat_script" } node)
+                nodes[i] = node with { SyncPoint = "fight_" + ++fight };
+        return nodes;
     }
 
     internal static JsonDocument Document(byte[] bytes)
@@ -155,9 +183,11 @@ internal static partial class SeatRoute
             var action = GetString(item, "action");
             var parameters = GetString(item, "action_params");
             var sync = GetString(item, "sync_point_id");
+            bool retryMap = file && type is "path" or "target" &&
+                item.TryGetProperty("point_ext_params", out var rule) && RetryOnMissingFix(rule);
             if (collection || file)
             {
-                if (collection && sync.Length > 0 || item.TryGetProperty("point_ext_params", out var ext) && ext.ValueKind != JsonValueKind.Null)
+                if (collection && sync.Length > 0 || item.TryGetProperty("point_ext_params", out var ext) && ext.ValueKind != JsonValueKind.Null && !retryMap)
                     throw new NotSupportedException($"路线节点 {id} 需要额外的同步或异常处理规则。");
                 if (action is "" or "force_tp" && parameters.Length > 0)
                     throw new NotSupportedException($"路线节点 {id} 含无法解释的动作参数。");
@@ -218,6 +248,7 @@ internal static partial class SeatRoute
             var curve = CurveHandles.Parse(handles, bends, previous?.Point ?? default, point, id);
             points.Add(new SeatWaypoint(id, point, type, mode, action, sync, delay, commands)
             {
+                RetryMapOnMiss = retryMap,
                 Curve = curve,
                 Corridor = RouteCorridor.Read(item, previous, point, id, type, mode, layer),
                 EditorLayer = layer,

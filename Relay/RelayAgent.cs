@@ -823,6 +823,8 @@ namespace SoulLink.Relay
             public bool StillCapture { get; set; }
             public uint BgiChildPid { get; set; }
             public bool? BgiForegroundConfirmed { get; set; }
+            [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+            public long? BgiReadyStartUtcTicks { get; set; }
             public bool ProgramLaunch { get; set; }
             [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
             public bool RemoteMaskSupported { get; set; }
@@ -1087,13 +1089,16 @@ namespace SoulLink.Relay
                         {
                             try
                             {
-                                var (pid, foreground) = SessionExplorer.RunRoleBgi(roleBgi, relayLifetime.Token);
+                                var (pid, foreground, readyStart) = SessionExplorer.RunRoleBgi(roleBgi, relayLifetime.Token);
                                 if (foreground is { } activation)
                                     ApplicationLog.Write("BGI", $"角色启动 PID {pid} · 前台确认 {activation.Confirmed} · {activation.Diagnostic}");
                                 resp = new Response
                                 {
+                                    // Keep V4 Ok strict for older hosts. A positive stamp attests
+                                    // window readiness independently of the focus request.
                                     Ok = roleBgi.CheckOnly || foreground is { Confirmed: true },
                                     Info = req.Cmd, BgiChildPid = pid,
+                                    BgiReadyStartUtcTicks = readyStart,
                                     BgiForegroundConfirmed = foreground?.Confirmed,
                                     Message = foreground is { Confirmed: false } failed
                                         ? $"BetterGI 已创建（PID {pid}），未确认窗口取得前台。{failed.Diagnostic}" : ""

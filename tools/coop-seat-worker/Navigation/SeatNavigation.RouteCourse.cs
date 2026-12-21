@@ -146,6 +146,28 @@ internal sealed partial class SeatNavigation
                 TargetHeading(Segment.End, next.Point))) <
                 (Segment.Start.DistanceTo(Segment.End) > 2 && Segment.End.DistanceTo(next.Point) > 4 ? 115 : 45);
 
+        // Only a plain ground waypoint may be handed off early. Check
+        // the outgoing segment itself, including its finite start and end.
+        internal bool CanContinueFrom(SeatWaypoint node, SeatWaypoint? next, WorldPoint here)
+        {
+            if (next == null || !PlainGround(node, next) || next.TravelInterrupt != null ||
+                Segment.Curve != null || Segment.Corridor != null || next.Curve != null || next.Corridor != null ||
+                here.DistanceTo(node.Point) > GroundTarget.RestartDistance) return false;
+            var outgoing = new RouteSegment(node.Point, next.Point, Segment.Tolerance);
+            if (outgoing.Length < 2 || GroundTarget.Past(outgoing, here)) return false;
+            if (GroundTarget.Past(Segment, here))
+            {
+                // Allow the next leg's forward lookahead to merge from the side.
+                // Never issue a correction aimed backwards at the old vertex.
+                var ahead = outgoing.Ahead(here, Math.Clamp(outgoing.Offset(here), 1, 5));
+                return outgoing.Offset(here) <= GroundTarget.RestartDistance &&
+                    (here.DistanceTo(next.Point) <= GroundTarget.Radius ||
+                     outgoing.Along(ahead) > outgoing.Along(here));
+            }
+            return here.DistanceTo(node.Point) <= 2.6 && outgoing.Offset(here) <= outgoing.Tolerance &&
+                Math.Abs(SeatVision.AngleDifference(TargetHeading(here, next.Point), outgoing.Heading(0))) < 30;
+        }
+
         // Two fresh fixes at the edge of a short walk point can keep mapping
         // to the same minimap cell. Require progress along the incoming line.
         internal bool AtShortCorner(SeatWaypoint node, SeatWaypoint? next, WorldPoint here, WorldPoint prior)
@@ -528,19 +550,12 @@ internal sealed partial class SeatNavigation
                 Math.Abs(SeatVision.AngleDifference(desired, TargetHeading(current, projected))) <= 14;
         }
 
-        // A key change gives a known multiple of 45 degrees, independently of
-        // the player's mouse sensitivity. Only steer the residual with the mouse.
-        // Align the view in bounded steps. The chord straddles the camera
-        // rotation, so a rearward leg still advances while the view catches up.
-        internal static (double Chord, double Trim) FollowCamera(double desired, double axis, double? held)
+        // Camera-relative W is the only travel key on a normal ground leg.
+        // Suppress repeated mouse deltas until the preceding turn is observed.
+        internal static (double Chord, double Trim) FollowCamera(double desired, double axis, bool pending)
         {
             double error = SeatVision.AngleDifference(desired, axis);
-            if (Math.Abs(error) <= 6) return (0, 0);
-            double turn = Math.Clamp(error, -24, 24);
-            double mid = error - turn * .5;
-            double chord = held is double prior && Math.Abs(SeatVision.AngleDifference(mid, prior)) <= 24
-                ? prior : Math.Round(mid / 45) * 45;
-            return (chord, turn);
+            return (0, pending || Math.Abs(error) <= 4 ? 0 : error);
         }
 
         internal static (double Chord, double Trim) Select(double desired, double axis, double remaining,

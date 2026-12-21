@@ -12,5 +12,7 @@
     <Compile Include="../../Plugins/CoopDogfood/CoopRoomSettingsApi.History.cs" Link="History.cs" />
     <None Include="../coop-seat-worker/Navigation/Routes/*.slroute.json" Link="%(Filename)%(Extension)"
           CopyToOutputDirectory="PreserveNewest" />
+    <None Include="../../Plugins/CoopPots/Legacy/*.json" Link="Legacy/%(Filename)%(Extension)"
+          CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 </Project>

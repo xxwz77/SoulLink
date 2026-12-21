@@ -213,6 +213,21 @@ internal sealed partial class SeatNavigation
         }
     }
 
+    // Count one completed approach per key release. A single still frame,
+    // a missed read or a long approach stroke never consumes three attempts.
+    private sealed class PrecisionAttempts
+    {
+        private long last;
+        private int count;
+        internal bool Confirm(bool released, double remaining, long stamp)
+        {
+            if (!released || stamp <= last) return false;
+            last = stamp;
+            if (!double.IsFinite(remaining) || remaining > 1.35) { count = 0; return false; }
+            return ++count >= 3;
+        }
+    }
+
     private sealed class TargetProgress
     {
         private double best = double.PositiveInfinity;
@@ -237,13 +252,15 @@ internal sealed partial class SeatNavigation
     }
 
     private async Task SettleTargetAsync(RouteSegment line, SeatMovement movement,
-        bool allowTapLanding = false, bool waitOnly = false)
+        bool allowTapLanding = false, bool waitOnly = false, bool follow = false)
     {
         movement.Stop();
         GroundTarget NewStop() => new(line, allowTapLanding, waitOnly);
         var target = NewStop();
         int taps = 0;
         bool triedStroke = false;
+        bool alignedApproach = false, pressed = false;
+        var precision = new PrecisionAttempts();
         var progress = new TargetProgress();
         long started = Environment.TickCount64, released = started;
         while (Environment.TickCount64 - started < 16000)
@@ -276,6 +293,30 @@ internal sealed partial class SeatNavigation
                 released = Environment.TickCount64;
                 continue;
             }
+            if (follow && line.Curve == null && line.Corridor == null &&
+                precision.Confirm(pressed, line.Remaining(pose.Point), _lastMapFix))
+            {
+                Diagnostic?.Invoke("target-three");
+                _bearing.Reset();
+                return;
+            }
+            pressed = false;
+            if (follow && !alignedApproach && line.Curve == null && line.Corridor == null &&
+                line.Remaining(pose.Point) > 1.4 && pose.Forward is double facing && !_bearing.NeedsConfirmation)
+            {
+                alignedApproach = true;
+                double turn = SeatVision.AngleDifference(TargetHeading(pose.Point, line.End), facing);
+                if (Math.Abs(turn) > 12)
+                {
+                    long delay = _centerReadyAt - Environment.TickCount64;
+                    if (delay > 0) await Task.Delay((int)delay, _ct);
+                    if (Math.Abs(turn) > 120) await FaceLargeTurnAsync(pose.Point, line.End, turn);
+                    else await TurnAsync(turn, opening: true, hall: true);
+                    released = Environment.TickCount64;
+                    target = NewStop();
+                    continue;
+                }
+            }
             if (line.Curve == null && line.Corridor == null)
             {
                 switch (progress.Check(line.Remaining(pose.Point)))
@@ -305,6 +346,7 @@ internal sealed partial class SeatNavigation
                         int budget = target.StrokeBudget(from, strokeSpeed, Environment.TickCount64 - stamp);
                         if (budget == 0 || _bearing.NeedsConfirmation) break;
                         var direction = DirectionKeys(SeatVision.AngleDifference(TargetHeading(from, line.End), forward));
+                        if (follow && direction != ("W", null)) break;
                         _ct.ThrowIfCancellationRequested();
                         movement.Hold(direction.First, direction.Second, false);
                         long until = Environment.TickCount64 + budget;
@@ -338,6 +380,7 @@ internal sealed partial class SeatNavigation
                 target.Tap(pose.Point, axis) is not { } tap) break;
             _ct.ThrowIfCancellationRequested();
             Diagnostic?.Invoke(FormattableString.Invariant($"tap-{tap.Duration}-d{line.Remaining(pose.Point):F2}-{tap.First}{tap.Second}"));
+            pressed = true;
             movement.Hold(tap.First, tap.Second, false);
             try { await Task.Delay(tap.Duration, _ct); }
             finally { movement.Stop(); }

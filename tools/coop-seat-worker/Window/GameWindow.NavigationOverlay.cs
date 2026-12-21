@@ -15,8 +15,11 @@ internal sealed partial class GameWindow
         private readonly Thread _thread;
         private volatile bool _stop, _pathRendered;
         internal enum Mark { None, Turn, Strategy, Finish, Pickup }
+        private sealed record RunStatus(string Title, string[] Rows, string Metrics, string Gpu = "GPU 显存采样中");
+        private RunStatus _status = new("轻量执行器", [], "正在采样");
         private sealed record Frame(Point[] Line, int FeetY, int SpanPixels, SceneObstacle[] Obstacles,
-            SceneEntity[] Entities, long At, ScenePreview? Upcoming = null, ScenePreview? Current = null)
+            SceneEntity[] Entities, long At, ScenePreview? Upcoming = null, ScenePreview? Current = null,
+            RunStatus? Status = null, Tracker? Map = null)
         {
             internal long Expires => At + 350;
             internal bool Fresh(long now) => now >= At && now < Expires;
@@ -25,7 +28,7 @@ internal sealed partial class GameWindow
             // confidence may advance without changing any displayed pixels.
             internal bool SameScene(Frame other)
             {
-                if (Current != other.Current || Upcoming != other.Upcoming || FeetY != other.FeetY || SpanPixels != other.SpanPixels ||
+                if (Status != other.Status || Map != other.Map || Current != other.Current || Upcoming != other.Upcoming || FeetY != other.FeetY || SpanPixels != other.SpanPixels ||
                     Obstacles.Length != other.Obstacles.Length || Entities.Length != other.Entities.Length ||
                     !Line.AsSpan().SequenceEqual(other.Line)) return false;
                 for (int i = 0; i < Obstacles.Length; i++)
@@ -52,17 +55,42 @@ internal sealed partial class GameWindow
             _thread.Start();
         }
 
-        public void Begin(string title) => ClearPath();
-        public void Log(string value) { }
+        public void Begin(string title)
+        {
+            lock (_gate)
+            {
+                if (_stop) return;
+                _pathRendered = false;
+                _latest = null;
+                _tracker = null;
+                _status = _status with { Title = string.IsNullOrWhiteSpace(title) ? "地图追踪" : title, Rows = ["准备路线"] };
+                _wake.Set();
+            }
+        }
+
+        public void Log(string value)
+        {
+            if (string.IsNullOrWhiteSpace(value)) return;
+            value = value.Replace('\r', ' ').Replace('\n', ' ').Trim();
+            if (value.Length > 128) value = value[..128];
+            lock (_gate)
+            {
+                if (_stop || _status.Rows.LastOrDefault() == value) return;
+                _status = _status with { Rows = _status.Rows.Append(value).TakeLast(3).ToArray() };
+                _wake.Set();
+            }
+        }
 
         // No prediction or extension of an old frame during a temporary loss.
-        public void HoldPath() { }
+        public void HoldPath() => EndObservation();
 
         public void ClearPath()
         {
             lock (_gate)
             {
-                if (_stop || _latest == null) return;
+                if (_stop) return;
+                EndObservation();
+                if (_latest == null) return;
                 _latest = null;
                 _wake.Set();
             }
@@ -103,6 +131,10 @@ internal sealed partial class GameWindow
                 hwnd = CreateWindowExW(0x080800A8, "STATIC", "", 0x80000000, 0, 0, 1, 1, 0, 0, 0, 0);
                 if (hwnd == 0) return;
                 using var canvas = new Canvas();
+                using var process = System.Diagnostics.Process.GetCurrentProcess();
+                using var gpu = new WorkerGpuMemory();
+                long started = Environment.TickCount64, sampled = started;
+                var cpu = process.TotalProcessorTime;
                 nint[] handles = [_wake.SafeWaitHandle.DangerousGetHandle()];
                 long expires = 0;
                 NativePoint lastOrigin = default;
@@ -110,7 +142,8 @@ internal sealed partial class GameWindow
                 Rect previousClient = default;
                 while (!_stop)
                 {
-                    uint timeout = expires == 0 ? uint.MaxValue : (uint)Math.Max(0, expires - Environment.TickCount64);
+                    long now = Environment.TickCount64;
+                    uint timeout = (uint)Math.Clamp(Math.Min(expires, sampled + 1000) - now, 0, 350);
                     var signal = MsgWaitForMultipleObjects(1, handles, false, timeout, 0x04ff);
                     if (_stop || signal == uint.MaxValue) break;
                     while (PeekMessageW(out var msg, 0, 0, 0, 1))
@@ -118,35 +151,50 @@ internal sealed partial class GameWindow
                         if (msg.Id == 18) return;
                         DispatchMessageW(ref msg);
                     }
-                    if (signal == 1 && (expires == 0 || Environment.TickCount64 < expires)) continue;
-
-                    var view = _latest;
-                    if (view != null && view.Fresh(Environment.TickCount64) && InFront())
+                    long tick = Environment.TickCount64;
+                    if (tick - sampled >= 1000)
                     {
+                        process.Refresh();
+                        var total = process.TotalProcessorTime;
+                        double load = 100 * (total - cpu).TotalMilliseconds / ((tick - sampled) * Environment.ProcessorCount);
+                        string metrics = $"CPU {load:F1}%   内存 {process.WorkingSet64 / 1048576d:F0} MB   已运行 {(tick - started) / 1000} 秒";
+                        string memory = gpu.Read(tick);
+                        lock (_gate) _status = _status with { Metrics = metrics, Gpu = memory };
+                        sampled = tick;
+                        cpu = total;
+                    }
+                    if (InFront())
+                    {
+                        Frame view;
+                        lock (_gate)
+                        {
+                            if (_tracker is { Live: true } t && !t.Fresh(tick)) EndObservation();
+                            view = (_latest is { } scene && scene.Fresh(tick) ? scene :
+                                new Frame([], 0, 0, [], [], tick)) with { Status = _status, Map = _tracker };
+                        }
                         var (rect, origin) = _owner.ClientBounds();
                         if (rect.Width >= 480 && rect.Height >= 270)
                         {
-                            bool continuous = visible != null && view.At < expires;
-                            if (!continuous) canvas.ResetLayout();
-                            bool unchanged = continuous && rect == previousClient &&
-                                origin.X == lastOrigin.X && origin.Y == lastOrigin.Y && view.SameScene(visible!);
-                            bool content = unchanged || canvas.Paint(view, rect.Width, rect.Height);
-                            long now = Environment.TickCount64;
-                            // A replacement arriving during painting is already
-                            // queued. Do not pulse SW_HIDE between valid frames.
-                            if (!ReferenceEquals(view, _latest))
-                            {
-                                if (_latest is { } next && next.Fresh(now) && now < expires && InFront()) continue;
-                            }
-                            else if (content && !_stop && view.Fresh(now) && InFront() &&
+                            bool unchanged = visible != null && rect == previousClient &&
+                                origin.X == lastOrigin.X && origin.Y == lastOrigin.Y && view.SameScene(visible);
+                            if ((unchanged || canvas.Paint(view, rect.Width, rect.Height)) && !_stop && InFront() &&
                                 (unchanged || canvas.Publish(hwnd, origin)))
                             {
                                 if (visible == null) ShowWindow(hwnd, 8);
                                 if (!_pathRendered && canvas.HasPath && IsWindowVisible(hwnd)) _pathRendered = true;
-                                expires = view.Expires;
                                 visible = view;
+                                expires = view.Expires;
+                                if (view.Map is { Live: true } map) expires = Math.Min(expires, map.At + 650);
                                 lastOrigin = origin;
                                 previousClient = rect;
+                                continue;
+                            }
+                            // A skipped publish must not hide the previous map
+                            // while the target still owns the foreground.
+                            if (visible != null && !_stop && InFront() && rect == previousClient &&
+                                origin.X == lastOrigin.X && origin.Y == lastOrigin.Y)
+                            {
+                                expires = tick + 40;
                                 continue;
                             }
                         }
@@ -154,7 +202,7 @@ internal sealed partial class GameWindow
                     if (visible != null) ShowWindow(hwnd, 0);
                     canvas.ResetLayout();
                     visible = null;
-                    expires = 0;
+                    expires = tick + 350;
                 }
             }
             catch (Exception)
@@ -178,6 +226,7 @@ internal sealed partial class GameWindow
         internal static void Verify()
         {
             Canvas.VerifyMotion();
+            VerifyPanels();
             using var blank = Preview([], 804, 488, [], []);
             if (Cv2.Norm(blank) != 0) throw new InvalidDataException("空场景仍有覆盖。");
 

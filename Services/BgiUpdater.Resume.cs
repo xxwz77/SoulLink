@@ -82,14 +82,15 @@ public static partial class BgiUpdater
         }
 
         RequireTarget();
-        using var process = InspectUpdateBgi(target);
-        if (process == null || !BgiProcessProbe.TryRead(process, BgiProcessProbe.ReadStartedTicks, out long started))
+        using var process = InspectUpdateBgi(target, ct);
+        if (process == null || BgiProcessProbe.HasExited(process))
         {
             log(prefix + (resume ? "BGI 已停止运行，更新后无需恢复原任务" : "BGI 未运行，跳过关闭"));
             await CloseUpdateAssistantAsync(update, installation, log, settle: true, ct).ConfigureAwait(false);
             return task;
         }
 
+        long started = BgiProcessProbe.ReadStartedTicks(process.SafeHandle);
         if (resume)
         {
             try { task = await CaptureUpdateTaskAsync(target, process.Id, started, log, ct).ConfigureAwait(false); }
@@ -104,11 +105,11 @@ public static partial class BgiUpdater
         bool stillOwnsSelectedBgi()
         {
             RequireTarget();
-            using var current = InspectUpdateBgi(target);
+            using var current = InspectUpdateBgi(target, ct);
             if (current == null) return false;
-            if (current.Id != process.Id)
-                throw new InvalidOperationException("BetterGI 已被重新启动，无法继续关闭原进程，请重试更新。");
-            return true;
+            RequireTarget();
+            return BgiUpdateProcessScan.IsOriginalRunning(process.Id, started, current.Id,
+                BgiProcessProbe.ReadStartedTicks(current.SafeHandle), BgiProcessProbe.HasExited(process));
         }
 
         bool closedByUpdate = false;
@@ -227,7 +228,7 @@ public static partial class BgiUpdater
             log(prefix + "未能" + action + task.Label + "：" + result.Message);
             return false;
         }
-        if (result.BgiForegroundConfirmed != true || result.Pid <= 0)
+        if ((!result.BgiWindowReady && result.BgiForegroundConfirmed != true) || result.Pid <= 0)
         {
             log(prefix + "未能" + action + task.Label + "：" + SessionProgramLaunch.BgiForegroundFailure);
             return false;

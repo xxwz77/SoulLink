@@ -4,7 +4,7 @@
     <OutputType>WinExe</OutputType>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
-    <Version>1.0.288</Version>
+    <Version>1.0.298</Version>
     <AssemblyTitle>SoulLink 会话执行通道</AssemblyTitle>
     <AssemblyName>SoulLink.Worker</AssemblyName>
     <Description>SoulLink 轻量化BGI执行器</Description>
@@ -18,12 +18,14 @@
   </PropertyGroup>
   <ItemGroup Condition="'$(EnableSoloMapReplay)' != 'true'">
     <Compile Remove="Navigation/SeatTeleport.SoloVerify.cs" />
+    <Compile Remove="Navigation/Nav3D/**/*.cs" />
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="SoulLink.Coordinator" />
     <InternalsVisibleTo Include="SoulLink.GuestCheck" />
     <InternalsVisibleTo Include="SoulLink.MapPack" />
     <EmbeddedResource Include="Navigation/Routes/*.slroute.json" LogicalName="SoulLink.Route.%(Filename)%(Extension)" />
+    <Content Include="../../Plugins/CoopPots/Legacy/*.json" Link="Assets/routes/Legacy/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../Plugins/BgiAnomaly/Recognition/*.cs" />
     <PackageReference Include="OpenCvSharp4" Version="4.11.0.20250507" />
     <PackageReference Include="OpenCvSharp4.runtime.win" Version="4.11.0.20250507" />
@@ -42,6 +44,7 @@
     <Content Include="@(DropImage->'../../bgi-scripts/AAA_联机罐子/assets/targetItems/%(Identity).png')" Link="Assets/targetItems/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../bgi-scripts/AAA_联机罐子/assets/F_Dialogue.png" Link="Assets/F_Dialogue.png" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../Plugins/GameAutomation/Protocol.cs" Link="Protocol.cs"/>
+    <Compile Include="../../Services/StartupDesktopShortcut.cs" Link="StartupDesktopShortcut.cs" />
     <Compile Include="../../Plugins/GameAutomation/GameExecutable.cs" Link="GameExecutable.cs"/>
   </ItemGroup>
   <Target Name="OmitUnusedVideoDecoder" AfterTargets="ComputeFilesToPublish">

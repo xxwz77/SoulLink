@@ -25,6 +25,20 @@ try
     Check((await ActionService.ExecuteAsync(legacy, cfg)).Ok, "removed DEV fields return to normal launch");
     Expect("direct:42:--startOneDragon \"中文 计划\"");
     ExpectModes(ProgramLaunchMode.Explorer, ProgramLaunchMode.Explorer);
+    Fixture.ReadyWithoutFocus = true;
+    Check((await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok,
+        "scheduled action accepts an attested new role window without focus");
+    Expect("direct-focus:42:--startOneDragon \"中文 计划\"");
+    Check((await ActionService.LaunchFlowProgramAsync(account.Id, 42, "fixture-sid", executable, "--startGroups 111",
+        temporary, default, () => true, true, ProgramLaunchMode.ChildProcess)).Ok,
+        "a named task proceeds without a second dispatch when foreground was declined");
+    Expect("direct-focus:42:--startGroups 111");
+    ExpectModes(ProgramLaunchMode.Explorer, null);
+    CoopMainOnlineRuntime.RideActive = true;
+    Check(!(await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok, "an active ride still blocks task replacement");
+    Expect();
+    CoopMainOnlineRuntime.RideActive = false;
+    Fixture.ReadyWithoutFocus = false;
     foreach (var selected in new[] { ProgramLaunchMode.Explorer, ProgramLaunchMode.HiddenBat })
     {
         var explicitAction = new ActionItem { AccountId = account.Id, ExePath = executable, Arguments = "--startGroups 111",
@@ -486,11 +500,16 @@ namespace SoulLink.Models
 
 namespace SoulLink.Services
 {
+    internal static class CoopMainOnlineRuntime
+    {
+        internal static bool RideActive;
+        internal static string? BlockingRide(string accountId, string action) => RideActive ? "active ride" : null;
+    }
     internal static class Fixture
     {
         internal static readonly List<string> Calls = [];
         internal static readonly List<ProgramLaunchMode?> LaunchModes = [];
-        internal static bool UseDesktopHelper, HelperFails, PreparationFails, SubmittedOnly, TeaReceiptLost;
+        internal static bool UseDesktopHelper, HelperFails, PreparationFails, SubmittedOnly, TeaReceiptLost, ReadyWithoutFocus;
         internal static int ExistingBgiPid;
         internal static string BoundBgi = "";
         internal static string LastDesktopExe = "";
@@ -573,7 +592,7 @@ namespace SoulLink.Services
     internal static class SystemLauncher
     {
         internal record Result(bool Ok, int Pid, string Message, bool ViaBroker, string DispatchRoute = "", long ElapsedMs = 0,
-            bool? BgiForegroundConfirmed = null, bool BgiAlreadyRunning = false);
+            bool? BgiForegroundConfirmed = null, bool BgiAlreadyRunning = false, bool BgiWindowReady = false);
         internal static void EnablePrivileges() { }
         internal static bool IsElevated => true;
         internal static bool IsBatchFile(string? path)
@@ -602,6 +621,8 @@ namespace SoulLink.Services
             Fixture.LaunchModes.Add(launchMode);
             Fixture.LastWorkingDirectory = directory;
             if (Fixture.SubmittedOnly) return Task.FromResult(new Result(true, 123, "created by Explorer", false, "资源管理器"));
+            if (Fixture.ReadyWithoutFocus) return Task.FromResult(new Result(true, 123, "verified window", false, "角色代理",
+                BgiForegroundConfirmed: false, BgiWindowReady: true));
             return Task.FromResult(new Result(true, 123, "fake launch", false, BgiForegroundConfirmed: true));
         }
     }

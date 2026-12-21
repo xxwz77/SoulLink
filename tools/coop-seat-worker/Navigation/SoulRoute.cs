@@ -12,7 +12,11 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
 {
     internal sealed record MapSpec(string Name, WorldPoint Min, WorldPoint Max);
     internal sealed record SourceSpec(string Sha256, JsonElement Info);
-    internal sealed record Step(int Id, WorldPoint At, string Kind, string Move, string Action, string Arguments, string Sync);
+    internal sealed record Step(int Id, WorldPoint At, string Kind, string Move, string Action, string Arguments, string Sync)
+    {
+        [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        public JsonElement? PointExtension { get; init; }
+    }
     internal sealed record Vertex(int StepId, WorldPoint At, string Marker, string Pace, double RunAt, double PreciseAt)
     {
         [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
@@ -108,7 +112,7 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
         var root = JsonSerializer.SerializeToElement(new {
             info = new { map_name = Map.Name, name = Name },
             positions = Steps.Select(s => new { id=s.Id,x=s.At.X,y=s.At.Y,type=s.Kind,move_mode=s.Move,
-                action=s.Action,action_params=s.Arguments,sync_point_id=s.Sync })
+                action=s.Action,action_params=s.Arguments,sync_point_id=s.Sync,point_ext_params=s.PointExtension })
         });
         return SeatRoute.ReadBgi(root,avatar,[],file:true);
     }
@@ -119,17 +123,18 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
         var root = doc.RootElement;
         var info = root.GetProperty("info");
         static string Text(JsonElement e, string key) => e.TryGetProperty(key,out var p) ? p.GetString() ?? "" : "";
-        var nodes = SeatRoute.ReadBgi(root,Roles[0],bytes);
+        var nodes = SeatRoute.WithPotMeetings(SeatRoute.ReadBgi(root,Roles[0],bytes), bytes);
         var positions = root.GetProperty("positions").EnumerateArray().ToArray();
         if (nodes.Length != positions.Length || nodes.Any(n => n.DirectGlide))
             throw new NotSupportedException("该路线有专用传送或滑翔语义，无法无损转换");
         foreach (var x in positions)
             foreach (var field in x.EnumerateObject())
-                if (field.Name is not ("id" or "x" or "y" or "type" or "move_mode" or "action" or "action_params" or "sync_point_id" or "locked"))
+                if (field.Name is not ("id" or "x" or "y" or "type" or "move_mode" or "action" or "action_params" or "sync_point_id" or "locked" or "point_ext_params"))
                     throw new NotSupportedException("未识别的 BGI 节点字段 " + field.Name);
-        var steps = nodes.Select((n,j) => new Step(n.Id,n.Point,n.Type,n.Mode,n.Action,Text(positions[j],"action_params"),n.SyncPoint)).ToArray();
+        var steps = nodes.Select((n,j) => new Step(n.Id,n.Point,n.Type,n.Mode,n.Action,Text(positions[j],"action_params"),n.SyncPoint)
+            { PointExtension = positions[j].TryGetProperty("point_ext_params", out var ext) ? ext : null }).ToArray();
         var hash = Convert.ToHexString(SHA256.HashData(bytes));
-        var legs = SeatNavigation.BuildLegs(nodes,PotRoutes.Hashes.ContainsValue(hash));
+        var legs = SeatNavigation.BuildLegs(nodes,reviewed:false);
         var bounds = steps.Select(s => s.At).Concat(legs.SelectMany(l => l.Line.Select(v => v.At)))
             .Concat(legs.SelectMany(l => l.Corridors.SelectMany(c => c.Path))).ToArray();
         var map = new MapSpec("Teyvat",new(bounds.Min(p=>p.X)-64,bounds.Min(p=>p.Y)-64),
@@ -139,7 +144,7 @@ internal sealed record SoulRoute(string Format, int Version, string Name, SoulRo
         var read = Parse(output);
         foreach (var actor in Roles)
         {
-            var expected = SeatRoute.ReadBgi(root,actor,bytes,file:true);
+            var expected = SeatRoute.WithPotMeetings(SeatRoute.ReadBgi(root,actor,bytes,file:true), bytes);
             var actual = read.Compile(actor);
             if (actual.Length != expected.Length || expected.Where((n,i) =>
                 (n with { Commands = actual[i].Commands }) != actual[i] || !n.Commands.SequenceEqual(actual[i].Commands)).Any())

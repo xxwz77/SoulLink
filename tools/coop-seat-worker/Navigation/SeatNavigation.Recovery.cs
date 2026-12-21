@@ -170,9 +170,14 @@ internal sealed partial class SeatNavigation
 
     // The route owns the line. Never rebase it onto a noisy fix or a failed
     // sideways step. Each node owns its own history and recovery budget.
-    private sealed class GroundTrack(RouteSegment segment, bool followFile = false)
+    private sealed class GroundTrack(RouteSegment segment, bool followFile = false, bool allowRelease = false)
     {
         internal RouteSegment Segment { get; } = segment;
+        internal bool CanRelease(Pose fix) => allowRelease && followFile &&
+            Segment is { Corridor: null, Curve: null } && fix is { Motion: SeatMotion.Normal, WaitMs: 0, Arrow: double } &&
+            WithinReach(fix.Point) && Segment.Length - Segment.Along(fix.Point) >= 6 &&
+            Segment.Remaining(fix.Point) >= 6;
+
         private long? outside;
         private long last;
         private double best = double.PositiveInfinity;
@@ -237,7 +242,8 @@ internal sealed partial class SeatNavigation
             tolerance + Math.Clamp(4 + speed * .2, 4, 8);
 
         internal bool WithinReach(WorldPoint point) => Segment.Offset(point) <= (followFile
-            ? ReturnDistance(Segment.Tolerance, recoverySpeed)
+            ? Math.Max(Segment is { Curve: null, Corridor: null } ? GroundTarget.RestartDistance : 0,
+                ReturnDistance(Segment.Tolerance, recoverySpeed))
             : Math.Clamp(Segment.Tolerance + 2.5, 3.5, 5.5));
         internal bool BackOnLine(WorldPoint point) => Segment.Offset(point) <= Math.Max(.65, Segment.Tolerance * .7);
         // On the last few metres a tangent-based merge can overshoot the
@@ -317,6 +323,7 @@ internal sealed partial class SeatNavigation
         var current = await Stable();
         double speed = groundPace.Recent(Environment.TickCount64);
         int stalled = 0;
+        var blocked = new BlockedSteps();
         try
         {
             // Rotate the camera back to the measured actor heading before
@@ -363,6 +370,17 @@ internal sealed partial class SeatNavigation
                 var next = await Stable();
                 double gain = old - Gap(next.Point);
                 double moved = current.Point.DistanceTo(next.Point);
+                // Interrupted pulses never reach GroundStall's continuous-input timer.
+                // Require actual held keys and fresh, settled fixes on the same layer.
+                if (blocked.Observe(current.Point, next.Point, duration) && !track.BackOnLine(next.Point) &&
+                    !track.Reached(next.Point, radius) && await ReleaseGroundContactAsync(track, movement, next))
+                {
+                    current = await Stable();
+                    stalled = 0;
+                    center = true;
+                    speed = 0;
+                    continue;
+                }
                 axis = MeasuredAxis(current.Point, next.Point, next.Arrow, chord, axis);
                 if (gain >= .2)
                 {

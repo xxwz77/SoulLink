@@ -140,7 +140,8 @@ internal sealed partial class SeatNavigation
         foreach (var file in seats.Concat(pots))
         {
             var route = SeatRoute.Read(file, "万叶");
-            var submitted = SeatRoute.ReadFileRoute(File.ReadAllBytes(file), "万叶", out _);
+            var bytes = File.ReadAllBytes(file);
+            var submitted = SeatRoute.WithPotMeetings(SeatRoute.ReadFileRoute(bytes, "万叶", out _), bytes);
             if (System.Text.Json.JsonSerializer.Serialize(route) != System.Text.Json.JsonSerializer.Serialize(submitted) ||
                 !route.Zip(submitted).All(pair => ExecutionCommands(pair.First.Commands).SequenceEqual(ExecutionCommands(pair.Second.Commands))))
                 throw new InvalidDataException("同一文件经不同入口编译得到不同节点或动作。");
@@ -217,6 +218,13 @@ internal sealed partial class SeatNavigation
             BrakeForHeading(355,4) || BrakeForHeading(141,176) || !BrakeForHeading(140,176) ||
             CanAccelerate(130,176) || CanAccelerate(null,176) || !CanAccelerate(355,4))
             throw new InvalidDataException("长街偏航制动或转向确认错误");
+        byte[] LegacyBytes(string id)
+        {
+            var bytes = File.ReadAllBytes(Path.Combine(potFolder, "Legacy", id + ".json"));
+            if (Convert.ToHexString(System.Security.Cryptography.SHA256.HashData(bytes)) != PotRoutes.LegacyHashes[id])
+                throw new InvalidDataException("旧版罐子路线来源不一致");
+            return bytes;
+        }
         int nativePickups = 0;
         foreach (var input in pots)
         {
@@ -225,14 +233,33 @@ internal sealed partial class SeatNavigation
             if (System.Text.Json.JsonSerializer.Serialize(embedded) != System.Text.Json.JsonSerializer.Serialize(route))
                 throw new InvalidDataException("内置文件与当前转换结果不一致");
             var line = route.Legs.SelectMany(leg=>leg.Line).ToArray();
-            int[] expected = Path.GetFileName(input)[..2] switch
+            var id = Path.GetFileName(input)[..2];
+            int[] expected = id switch
             {
-                "07" => [5,10], "08" => [3,8,13,19,23,30,31,34],
-                "09" => [3,9], "10" => [3,9,16], _ => []
+                "07" => [4,9], "08" => [3,8,13,19,23,30,31,34],
+                "09" => [2,8], "10" => [3,10,14], _ => []
             };
             if (!line.Where(x=>x.Marker=="pickup").Select(x=>x.StepId).SequenceEqual(expected))
                 throw new InvalidDataException("组合路线拾取顺序不符");
-            if (expected[0] == 5 && (line.Length != 5 || line[3].At != WestAisle || line[1].At != WestApproach ||
+            if (!line.Select(v => (v.StepId, v.At)).SequenceEqual(route.Steps
+                .Where(s => s.Kind is "path" or "target").Select(s => (s.Id, s.At))))
+                throw new InvalidDataException("SL 回放必须保留原节点位置、顺序及所有异点等待");
+            if (route.Version!=2 || line.Any(x=>x.Pace=="sprint" && x.SprintMode!="tap") ||
+                route.Legs.Any(l=>l.Corridors.Length != 0))
+                throw new InvalidDataException("SL 回放不应使用旧版引导点或纠偏走廊");
+            if (id == "10")
+                foreach (var actor in new[]{"万叶","那维莱特","茜特菈莉","尼可","未指定角色"})
+                {
+                    var scripted = route.Compile(actor);
+                    if (!scripted.Where(n => n.Action == "stop_flying").Select(n => n.Id).SequenceEqual([9, 12]) ||
+                        !scripted.Where(n => n.RetryMapOnMiss).Select(n => n.Id).SequenceEqual([8]))
+                        throw new InvalidDataException("落地动作和地图重识别不得因角色而改变");
+                }
+
+            // Keep testing the previous export independently of SL playback.
+            line = BuildLegs(id == "08" ? route.Compile("万叶") : ExportFixture(id), reviewed:true)
+                .SelectMany(leg => leg.Line).ToArray();
+            if (id == "07" && (line.Length != 5 || line[3].At != WestAisle || line[1].At != WestApproach ||
                 line[1].Pace != "sprint" || line[2].At != WestFace ||
                 RouteProjection.Foot(new(2766.5,9432.5),new(2787,9452),WestApproach)
                     .DistanceTo(new(2766.5,9432.5)) < 4))
@@ -251,23 +278,14 @@ internal sealed partial class SeatNavigation
                     window.Stable(new(3030.5,9388.5),new(3029,9386)) ||
                     window.Stable(new(3028.5,9386.5),new(3028.5,9384.5)))
                     throw new InvalidDataException("落地复核窗口异常");
-                foreach (var actor in new[]{"万叶","那维莱特","茜特菈莉","尼可","未指定角色"})
-                {
-                    var scripted = route.Compile(actor);
-                    if (scripted.Single(s=>s.Id==15).Action!="stop_flying")
-                        throw new InvalidDataException("落地动作不应受角色影响");
-                }
             }
-            if (route.Version!=2 || line.Any(x=>x.Pace=="sprint" && x.SprintMode!="tap") ||
-                route.Legs.Any(l=>l.Corridors.Any(c=>!l.Line.Any(x=>x.At==c.Path[^1] && x.Steering=="straight"))))
-                throw new InvalidDataException("直行或冲刺模式缺失");
             nativePickups += expected.Length;
         }
         if (nativePickups != 15) throw new InvalidDataException("转换丢失拾取位置");
         foreach (var (id, fullCount, localCount) in new[] { ("07",9,5), ("08",25,17), ("09",9,5), ("10",12,7) })
         {
             var route = SeatRoute.Read(PotRoutes.Resolve(potFolder, id), "万叶");
-            if (id == "07") VerifyPotCorrection(route);
+            if (id == "07") VerifyPotCorrection(SeatRoute.Parse(LegacyBytes(id), "万叶"));
             foreach (bool full in new[] { true, false })
             {
                 var trace = new List<string>();
@@ -292,17 +310,30 @@ internal sealed partial class SeatNavigation
             {
                 var route = SeatRoute.Read(path, actor);
                 var starts = route.Where((_, i) => LootArrival(route, i)).Select(n => n.Point).ToArray();
-                var ends = route.Where((_, i) => LootPoint(route, i)).Select(n => n.Point);
-                if (!starts.SequenceEqual(ends)) throw new InvalidDataException("罐点到达与拾取结束不匹配");
+                bool scanning = false;
+                for (int i = 0; i < route.Length; i++)
+                {
+                    if (LootArrival(route, i))
+                    {
+                        if (scanning) throw new InvalidDataException("重复开始拾取");
+                        scanning = true;
+                    }
+                    if (LootPoint(route, i))
+                    {
+                        if (!scanning) throw new InvalidDataException("未开始拾取就结束");
+                        scanning = false;
+                    }
+                }
+                if (scanning) throw new InvalidDataException("罐点到达与拾取结束不匹配");
                 var rendered = route.SelectMany((node, j) => node.Type == "teleport"
-                    ? new RouteProjection(route,j+1,false).Pickups : Array.Empty<WorldPoint>());
+                    ? new RouteProjection(route,j+1,false,reviewed:false).Pickups : Array.Empty<WorldPoint>());
                 if (!rendered.SequenceEqual(starts)) throw new InvalidDataException("绿色点与实际拾取触发位置不符");
                 arrivals += starts.Length;
             }
             if (arrivals != 15) throw new InvalidDataException("到点拾取不应依赖角色技能");
         }
         if (loot != 15) throw new InvalidDataException("盗罐拾取同步点不完整。");
-        if (hints != 0 || all.Count != 91 || all.Count(node => node.Type == "teleport") != 10 || all.Count(node => node.SyncPoint.Length > 0) != 29 ||
+        if (hints != 0 || all.Count != 87 || all.Count(node => node.Type == "teleport") != 10 || all.Count(node => node.SyncPoint.Length > 0) != 29 ||
             !all.Any(node => node.Commands.Any(command => command.Name is "attack" or "bgi-attack")))
             throw new InvalidDataException("离线验证的路线节点、传送点、同步点或万叶动作覆盖不完整。");
         var cityRoute = SeatRoute.Read(pots.Single(path => Path.GetFileName(path).StartsWith("08", StringComparison.Ordinal)), "万叶");
@@ -320,7 +351,7 @@ internal sealed partial class SeatNavigation
         // It never supplies movement data to the live executor.
         SeatWaypoint[] ExportFixture(string id)
         {
-            var bytes = File.ReadAllBytes(PotRoutes.Resolve(potFolder, id));
+            var bytes = LegacyBytes(id);
             using var raw = SeatRoute.Document(bytes);
             return SeatRoute.ReadBgi(raw.RootElement, "万叶", bytes);
         }
@@ -407,9 +438,9 @@ internal sealed partial class SeatNavigation
         if (statue.Type != "Goddess" || statue.Country != "须弥" || !mini.ContainsFeatures(statue.Arrival))
             throw new InvalidDataException("占位脚本的须弥神像或定位特征缺失。");
         var companion = SeatRoute.Read(pots.Single(path => Path.GetFileName(path).StartsWith("07", StringComparison.Ordinal)), "琴");
-        if (companion.Length != 11 || companion.Count(node => node.SyncPoint.Length > 0) != 4 ||
-            companion.Any(node => node.Commands.Any(command => command.Name is "attack" or "bgi-attack")) ||
-            companion.Single(node => node.SyncPoint == "fight_1").Commands is not [{ Name: "wait", A: 500 }])
+        if (companion.Length != 10 || companion.Count(node => node.SyncPoint.Length > 0) != 4 ||
+            companion.Single(node => node.SyncPoint == "fight_1").Commands is not [{ Name: "wait", A: 200 }, { Name:"keydown", Key:"E" }, .., { Name:"wait", A:500 }] ||
+            companion.Single(node => node.SyncPoint == "fight_2").Commands is not [{ Name: "wait", A: 500 }])
             throw new InvalidDataException("琴未能沿 07 路线保留通用动作与联机同步点。");
 
         VerifyDrags(all.Where(n => n.Type == "teleport").Select(n => catalog.Resolve(n.Point, n.Action == "force_tp")));

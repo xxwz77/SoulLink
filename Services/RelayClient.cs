@@ -948,6 +948,7 @@ namespace SoulLink.Services
             public bool StillCapture { get; set; }
             public uint BgiChildPid { get; set; }
             public bool? BgiForegroundConfirmed { get; set; }
+            public long? BgiReadyStartUtcTicks { get; set; }
             public bool ProgramLaunch { get; set; }
             public bool RemoteMaskSupported { get; set; }
             public uint RemoteMaskPid { get; set; }

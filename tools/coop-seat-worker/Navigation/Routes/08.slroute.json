@@ -463,27 +463,14 @@
         {
           "stepId": 2,
           "at": {
-            "x": 2753,
-            "y": 9474.2
-          },
-          "marker": "none",
-          "pace": "sprint",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "straight",
-          "sprintMode": "tap"
-        },
-        {
-          "stepId": 2,
-          "at": {
             "x": 2744.1553,
             "y": 9477.7061
           },
-          "marker": "turn",
+          "marker": "none",
           "pace": "sprint",
           "runAt": 8,
           "preciseAt": 0,
-          "steering": "straight",
+          "steering": "guided",
           "sprintMode": "tap"
         },
         {
@@ -497,6 +484,18 @@
           "runAt": 0,
           "preciseAt": 4,
           "steering": "guided"
+        },
+        {
+          "stepId": 4,
+          "at": {
+            "x": 2737.124,
+            "y": 9492.1426
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy"
         },
         {
           "stepId": 5,
@@ -513,54 +512,27 @@
         {
           "stepId": 6,
           "at": {
-            "x": 2708.5,
-            "y": 9486.4
-          },
-          "marker": "turn",
-          "pace": "sprint",
-          "runAt": 8,
-          "preciseAt": 0,
-          "steering": "straight",
-          "sprintMode": "tap"
-        },
-        {
-          "stepId": 6,
-          "at": {
-            "x": 2674,
-            "y": 9465.6
+            "x": 2671.7617,
+            "y": 9461.875
           },
           "marker": "strategy",
           "pace": "sprint",
-          "runAt": 6,
+          "runAt": 8,
           "preciseAt": 4,
-          "steering": "straight",
+          "steering": "strategy",
           "sprintMode": "tap"
         },
         {
           "stepId": 7,
           "at": {
-            "x": 2667.9,
-            "y": 9459.5
-          },
-          "marker": "none",
-          "pace": "sprint",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "straight",
-          "sprintMode": "tap"
-        },
-        {
-          "stepId": 7,
-          "at": {
-            "x": 2665.8,
-            "y": 9456.8
+            "x": 2661.708,
+            "y": 9454.0723
           },
           "marker": "turn",
-          "pace": "sprint",
-          "runAt": 5,
+          "pace": "run",
+          "runAt": 0,
           "preciseAt": 0,
-          "steering": "straight",
-          "sprintMode": "tap"
+          "steering": "guided"
         },
         {
           "stepId": 8,
@@ -572,32 +544,46 @@
           "pace": "sprint",
           "runAt": 8,
           "preciseAt": 4,
-          "steering": "straight",
+          "steering": "guided",
+          "sprintMode": "tap"
+        },
+        {
+          "stepId": 9,
+          "at": {
+            "x": 2665.9502,
+            "y": 9440.7451
+          },
+          "marker": "strategy",
+          "pace": "sprint",
+          "runAt": 8,
+          "preciseAt": 4,
+          "steering": "strategy",
           "sprintMode": "tap"
         },
         {
           "stepId": 10,
           "at": {
-            "x": 2654.6,
-            "y": 9452.15
+            "x": 2648.2598,
+            "y": 9458.0039
           },
           "marker": "turn",
-          "pace": "precise",
+          "pace": "sprint",
+          "runAt": 8,
+          "preciseAt": 0,
+          "steering": "guided",
+          "sprintMode": "tap"
+        },
+        {
+          "stepId": 11,
+          "at": {
+            "x": 2650.8906,
+            "y": 9440.0352
+          },
+          "marker": "turn",
+          "pace": "run",
           "runAt": 0,
           "preciseAt": 0,
           "steering": "guided"
-        },
-        {
-          "stepId": 10,
-          "at": {
-            "x": 2648.8,
-            "y": 9449.7
-          },
-          "marker": "strategy",
-          "pace": "run",
-          "runAt": 0,
-          "preciseAt": 4,
-          "steering": "strategy"
         },
         {
           "stepId": 12,
@@ -605,11 +591,11 @@
             "x": 2663.0352,
             "y": 9442.3623
           },
-          "marker": "turn",
+          "marker": "strategy",
           "pace": "sprint",
           "runAt": 8,
-          "preciseAt": 0,
-          "steering": "straight",
+          "preciseAt": 4,
+          "steering": "strategy",
           "sprintMode": "tap"
         },
         {
@@ -622,8 +608,20 @@
           "pace": "sprint",
           "runAt": 8,
           "preciseAt": 4,
-          "steering": "straight",
+          "steering": "guided",
           "sprintMode": "tap"
+        },
+        {
+          "stepId": 14,
+          "at": {
+            "x": 2650.6348,
+            "y": 9459.6152
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy"
         },
         {
           "stepId": 15,
@@ -640,20 +638,20 @@
         {
           "stepId": 16,
           "at": {
-            "x": 2685,
-            "y": 9453.3
+            "x": 2686.3594,
+            "y": 9446.0273
           },
-          "marker": "turn",
+          "marker": "strategy",
           "pace": "run",
           "runAt": 0,
-          "preciseAt": 0,
-          "steering": "guided"
+          "preciseAt": 4,
+          "steering": "strategy"
         },
         {
           "stepId": 17,
           "at": {
-            "x": 2685.2,
-            "y": 9440.8
+            "x": 2675.665,
+            "y": 9440.6748
           },
           "marker": "strategy",
           "pace": "run",
@@ -664,10 +662,10 @@
         {
           "stepId": 18,
           "at": {
-            "x": 2662.5,
-            "y": 9426.8
+            "x": 2663.7275,
+            "y": 9425.9805
           },
-          "marker": "turn",
+          "marker": "none",
           "pace": "run",
           "runAt": 0,
           "preciseAt": 0,
@@ -686,34 +684,10 @@
           "steering": "guided"
         },
         {
-          "stepId": 21,
+          "stepId": 20,
           "at": {
-            "x": 2667.43,
-            "y": 9417.52
-          },
-          "marker": "none",
-          "pace": "run",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "guided"
-        },
-        {
-          "stepId": 21,
-          "at": {
-            "x": 2674.04,
-            "y": 9411.52
-          },
-          "marker": "none",
-          "pace": "run",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "guided"
-        },
-        {
-          "stepId": 21,
-          "at": {
-            "x": 2684,
-            "y": 9397.4
+            "x": 2661.3301,
+            "y": 9421.5225
           },
           "marker": "strategy",
           "pace": "run",
@@ -722,10 +696,22 @@
           "steering": "strategy"
         },
         {
+          "stepId": 21,
+          "at": {
+            "x": 2684.2598,
+            "y": 9395.8906
+          },
+          "marker": "none",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 0,
+          "steering": "guided"
+        },
+        {
           "stepId": 22,
           "at": {
-            "x": 2692.5,
-            "y": 9390.9
+            "x": 2694.0332,
+            "y": 9388.9775
           },
           "marker": "strategy",
           "pace": "run",
@@ -746,6 +732,18 @@
           "steering": "guided"
         },
         {
+          "stepId": 24,
+          "at": {
+            "x": 2695.6709,
+            "y": 9386.1328
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy"
+        },
+        {
           "stepId": 25,
           "at": {
             "x": 2698.46,
@@ -760,51 +758,14 @@
         {
           "stepId": 26,
           "at": {
-            "x": 2696.75,
-            "y": 9382.85
-          },
-          "marker": "none",
-          "pace": "run",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "guided"
-        },
-        {
-          "stepId": 26,
-          "at": {
-            "x": 2692.66,
-            "y": 9373.85
+            "x": 2694.0703,
+            "y": 9368.5244
           },
           "marker": "turn",
           "pace": "run",
           "runAt": 0,
           "preciseAt": 0,
           "steering": "guided"
-        },
-        {
-          "stepId": 26,
-          "at": {
-            "x": 2694.0703,
-            "y": 9368.5244
-          },
-          "marker": "none",
-          "pace": "run",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "guided"
-        },
-        {
-          "stepId": 27,
-          "at": {
-            "x": 2694.99,
-            "y": 9348.52
-          },
-          "marker": "none",
-          "pace": "sprint",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "guided",
-          "sprintMode": "tap"
         },
         {
           "stepId": 27,
@@ -816,44 +777,32 @@
           "pace": "sprint",
           "runAt": 11,
           "preciseAt": 0,
-          "steering": "straight",
+          "steering": "guided",
           "sprintMode": "tap"
         },
         {
           "stepId": 28,
           "at": {
-            "x": 2693.7,
-            "y": 9325.65
-          },
-          "marker": "strategy",
-          "pace": "precise",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "strategy"
-        },
-        {
-          "stepId": 29,
-          "at": {
-            "x": 2689.1,
-            "y": 9325.55
-          },
-          "marker": "strategy",
-          "pace": "precise",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "strategy"
-        },
-        {
-          "stepId": 29,
-          "at": {
-            "x": 2685,
-            "y": 9324.6
+            "x": 2692.873,
+            "y": 9324.9883
           },
           "marker": "none",
-          "pace": "precise",
+          "pace": "run",
           "runAt": 0,
           "preciseAt": 0,
           "steering": "guided"
+        },
+        {
+          "stepId": 29,
+          "at": {
+            "x": 2686.833,
+            "y": 9323.6953
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy"
         },
         {
           "stepId": 30,
@@ -870,18 +819,6 @@
         {
           "stepId": 31,
           "at": {
-            "x": 2682,
-            "y": 9329.2
-          },
-          "marker": "strategy",
-          "pace": "precise",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "strategy"
-        },
-        {
-          "stepId": 31,
-          "at": {
             "x": 2662.0781,
             "y": 9341.498
           },
@@ -889,8 +826,20 @@
           "pace": "sprint",
           "runAt": 8,
           "preciseAt": 4,
-          "steering": "straight",
+          "steering": "guided",
           "sprintMode": "tap"
+        },
+        {
+          "stepId": 32,
+          "at": {
+            "x": 2662.0781,
+            "y": 9341.498
+          },
+          "marker": "strategy",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "strategy"
         },
         {
           "stepId": 33,
@@ -907,18 +856,6 @@
         {
           "stepId": 34,
           "at": {
-            "x": 2666.4,
-            "y": 9331.06
-          },
-          "marker": "none",
-          "pace": "run",
-          "runAt": 0,
-          "preciseAt": 0,
-          "steering": "guided"
-        },
-        {
-          "stepId": 34,
-          "at": {
             "x": 2666.4805,
             "y": 9324.3291
           },
@@ -926,120 +863,22 @@
           "pace": "run",
           "runAt": 0,
           "preciseAt": 4,
-          "steering": "straight"
+          "steering": "guided"
+        },
+        {
+          "stepId": 35,
+          "at": {
+            "x": 2666.4805,
+            "y": 9324.3291
+          },
+          "marker": "finish",
+          "pace": "run",
+          "runAt": 0,
+          "preciseAt": 4,
+          "steering": "guided"
         }
       ],
-      "corridors": [
-        {
-          "path": [
-            {
-              "x": 2763.627,
-              "y": 9454.3154
-            },
-            {
-              "x": 2753,
-              "y": 9474.2
-            },
-            {
-              "x": 2744.1553,
-              "y": 9477.7061
-            }
-          ],
-          "tolerance": 1.6,
-          "limit": 5.5,
-          "ahead": 9
-        },
-        {
-          "path": [
-            {
-              "x": 2736.0684,
-              "y": 9487.5703
-            },
-            {
-              "x": 2708.5,
-              "y": 9486.4
-            }
-          ],
-          "tolerance": 1.6,
-          "limit": 5.5,
-          "ahead": 9
-        },
-        {
-          "path": [
-            {
-              "x": 2708.5,
-              "y": 9486.4
-            },
-            {
-              "x": 2674,
-              "y": 9465.6
-            }
-          ],
-          "tolerance": 1.6,
-          "limit": 5.5,
-          "ahead": 9
-        },
-        {
-          "path": [
-            {
-              "x": 2663.0352,
-              "y": 9442.3623
-            },
-            {
-              "x": 2650.6348,
-              "y": 9459.6152
-            }
-          ],
-          "tolerance": 1.6,
-          "limit": 5.5,
-          "ahead": 9
-        },
-        {
-          "path": [
-            {
-              "x": 2694.0703,
-              "y": 9368.5244
-            },
-            {
-              "x": 2699.665,
-              "y": 9327.0088
-            }
-          ],
-          "tolerance": 1.6,
-          "limit": 5.5,
-          "ahead": 9
-        },
-        {
-          "path": [
-            {
-              "x": 2682,
-              "y": 9329.2
-            },
-            {
-              "x": 2662.0781,
-              "y": 9341.498
-            }
-          ],
-          "tolerance": 1.6,
-          "limit": 5.5,
-          "ahead": 9
-        },
-        {
-          "path": [
-            {
-              "x": 2666.1211,
-              "y": 9339.0566
-            },
-            {
-              "x": 2666.4805,
-              "y": 9324.3291
-            }
-          ],
-          "tolerance": 1.6,
-          "limit": 5.5,
-          "ahead": 9
-        }
-      ]
+      "corridors": []
     }
   ]
 }
