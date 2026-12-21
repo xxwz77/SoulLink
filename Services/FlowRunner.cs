@@ -1017,10 +1017,11 @@ namespace SoulLink.Services
                         }
                         if (ReadLaunchMode(a) is not { } launchMode) return (false, "程序启动方式无效。");
                         string args;
+                        string? dragonName = null;
                         if (a.Type == FlowNodeType.ActStartOneDragon)
                         {
-                            string name = a.Get("name").Trim().Replace("\"", "");
-                            args = name.Length == 0 ? "--startOneDragon" : "--startOneDragon \"" + name + "\"";
+                            dragonName = a.Get("name").Trim().Replace("\"", "");
+                            args = dragonName.Length == 0 ? "--startOneDragon" : "--startOneDragon \"" + dragonName + "\"";
                         }
                         else
                         {
@@ -1029,9 +1030,15 @@ namespace SoulLink.Services
                             args = "--startGroups \"" + groups.Replace("\"", "") + "\"";
                         }
                         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
+                        var baseline = dragonName == null ? default : BgiDataCenter.ReadTaskLogBaseline(exe, DateTime.Now);
+                        var requested = DateTime.UtcNow;
                         var r = await ActionService.LaunchFlowProgramAsync(accountId, sessionId, ownerSid, exe, args, "", ct,
                             () => ownsSession() && MayLaunch(), bringToForeground, launchMode).ConfigureAwait(false);
-                        return (r.Ok, r.Message);
+                        if (!r.Ok || dragonName == null) return (r.Ok, r.Message);
+                        bool Current() => ownsSession() && MayLaunch() &&
+                            string.Equals(BgiExeOf(accountId, cfg), exe, StringComparison.OrdinalIgnoreCase);
+                        return await ConfirmDragonStartAsync(exe, dragonName, sessionId, ownerSid, r.LaunchedPid,
+                            launchMode, requested, baseline, Current, ct).ConfigureAwait(false);
                     }
                     case FlowNodeType.ActCloseGenshin:
                     {
@@ -1167,6 +1174,73 @@ namespace SoulLink.Services
             }
             catch (OperationCanceledException) { return (false, "应用退出，动作已取消"); }
             catch (Exception ex) { return (false, ex.Message); }
+        }
+
+        private static async Task<ActionOutcome> ConfirmDragonStartAsync(string exe, string name, int sessionId,
+            string ownerSid, int pid, ProgramLaunchMode mode, DateTime requested, BgiDataCenter.TaskLogBaseline baseline,
+            Func<bool> current, CancellationToken ct)
+        {
+            // A window receipt only proves launch. Keep an uncertain dispatch pending so
+            // another scan cannot automatically interrupt a task whose log is late.
+            ActionOutcome Unknown(string reason)
+            {
+                ApplicationLog.Write("BGI", $"operation=dragon-start pid={pid} result=unconfirmed reason={reason}", sessionId.ToString());
+                return new(false, "未确认本次一条龙是否开始，请先核对 BetterGI 任务状态。", true);
+            }
+            try
+            {
+                if (!current()) return Unknown("target-changed");
+                // The hidden BAT reports an exit code instead of a child PID.
+                if (pid <= 0 && mode == ProgramLaunchMode.HiddenBat)
+                {
+                    var candidates = BgiLogWatcher.DiscoverAll().Where(p => p.SessionId == sessionId &&
+                        string.Equals(p.ExePath, exe, StringComparison.OrdinalIgnoreCase)).ToList();
+                    if (candidates.Count == 1) pid = candidates[0].Pid;
+                }
+                if (pid <= 0) return Unknown("missing-pid");
+                using var process = BgiProcessProbe.TryOpenLive(pid);
+                if (process == null) return Unknown("process-exited");
+                long started = BgiProcessProbe.ReadStartedTicks(process);
+                var owner = BrokerSecurity.InspectProcess(pid);
+                if (started < requested.Ticks || started > DateTime.UtcNow.Ticks ||
+                    owner.SessionId != sessionId || owner.Sid != ownerSid ||
+                    !string.Equals(BgiProcessProbe.ReadImage(process), exe, StringComparison.OrdinalIgnoreCase))
+                    return Unknown("identity");
+
+                var read = BgiDataCenter.WatchDragonStart(new(exe, name, true, pid, new DateTime(started, DateTimeKind.Utc),
+                    baseline.Day, baseline.Offset, baseline.Identity, baseline.Fingerprint), sessionId);
+                var wait = Stopwatch.StartNew();
+                while (!ct.IsCancellationRequested)
+                {
+                    var state = read();
+                    if (state == BgiDragonStart.Waiting && wait.Elapsed < TimeSpan.FromSeconds(90) &&
+                        !BgiProcessProbe.Exited(process))
+                    {
+                        await Task.Delay(1000, ct).ConfigureAwait(false);
+                        if (!current()) return Unknown("target-changed");
+                        continue;
+                    }
+                    if (!current() || !BgiProcessProbe.MatchesLiveSession(process, pid, sessionId, started))
+                        return Unknown("target-changed");
+                    if (state is BgiDragonStart.Waiting or BgiDragonStart.Unavailable)
+                        return Unknown(state == BgiDragonStart.Waiting ? "timeout" : "unavailable");
+                    ApplicationLog.Write("BGI", $"operation=dragon-start pid={pid} result={state}", sessionId.ToString());
+                    return state switch
+                    {
+                        BgiDragonStart.Started => (true, "已确认本次一条龙开始执行。"),
+                        BgiDragonStart.GameMinimized => (false, "游戏窗口已最小化，一条龙未启动。请还原游戏窗口后重新运行。"),
+                        BgiDragonStart.Failed => (false, "BetterGI 报告一条龙启动失败，请检查前置动作和配置。"),
+                        BgiDragonStart.Cancelled => (false, "一条龙在启动阶段已取消。"),
+                        _ => Unknown("unexpected-state"),
+                    };
+                }
+            }
+            catch (Exception ex) when (BgiProcessProbe.IsProcessReadError(ex) ||
+                ex is UnauthorizedAccessException or IOException or OperationCanceledException or ArgumentException)
+            {
+                return Unknown(ex.GetType().Name);
+            }
+            return Unknown("cancelled");
         }
 
         /// <summary>

@@ -35,7 +35,7 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
     public object? GetService(Type serviceType) =>
         serviceType == typeof(Func<string, bool>) ? (Func<string, bool>)(feature =>
 #if !LEGACY_EXECUTOR_HOST
-            feature is GuestDispatch.Script or PotRoutes.RoleImagesV1 or PotRoutes.SnapshotV2 ||
+            feature is GuestDispatch.Script or GuestDispatch.RestartScript or PotRoutes.RoleImagesV1 or PotRoutes.SnapshotV2 ||
 #endif
             feature is Job.EnsureWorld or Job.FileRouteCapability or Job.DebugScreenshots or Job.DebugScreenshotPaths or PotRoutes.ExitProbe or PotRoutes.LeaveHost or PotRoutes.RotationV2 or GuestDispatch.V2) :
         serviceType == typeof(PublicTask) ? (PublicTask)ExecuteFileAsync :
@@ -207,23 +207,26 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
             if (!leave.IsGuestRelease) throw new InvalidDataException();
             return RunAsync(accountId, leave, null, onEvent, authorized, ct);
         }
-        if (operation is not (GuestDispatch.V1 or GuestDispatch.V2 or GuestDispatch.Script)) throw new UnauthorizedAccessException();
+        bool script = operation is GuestDispatch.Script or GuestDispatch.RestartScript;
+        if (!script && operation is not (GuestDispatch.V1 or GuestDispatch.V2)) throw new UnauthorizedAccessException();
         var job = JsonSerializer.Deserialize<Job>(request);
-        if (job is null || job.ModuleScript != null || !GuestDispatch.Accepts(operation, job) ||
-            (operation == GuestDispatch.Script ? job.MatchImage is not { Length: >= 33 and <= 131072 } : job.MatchImage != null))
+        if (job is null || job.ModuleScript != null || job.RestartGuest || !GuestDispatch.Accepts(operation, job) ||
+            (script ? job.MatchImage is not { Length: >= 33 and <= 131072 } : job.MatchImage != null))
             throw new InvalidDataException();
-        var saved = GameSettings.Read(ModuleMessaging.ProfileKey).GetValueOrDefault(accountId);
+        var profile = ModuleMessaging.ProfileKey;
+        var saved = GameSettings.Read(profile).GetValueOrDefault(accountId);
         return RunAsync(accountId, job with { Root = "", GamePath = saved?.GamePath }, null, onEvent, authorized, ct,
-            readLegacyGamePath: operation == GuestDispatch.V1, moduleScript: operation == GuestDispatch.Script);
+            readLegacyGamePath: operation == GuestDispatch.V1, moduleScript: script,
+            restartProfile: operation == GuestDispatch.RestartScript ? profile : null);
     }
 
     private async Task RunAsync(string id, Job job, Meeting? meeting, Action<string> report, Func<bool> authorized, CancellationToken ct,
         Func<CancellationToken, Task<IDisposable>>? dispatch = null,
         Func<string, CancellationToken, Task>? rendezvous = null, bool readLegacyGamePath = false, bool moduleScript = false,
-        byte[]? localPotSnapshot = null)
+        byte[]? localPotSnapshot = null, string? restartProfile = null)
     {
         // Never execute code supplied by task JSON, profile data or editable route files.
-        if (job.ModuleScript != null || !moduleScript && job.MatchImage != null) throw new InvalidDataException();
+        if (job.ModuleScript != null || job.RestartGuest || !moduleScript && job.MatchImage != null) throw new InvalidDataException();
 #if LEGACY_EXECUTOR_HOST
         if (moduleScript) throw new NotSupportedException();
 #endif
@@ -293,10 +296,12 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                 await Wire.Write(pipe, job with
                 {
                     GamePath = resolved, ModuleScript = script, Diagnostics = true, MapData = maps, RouteData = routes,
+                    RestartGuest = restartProfile != null,
                     Fight = strategy,
                     Coordinator = central > 0 ? new CoordinatorTicket(central, endpoint) : null
                 }, token).ConfigureAwait(false);
                 activity.Dispatched(verifiedUser);
+                bool mayRestart = restartProfile != null;
                 while (true)
                 {
                     var signal = await Wire.Read<Signal>(pipe, token).ConfigureAwait(false);
@@ -313,6 +318,15 @@ public sealed partial class GameAutomation : IDesktopWorkerModule,
                             break;
                         case Job.DiagnosticSignal when signal.Value.Length <= 40:
                             activity.WorkerDiagnostic(signal.Value);
+                            break;
+                        case "meet" when signal.Value == GuestDispatch.RestartScript && mayRestart && restartProfile != null:
+                            mayRestart = false;
+                            if (GameSettings.Read(restartProfile).GetValueOrDefault(id)?.GamePath != resolved)
+                                throw new OperationCanceledException();
+                            // Ask the originating ride to recheck the user's preference before granting one close.
+                            report(signal.Value);
+                            if (!Current()) throw new OperationCanceledException();
+                            await Wire.Write(pipe, new Signal("go", signal.Value), token).ConfigureAwait(false);
                             break;
                         case "meet" when signal.Value == "launch" && dispatch != null && turn == null:
                             report("等待本机错峰启动");

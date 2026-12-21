@@ -17,7 +17,8 @@ internal sealed class CoopLaunchSettings
         Dictionary<string, int>? IdleCloseMinutesByAccount = null,
         Dictionary<string, CoopMainRoleWindow>? RoleWindowByBinding = null,
         Dictionary<string, bool>? IndependentGuests = null,
-        Dictionary<string, Recovery?>? RecoveryByAccount = null)
+        Dictionary<string, Recovery?>? RecoveryByAccount = null,
+        Dictionary<string, bool>? StandbyRestartByAccount = null)
     {
         internal bool IsValid => Seconds is >= 1 and <= 30;
     }
@@ -33,6 +34,23 @@ internal sealed class CoopLaunchSettings
         _progress.TryGetValue(accountId, out var last) && last.Ride == ride ? last.Message : null;
 
     internal bool CloseGameBeforeLaunch(string accountId) => Current.CloseGameByAccount?.GetValueOrDefault(accountId) == true;
+    // A main account's existing departure preference only applies when hosting.
+    internal bool RestartGuest(string id, bool standby) => standby
+        ? Current.StandbyRestartByAccount?.GetValueOrDefault(id) == true : CloseGameBeforeLaunch(id);
+
+    internal void SaveGuestRestart(string id, bool standby, bool restart)
+    {
+        if (!standby)
+        {
+            SaveDeparture(id, restart, null);
+            return;
+        }
+        var options = Current;
+        var settings = new Dictionary<string, bool>(options.StandbyRestartByAccount ?? [], StringComparer.Ordinal);
+        if (restart) settings[id] = true;
+        else settings.Remove(id);
+        Save(options with { StandbyRestartByAccount = settings });
+    }
     internal bool IndependentGuest(string id) => Current.IndependentGuests?.GetValueOrDefault(id) == true;
     internal void SaveIndependentGuest(string id, bool enabled)
     {

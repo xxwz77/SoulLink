@@ -172,5 +172,47 @@ Check(string.Equals(da.DirectoryOf("User"),Path.Combine(a,"User"),StringComparis
    Completed(active + groupDone + Line(5, dragon, "一条龙执行失败") + dragonDone, BgiActiveTaskKind.OneDragon, "每日任务") == null &&
    Completed(active + groupDone + dragonDone, BgiActiveTaskKind.OneDragon, "其它计划") == null,
    "子配置组结束、失败和同进程的其它一条龙均不可作完成凭证");
+
+  Func<BgiDragonStart> Probe(string plan = "每日任务")
+  {
+   var baseline = BgiDataCenter.ReadTaskLogBaseline(exe, now);
+   return BgiDataCenter.WatchDragonStart(new(exe, plan, true, targetPid, start, baseline.Day,
+       baseline.Offset, baseline.Identity, baseline.Fingerprint), 4);
+  }
+  const string gate = "BetterGenshinImpact.GameTask.Common.TaskControl";
+  string selection = Line(0, oldDragon, "启用一条龙配置：每日任务", targetPid)
+    + Line(1, oldDragon, "启用任务总数量: 4", targetPid);
+  string native = Line(2, oldDragon, "一条龙任务执行: 1/2", targetPid);
+  string groups = Line(2, oldDragon, "配置组任务执行: 1/4", targetPid)
+    + Line(3, script, "配置组 \"采集\" 加载完成，共1个脚本，开始执行", targetPid);
+  string launched = Line(4, runner, "→ \"任务启动！\"", targetPid);
+  File.WriteAllText(file, selection + native);
+  var failure = Probe();
+  File.AppendAllText(file, selection + Line(2, gate, "游戏启动准备失败，未开始执行任务", targetPid + 1)
+    + native.Replace(":S4:", ":S5:") + native.Replace(":T1]", ":T2]") + Line(2, script, "一条龙执行失败", targetPid));
+  Check(failure() == BgiDragonStart.Waiting, "旧运行、选择配置、其他进程、会话、实例及脚本文案都不能确认启动结果");
+  File.AppendAllText(file, Line(3, gate, "游戏启动准备失败，未开始执行任务：\"游戏窗口不能最小化\"", targetPid)
+    + Line(4, oldDragon, "一条龙执行失败", targetPid));
+  Check(failure() == BgiDragonStart.GameMinimized, "识别前台回执之前的最小化失败并保留具体原因");
+  var success = Probe();
+  File.AppendAllText(file, selection + groups + launched.TrimEnd());
+  Check(success() == BgiDragonStart.Waiting, "配置组分派与未写完的启动行不能提前计成功");
+  File.AppendAllText(file, "\r\n");
+  Check(success() == BgiDragonStart.Started && failure() == BgiDragonStart.GameMinimized,
+    "新的子任务启动可确认本次一条龙，不能覆盖上次启动失败");
+  var wrong = Probe("另一配置");
+  var defaultPlan = Probe("");
+  File.AppendAllText(file, (selection + native).Replace(oldDragon, dragon));
+  Check(wrong() == BgiDragonStart.Unavailable && defaultPlan() == BgiDragonStart.Started,
+    "具名任务必须匹配，默认一条龙支持原生步骤");
+  var cancelled = Probe();
+  File.AppendAllText(file, selection + Line(2, oldDragon, "一条龙在启动阶段被取消", targetPid) + native);
+  Check(cancelled() == BgiDragonStart.Cancelled, "启动取消后不能沿用新的任务证据");
+  var failed = Probe();
+  File.AppendAllText(file, selection + Line(2, oldDragon, "一条龙执行失败", targetPid));
+  Check(failed() == BgiDragonStart.Failed, "即使没有前置异常详情，也识别明确失败");
+  var reset = Probe();
+  File.WriteAllText(file, selection + native);
+  Check(reset() == BgiDragonStart.Unavailable, "日志重写时不接受新文件的成功记录");
  }
 }

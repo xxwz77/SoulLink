@@ -13,6 +13,8 @@
     <Compile Include="..\..\Services\BgiDataCenter.cs" />
     <Compile Include="..\..\Services\BgiPathResolver.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.ActiveTask.cs" />
+    <Compile Include="..\..\Services\BgiDataCenter.TaskCompletion.cs" />
+    <Compile Include="..\..\Services\BgiLogReadCursor.cs" />
     <Compile Include="..\..\Services\BgiDailyLogProbe.cs" />
     <Compile Include="..\..\Services\BgiLogParser.cs" />
     <Compile Include="..\..\Services\BgiLogParser.CoopSeat.cs" />

@@ -238,25 +238,6 @@ internal sealed partial class SeatVision(string bgiRoot) : GameTemplates(bgiRoot
         return null;
     }
 
-    // 1920x1080 normalized HUD. A dimmed icon retains the white key label.
-    internal static bool HasActiveT(Mat frame) =>
-        Pixels(frame, new(1476, 977, 48, 46), new(0, 75, 215), new(145, 195, 255)) >= 1100 &&
-        Pixels(frame, new(1484, 984, 32, 32), new(155, 206, 220), Scalar.All(255)) >= 300 &&
-        KeyCap(frame, 1485);
-
-    // The key labels reappear while the transformation animation still locks
-    // movement. The exit glyph itself lights up only after control is returned.
-    internal bool CanLaunch(Mat frame) =>
-        KeyCap(frame, 1292) && !KeyCap(frame, 1397) && HasTransformedControls(frame) &&
-        Pixels(frame, new(1792, 960, 56, 56), Scalar.All(190), Scalar.All(255)) >= 500;
-
-    // On lift-off the secondary mouse action disappears and the R slot moves
-    // one position right. A lit Space ring alone is only input feedback.
-    internal bool Lifted(Mat frame) => KeyCap(frame, 1397) && HasTransformedControls(frame);
-
-    private bool HasTransformedControls(Mat frame) =>
-        GroundControls(frame) && Find(frame, "key_space.png", MotionKeys, element: true, minimum: 0.80) != null;
-
     private static bool GroundControls(Mat frame) =>
         (KeyCap(frame, 1292) || KeyCap(frame, 1397)) && !KeyCap(frame, 1485) && KeyCap(frame, 1807);
 

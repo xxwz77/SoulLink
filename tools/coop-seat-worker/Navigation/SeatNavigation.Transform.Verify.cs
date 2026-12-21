@@ -1,60 +1,9 @@
-using OpenCvSharp;
-
 namespace SoulLink.CoopSeat;
 
 internal sealed partial class SeatNavigation
 {
     private static void VerifyTransform()
     {
-        static Mat Render(int dx = 0, int dy = 0, double scale = 1, char key = 'T', bool lit = true)
-        {
-            var frame = new Mat(1080, 1920, MatType.CV_8UC3, Scalar.All(40));
-            int S(int n) => (int)Math.Round(n * scale);
-            int x = 1500 + dx, y = 1039 + dy;
-            var center = new Point(x, y - S(39));
-            Cv2.Circle(frame, center, S(27), lit ? new Scalar(35, 136, 248) : new Scalar(20, 85, 153), -1);
-            Cv2.Circle(frame, center, S(11), new Scalar(213, 236, 248), -1);
-            void Box(int left, int top, int width, int height, int shade = 55) =>
-                Cv2.Rectangle(frame, new Rect(x + S(left), y + S(top), S(width), S(height)), Scalar.All(shade), -1);
-            if (key != '-') Box(-15, -13, 30, 26, 249);
-            if (key is 'T' or 'E') Box(-6, -7, 12, 3);
-            if (key == 'T') Box(-2, -7, 4, 15);
-            if (key == 'E')
-            {
-                Box(-6, -7, 3, 15);
-                Box(-6, -1, 11, 3);
-                Box(-6, 5, 12, 3);
-            }
-            return frame;
-        }
-
-        foreach (var (dx, dy, scale) in new[] { (0, 0, 1d), (17, -3, .9), (-14, 3, 1.1), (9, 3, .8) })
-        {
-            using var image = Render(dx, dy, scale);
-            foreach (var width in new[] { 960, 1280, 1600, 1920, 2560, 3840 })
-            {
-                using var raw = new Mat();
-                using var frame = new Mat();
-                Cv2.Resize(image, raw, new Size(width, width * 9 / 16), interpolation: InterpolationFlags.Area);
-                Cv2.Resize(raw, frame, image.Size(), interpolation:
-                    width > 1920 ? InterpolationFlags.Area : InterpolationFlags.Linear);
-                if (SeatVision.ReadTransformKey(raw) != SeatVision.TransformKey.Active ||
-                    SeatVision.ReadTransformKey(frame) != SeatVision.TransformKey.Active)
-                    throw new InvalidDataException($"T 提示未通过分辨率与位置复核 {width} {scale} {dx} {dy}");
-            }
-        }
-        foreach (var key in new[] { 'T', ' ', 'E', '-' })
-        {
-            using var disabled = Render(key: key, lit: key != 'T');
-            if (SeatVision.ReadTransformKey(disabled) != (key == 'T' ? SeatVision.TransformKey.Inactive : SeatVision.TransformKey.Missing))
-                throw new InvalidDataException($"错误放行不可用的 T 键或非 T 键 {key}");
-        }
-        using var unrelated = Render(dx: 50);
-        using var cropped = new Mat(unrelated, new Rect(0, 0, 1600, 1080));
-        if (SeatVision.ReadTransformKey(unrelated) != SeatVision.TransformKey.Missing ||
-            SeatVision.ReadTransformKey(cropped) != SeatVision.TransformKey.Missing)
-            throw new InvalidDataException("不支持的画幅或超出技能栏的提示被放行。");
-
         var origin = new WorldPoint(13979.16, 470.81);
         var path = new WorldPoint(13980.28, 468.64);
         var far = new WorldPoint(13982.29, 463.10);
@@ -62,17 +11,51 @@ internal sealed partial class SeatNavigation
             TransformOrigin(origin, null, path) || TransformOrigin(origin, path, far) ||
             TransformOrigin(origin, far, far))
             throw new InvalidDataException("前一段松键后的稳定点判断错误。");
-        var prompt = new TransformPrompt(path, 1000);
-        bool Accept(long time, bool active = true, SeatMotion motion = SeatMotion.Normal) =>
-            prompt.Confirm(path, active, motion, time, time + 10);
-        if (Accept(990) || Accept(1100) || Accept(1400) || !Accept(1510) ||
-            Accept(1710, false) || Accept(1810) || !Accept(1910) || Accept(1910) ||
-            Accept(2000, motion: SeatMotion.Flying) || Accept(2100) || Accept(2200, motion: SeatMotion.Climbing) ||
-            prompt.Confirm(null, true, SeatMotion.Normal, 2300, 2320) || Accept(2400) ||
-            prompt.Confirm(path, true, SeatMotion.Normal, 2500, 2800) || Accept(2900) ||
-            prompt.Confirm(origin, true, SeatMotion.Normal, 3000, 3020) || Accept(3100) ||
-            Accept(3800) || !Accept(3900) || !Accept(4100))
-            throw new InvalidDataException("T 提示转向等待、连续帧或位置核验错误。");
-        Console.WriteLine("Transform: 24 HUD scale/offset/resolution pairs, unavailable keys, coast and fresh T checks passed.");
+
+        // No button, target position or template input is needed at any stage.
+        var stop = new TransformProgress(0);
+        if (stop.Observe(origin, 100, 110) || stop.Observe(origin, 400, 410) ||
+            stop.Observe(null, 500, 510) || stop.Observe(path, 600, 610) ||
+            stop.Observe(path, 950, 960) || !stop.Observe(path, 1250, 1260))
+            throw new InvalidDataException("附身前停稳后才可记录基准。");
+
+        var still = new TransformProgress(1000, origin);
+        for (int at = 1100; at < 10000; at += 100)
+        {
+            var noisy = origin with { X = origin.X + (at % 200 == 0 ? .95 : -.95) };
+            if (still.Observe(at == 2600 ? far : noisy, at, at + 10) || still.Moved)
+                throw new InvalidDataException("静止抖动或孤立误定位被算作附身位移。");
+        }
+        if (still.Failure(10000) != "transform-unconfirmed")
+            throw new InvalidDataException("未识别附身后无位移。");
+
+        var late = new TransformProgress(1000, origin);
+        if (late.Observe(far, 990, 1020) || late.Observe(far, 1200, 1500) ||
+            late.Observe(far, 1600, 1610) || late.Observe(far, 1600, 1620) || late.Moved ||
+            late.Observe(origin, 9500, 9510) || late.Observe(path, 9700, 9710) ||
+            late.Observe(path, 9900, 9910) || !late.Moved || late.Deadline != 14410)
+            throw new InvalidDataException("过期帧、重复帧或延迟位移复核错误。");
+        // Displacement can begin at the very end of the first window. Sliding
+        // by small increments must reset the independent landing hold.
+        for (int i = 1; i <= 8; ++i)
+            if (late.Observe(path with { X = path.X + i * .65 }, 9900 + i * 150, 9910 + i * 150))
+                throw new InvalidDataException("附身滑动中提前放行起跳。");
+        if (late.Failure(11120) != "transform-unstable" ||
+            late.Observe(far, 11300, 11310) || late.Observe(far, 11600, 11610) ||
+            late.Observe(null, 11700, 11710) || late.Observe(far, 11800, 11810) ||
+            late.Observe(far, 12100, 12110) || late.Observe(far, 12400, 12410) ||
+            !late.Observe(far, 12500, 12510))
+            throw new InvalidDataException("附身后失定位未重新累计落点稳定时间。");
+
+        var lost = new TransformProgress(1000, origin);
+        if (lost.Observe(far, 1100, 1110) || lost.Observe(far, 1300, 1310) ||
+            lost.Observe(far, 2200, 2210) || lost.Observe(null, 2600, 2610) ||
+            lost.Failure(lost.Deadline) != "transform-position-lost" ||
+            lost.Observe(far, lost.Deadline, lost.Deadline))
+            throw new InvalidDataException("没有连续新鲜坐标时不应确认附身。");
+        foreach (var reason in new[] { "transform-not-ready", "transform-position-lost", "transform-unconfirmed", "transform-unstable" })
+            if (ExecutionDiagnostics.Reason(reason) == null || ("failure:" + reason).Length > 40)
+                throw new InvalidDataException("附身诊断回执无效。");
+        Console.WriteLine("Transform: stationary jitter, stale fixes, late displacement, sliding, loss and stable landing passed.");
     }
 }

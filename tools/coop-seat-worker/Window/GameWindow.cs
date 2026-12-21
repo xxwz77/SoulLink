@@ -44,6 +44,8 @@ internal sealed partial class GameWindow : IGameFrame, IDisposable
             RequireForeground();
             _focus = new FocusWatcher(_window, OnFocusLost);
             RequireForeground();
+            if (!HasKeyboardFocus())
+                throw new NavigationFailure("原神窗口尚未获得键盘焦点") { ReasonCode = "window-keyboard" };
             _cancelInput = _ct.Register(ReleaseAll);
         }
         catch

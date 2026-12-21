@@ -4,6 +4,39 @@ using System.Text.Json;
 using SoulLink.CoopSeat;
 using SoulLink.Services;
 using System.Runtime.InteropServices;
+using Request = SoulLink.CoopSeat.GameWindow.StartupActivation.Request;
+
+// Exercise the real restart gate without opening a process, sending input or accessing a user account.
+foreach (var scenario in new[] { "approved", "wrong-owner", "game-replaced", "revoked", "canceled", "exit-failed" })
+{
+    using var stop = new CancellationTokenSource();
+    int checks = 0, approvals = 0, exits = 0;
+    bool succeeded = false;
+    try
+    {
+        await GameWindow.ConfirmGuestRestartAsync(
+            () => ++checks == 1 ? scenario != "wrong-owner" : scenario != "game-replaced",
+            () =>
+            {
+                approvals++;
+                if (scenario == "revoked") throw new UnauthorizedAccessException();
+                if (scenario == "canceled") stop.Cancel();
+                return Task.CompletedTask;
+            }, ct =>
+            {
+                ct.ThrowIfCancellationRequested();
+                exits++;
+                if (scenario == "exit-failed") throw new TimeoutException();
+                return Task.CompletedTask;
+            }, stop.Token);
+        succeeded = true;
+    }
+    catch (Exception e) when (e is WindowBindingFailure or UnauthorizedAccessException or OperationCanceledException or TimeoutException) { }
+    if (succeeded != (scenario == "approved") || exits != (scenario is "approved" or "exit-failed" ? 1 : 0) ||
+        approvals != (scenario == "wrong-owner" ? 0 : 1))
+        throw new InvalidDataException("Unsafe guest restart: " + scenario);
+}
+Console.WriteLine("PASS guest restart approval, identity recheck, cancellation and exit failure.");
 
 var shortcut = new StartupDesktopShortcut();
 if (shortcut.ShouldTry(1, false) || shortcut.ShouldTry(1, true) || shortcut.ShouldTry(2, true) ||
@@ -37,15 +70,90 @@ for (uint sent = 0; sent <= 4; sent++)
 }
 Console.WriteLine("PASS Win+D fallback gating, keyboard ABI and partial-send cleanup.");
 
-var startup = new GameWindow.StartupActivation(() => true, () => true, _ => { });
-if (startup.MayAttempt(1, false, true, true) || startup.MayAttempt(1, false, false, false) ||
-    !startup.MayAttempt(2, true, true, true) || !startup.MayAttempt(2, false, false, true) ||
-    startup.MayAttempt(3, false, false, true))
+if (typeof(GameWindow).Assembly.GetType(typeof(StartupDesktopShortcut).FullName!) != null)
+    throw new InvalidDataException("The game worker must not include desktop shortcuts.");
+var startup = new GameWindow.StartupActivation(() => true, () => true, _ => { }, beforeStart: 2);
+var waiting = new GameWindow.StartupActivation(() => true, () => true, _ => { }, beforeStart: 7);
+if (waiting.Next(1, 7, false, true, true) != Request.None ||
+    waiting.Next(1, 8, false, false, true) != Request.None ||
+    waiting.Next(2, 8, true, false, true) != Request.None ||
+    waiting.Next(2, 7, false, false, true) != Request.None)
+    throw new InvalidDataException("Changing windows before the first frame must stop startup activation.");
+var unknown = new GameWindow.StartupActivation(() => true, () => true, _ => { }, beforeStart: null);
+if (unknown.Next(1, 7, true, false, true) != Request.None)
+    throw new InvalidDataException("Unknown last input at startup must prevent focus takeover.");
+var cold = new GameWindow.StartupActivation(() => true, () => true, _ => { }, beforeStart: 5);
+if (cold.Next(1, 6, false, false, true) != Request.None || cold.Next(2, 6, true, false, true) != Request.None)
+    throw new InvalidDataException("Input during cold start must prevent later focus takeover.");
+if (startup.Next(1, 2, false, true, true) != Request.None ||
+    startup.Next(1, 2, false, false, false) != Request.None ||
+    startup.Next(1, 2, true, true, true) != Request.Restore ||
+    startup.Next(1, 2, false, false, true) != Request.Activate ||
+    startup.Next(1, 2, false, false, true) != Request.Activate ||
+    startup.Next(1, 3, false, false, true) != Request.None ||
+    startup.Next(2, 3, true, false, true) != Request.None)
     throw new InvalidDataException("Unsafe startup activation policy.");
-var blocked = new GameWindow.StartupActivation(() => true, () => true, _ => { });
-if (Enumerable.Range(0, 20).Count(_ => blocked.MayAttempt(2, false, false, true)) != 6)
-    throw new InvalidDataException("Unbounded foreground requests.");
-Console.WriteLine("PASS startup restore, foreground, owner, user input and retry bounds.");
+var blocked = new GameWindow.StartupActivation(() => true, () => true, _ => { }, beforeStart: 2);
+var actions = Enumerable.Range(0, 8).Select(_ => blocked.Next(1, 2, false, false, true));
+if (!actions.SequenceEqual([Request.Activate, Request.Activate, Request.KeyboardFocus,
+    Request.CaptionClick, Request.Activate, Request.Activate, Request.None, Request.None]))
+    throw new InvalidDataException("Repeated denial must only request keyboard focus and a caption click once.");
+var interrupted = new GameWindow.StartupActivation(() => true, () => true, _ => { }, beforeStart: 7);
+for (int i = 0; i < 3; i++) interrupted.Next(1, 7, false, false, true);
+if (interrupted.Next(1, 8, false, false, true) != Request.None ||
+    interrupted.Next(2, 8, false, false, true) != Request.None)
+    throw new InvalidDataException("User activity must cancel the pending caption click.");
+if (GameWindow.CaptionPoint(-1600, -900, 0, -870) != (-800, -880) ||
+    GameWindow.CaptionPoint(0, 0, 1920, 0) != null ||
+    GameWindow.CaptionPoint(0, 0, 180, 30) != null ||
+    GameWindow.CaptionPoint(33000, 0, 34920, 30) != null)
+    throw new InvalidDataException("Unsafe caption geometry.");
+foreach (var test in new[] { "covered", "moved", "lost-owner", "declined", "eat", "down-timeout",
+    "up-timeout", "unfocused", "focused" })
+{
+    int checks = 0, activates = 0, moves = 0, switches = 0;
+    var sent = new List<uint>();
+    string result = GameWindow.CaptionAttempt(() =>
+    {
+        checks++;
+        if (test == "covered" || (test == "lost-owner" && checks > 1)) return null;
+        return test == "moved" && checks > 1 ? 234 : 123;
+    }, () =>
+    {
+        activates++;
+        return test switch { "declined" => 3, "eat" => 2, _ => 1 };
+    }, (message, point) =>
+    {
+        if (point != 123) throw new InvalidDataException("Unverified click point.");
+        sent.Add(message);
+        return !(test == "down-timeout" && message == 0xa1 || test == "up-timeout" && message == 0xa2);
+    }, () => moves++, () => switches++, () => test == "focused");
+    bool clicked = test is "down-timeout" or "up-timeout" or "unfocused" or "focused";
+    if (activates != (test == "covered" ? 0 : 1) || moves != (clicked ? 1 : 0) ||
+        (clicked ? !sent.SequenceEqual([0xa1u, 0xa2u]) : sent.Count != 0) ||
+        switches != (test is "eat" or "unfocused" or "focused" ? 1 : 0) ||
+        result != (test switch
+        {
+            "covered" or "lost-owner" or "moved" => "window-caption-skip",
+            "eat" or "unfocused" => "window-caption-request",
+            "focused" => "window-caption-focused",
+            _ => "window-caption-denied"
+        })) throw new InvalidDataException("Unsafe caption click: " + test);
+}
+Console.WriteLine("PASS caption click budget, user interruption, geometry, identity recheck, release and focus.");
+var recreated = new GameWindow.StartupActivation(() => true, () => true, _ => { }, beforeStart: 7);
+if (!new nint[] { 1, 1, 2, 2, 2, 3, 3 }.Select(h => recreated.Next(h, 7, false, false, true))
+    .SequenceEqual([Request.Activate, Request.Activate, Request.Activate, Request.Activate,
+        Request.KeyboardFocus, Request.Activate, Request.None]))
+    throw new InvalidDataException("Window recreation must reset consecutive failures but not the overall budget.");
+var late = new GameWindow.StartupActivation(() => true, () => false, _ => { }, beforeStart: 3);
+if (Enumerable.Range(0, 6).Any(_ => late.Next(1, 3, false, false, true) != Request.Activate))
+    throw new InvalidDataException("Late focus request.");
+foreach (string code in new[] { "window-iconic", "window-keyboard", "window-focus-request", "window-focus-denied",
+    "window-caption-skip", "window-caption-denied", "window-caption-request", "window-caption-focused" })
+    if (ExecutionDiagnostics.Phase(code) is not { } text || ExecutionDiagnostics.EntryPhase(text) != code)
+        throw new InvalidDataException("Missing window diagnostic: " + code);
+Console.WriteLine("PASS target-only startup focus, restore, ownership, user input, recreation and retry bounds.");
 
 // Simulate window state changes without querying a real desktop or starting a game.
 var events = new List<string>();
@@ -59,11 +167,23 @@ var ready = await WorldPreflight.BindAsync(policy =>
     {
         1 => throw new NavigationFailure("minimized") { ReasonCode = "window-minimized" },
         2 => throw new NavigationFailure("background") { ReasonCode = "window-focus-lost" },
+        3 => throw new NavigationFailure("no keyboard focus") { ReasonCode = "window-keyboard" },
         _ => "ready"
     };
 }, () => true, events.Add, default);
-if (ready != "ready" || bindings != 3 || !events.SequenceEqual(["正在还原原神窗口", "等待原神前台窗口"]))
+if (ready != "ready" || bindings != 4 || !events.SequenceEqual(["正在还原原神窗口", "等待原神前台窗口", "原神窗口尚未获得键盘焦点"]))
     throw new InvalidDataException("Restore and activation did not finish before the probe.");
+var steps = new List<Request>();
+await WorldPreflight.BindAsync(policy =>
+{
+    var action = policy.Next(123, 9, steps.Count == 0, steps.Count == 5, true);
+    steps.Add(action);
+    if (steps.Count == 6) return true;
+    throw new NavigationFailure("waiting") { ReasonCode = steps.Count == 1 ? "window-minimized" : "window-keyboard" };
+}, () => true, _ => { }, default, beforeStart: 9);
+if (!steps.SequenceEqual([Request.Restore, Request.Activate, Request.Activate, Request.KeyboardFocus,
+    Request.CaptionClick, Request.None]))
+    throw new InvalidDataException("Restore must leave time for a single preflight caption click and focus recheck.");
 if (await WorldPreflight.ProbeAsync(() => true, () => false, events.Add, default) != "absent")
     throw new InvalidDataException("A missing game must be left to BetterGI.");
 bindings = 0;
@@ -101,7 +221,7 @@ using (var frame = new Mat(108, 192, MatType.CV_8UC3, Scalar.Black))
     frame.SetTo(Scalar.White);
     if (WorldPreflight.IsBlack(frame)) throw new InvalidDataException("Normal frame classified as black.");
 }
-foreach (string code in new[] { "window-unverified", "window-minimized", "window-background", "window-focus-lost",
+foreach (string code in new[] { "window-unverified", "window-minimized", "window-background", "window-focus-lost", "window-keyboard",
     "bettergi-running", "window-geometry", "capture-failed", "frame-timeout", "loading-timeout", "ocr-unavailable" })
 {
     var failure = new Exception();

@@ -12,6 +12,8 @@ using SoulLink.Services;
 namespace SoulLink.Services.CoopDispatch;
 #else
 namespace SoulLink.Services;
+
+internal enum BgiDragonStart { Waiting, Started, GameMinimized, Failed, Cancelled, Unavailable }
 #endif
 #if COOP_DOGFOOD_MODULE
 
@@ -30,7 +32,8 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     BgiActiveTaskKind? expectedKind = null, string expectedName = "", string? completionGroup = null,
     DateTimeOffset? dispatchedGroupAt = null, string? dispatchedHostUid = null)
 #else
-    BgiActiveTaskKind? expectedKind = null, string expectedName = "", string? completionGroup = null)
+    BgiActiveTaskKind? expectedKind = null, string expectedName = "", string? completionGroup = null,
+    int? dragonSession = null)
 #endif
 {
     private const string LegacyDragonLogger = "BetterGenshinImpact.ViewModel.Pages.OneDragonFlowViewModel";
@@ -43,7 +46,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     private const string DragonConfig = "启用一条龙配置";
     private const string GroupSequence = "开始连续执行选中配置组";
     private static readonly Regex Scope = new(
-        @"^\[(?<role>Primary|ChildSession):S\d+:P(?<pid>\d+):T\d+\]\s*", RegexOptions.Compiled);
+        @"^\[(?<role>Primary|ChildSession):S(?<session>\d+):P(?<pid>\d+):T\d+\]\s*", RegexOptions.Compiled);
     private static readonly Regex GroupDispatch = new(
         @"^配置组任务执行\s*[:：]\s*\d+/\d+$", RegexOptions.Compiled);
     private static readonly Regex ScriptStart = new(
@@ -57,9 +60,9 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     private string _logger = "", _lastFile = "", _startedGroup = "";
     private bool _current, _groupExecuted, _dragonExecuted, _dragonFailed;
     private DateTime _at;
+    private string? _scope, _selectedScope;
 #if COOP_DOGFOOD_MODULE
     private List<BgiCoopSeatLogLine>? _dispatchCoopLines;
-    private string? _scope, _selectedScope;
 #endif
 
     internal DateTime? CompletedAt { get; private set; }
@@ -67,6 +70,8 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
     private bool _scoped, _dragonScoped, _groupScoped;
 #if COOP_DOGFOOD_MODULE
     internal BgiDispatchedGroupStatus DispatchedGroup { get; private set; }
+#else
+    internal BgiDragonStart DragonStart { get; private set; }
 #endif
 
     internal BgiActiveTask? ActiveTask
@@ -100,9 +105,7 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
                 _current = batch.TryWallTime(stamp, out _at)
                     && _at.ToUniversalTime() >= processStartUtc && _at <= (expectedKind == null ? now : batch.Now).AddSeconds(2);
                 var header = text.AsSpan(stamp.Length).Trim();
-#if COOP_DOGFOOD_MODULE
                 _scope = null;
-#endif
                 _scoped = false;
                 if (header.StartsWith("[", StringComparison.Ordinal))
                 {
@@ -111,10 +114,16 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
                     _current &= scope.Success && int.TryParse(scope.Groups["pid"].ValueSpan, out int pid) && pid == processId;
 #if COOP_DOGFOOD_MODULE
                     if (_current && dispatchedGroupAt.HasValue) _scope = scope.Value.TrimEnd();
+#else
+                    if (_current && dragonSession.HasValue && int.TryParse(scope.Groups["session"].ValueSpan, out int session)
+                        && session == dragonSession) _scope = scope.Value.TrimEnd();
 #endif
                     header = scope.Success ? header[scope.Length..] : ReadOnlySpan<char>.Empty;
                 }
 
+#if !COOP_DOGFOOD_MODULE
+                if (dragonSession.HasValue) _current &= _scope != null && (_selectedScope == null || _scope == _selectedScope);
+#endif
                 // BGI files use a logger header followed by a message. Accept inline bodies with the same trusted logger.
                 int separator = header.IndexOfAny(' ', '\t');
                 _logger = separator < 0 ? header.ToString() : header[..separator].ToString();
@@ -122,7 +131,13 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
             }
 
             if (_current && !string.IsNullOrWhiteSpace(message))
+            {
                 Observe(_logger, message.Trim(), line, file, offset, _at);
+#if !COOP_DOGFOOD_MODULE
+                if (dragonSession.HasValue && DragonStart == BgiDragonStart.Waiting)
+                    ObserveDragonStart(_logger, message.Trim());
+#endif
+            }
             offset += Encoding.UTF8.GetByteCount(line.Raw) + 1;
         }
     }
@@ -290,7 +305,38 @@ internal sealed class BgiPublicTaskLog(int processId, DateTime processStartUtc, 
         }
     }
 
-#if COOP_DOGFOOD_MODULE
+#if !COOP_DOGFOOD_MODULE
+    // The launch receipt belongs to the first selection in this new process. A later
+    // manual run, including one with the same name, cannot confirm a failed request.
+    private void ObserveDragonStart(string logger, string message)
+    {
+        bool dragon = logger is DragonLogger or LegacyDragonLogger;
+        if (dragon && message.StartsWith(DragonConfig, StringComparison.Ordinal) &&
+            message.Length > DragonConfig.Length && message[DragonConfig.Length] is ':' or '：')
+        {
+            if (_selectedScope != null || _dragon.Length == 0 || expectedName.Length != 0 && _dragon != expectedName)
+                DragonStart = BgiDragonStart.Unavailable;
+            else _selectedScope = _scope;
+            return;
+        }
+        if (_selectedScope == null) return;
+        if (logger == ControlLogger && message.StartsWith("游戏启动准备失败，未开始执行任务", StringComparison.Ordinal))
+            DragonStart = message.Contains("游戏窗口不能最小化", StringComparison.Ordinal)
+                ? BgiDragonStart.GameMinimized : BgiDragonStart.Failed;
+        else if (dragon && (message.StartsWith("一条龙执行失败", StringComparison.Ordinal) ||
+            message.StartsWith("一条龙前置动作未成功", StringComparison.Ordinal) ||
+            message is "没有配置,退出执行!" or "没有配置组任务,退出执行!"))
+            DragonStart = BgiDragonStart.Failed;
+        else if ((dragon && message is "一条龙在启动阶段被取消" or "任务被取消，退出执行") ||
+            (logger == ControlLogger && message == "启动等待已取消，未开始执行任务") ||
+            (logger == HotkeyLogger && BgiLogParser.IsStopHotkey(message)))
+            DragonStart = BgiDragonStart.Cancelled;
+        else if (_dragon.Length == 0 || _dragonFailed)
+            DragonStart = BgiDragonStart.Unavailable;
+        else if (_running || (dragon && _dragonExecuted && Regex.IsMatch(message, @"^一条龙任务执行\s*[:：]\s*\d+/\d+$")))
+            DragonStart = BgiDragonStart.Started;
+    }
+#else
     private void ObserveDispatchedGroup(string logger, string message, BgiLogBatchLine line, DateTime at, DateTimeOffset dispatched)
     {
         var group = DispatchedGroup;

@@ -58,6 +58,8 @@ internal sealed partial class CoopWaitRoomControl
     };
     private readonly CheckBox _restartMenu = new() { Content = "菜单无法关闭时允许重启原神", Margin = new(0, 4, 0, 4) };
     private readonly CheckBox _retryStartup = new() { Content = "确认启动准备失败后再试一次（允许重启原神）", Margin = new(0, 4, 0, 4) };
+    private readonly CheckBox _restartGuest = new() { Content = "小号占位发车前重启原神", Margin = new(0, 4, 0, 4) };
+    private readonly TextBlock _restartGuestHint = Text("", "TextSecondary");
     private readonly TextBlock _engineState = Text("", "TextSecondary");
     private bool _readingDeparture;
     private readonly TextBlock _closeGameSettingStatus = Text("", "TextSecondary");
@@ -156,10 +158,11 @@ internal sealed partial class CoopWaitRoomControl
         _departureMode.SelectionChanged += (_, _) => SaveDepartureGameSetting();
         _restartMenu.Click += (_, _) => SaveDepartureGameSetting();
         _retryStartup.Click += (_, _) => SaveDepartureGameSetting();
+        _restartGuest.Click += (_, _) => SaveGuestRestart();
         AutomationProperties.SetLiveSetting(_closeGameSettingStatus, AutomationLiveSetting.Polite);
         _workspaces = [
             BuildRoomWorkspace(actions),
-            Section("狗粮排程", _planHint, _departure, _closeGameSettingStatus, _mainRoleWindow,
+            Section("狗粮排程", _planHint, _departure, _restartGuest, _restartGuestHint, _closeGameSettingStatus, _mainRoleWindow,
                 _manualHostTask, _schedule, _alternateSchedule),
             BuildRideWorkspace(),
             Section("本会话日志", logActions, _activityItems),
@@ -694,7 +697,7 @@ internal sealed partial class CoopWaitRoomControl
         _alternateSchedule.SetSeat(alternateAccess, alternate);
         _alternateSchedule.SetAccount(alternate != null ? account?.Id : null);
         _departure.IsEnabled = account != null;
-        RenderGuestMenu(account != null && (alternate != null || usesRoleWindow), usesRoleWindow);
+        RenderGuestMenu(account != null && (alternate != null || key != null && !string.IsNullOrEmpty(standbyGroup)), key != null);
         ReadDeparture(account?.Id);
         if (!Equals(_closeGameSettingStatus.Tag, account?.Id))
         {

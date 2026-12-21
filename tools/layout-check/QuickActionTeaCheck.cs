@@ -30,7 +30,7 @@ try
         "scheduled action accepts an attested new role window without focus");
     Expect("direct-focus:42:--startOneDragon \"中文 计划\"");
     Check((await ActionService.LaunchFlowProgramAsync(account.Id, 42, "fixture-sid", executable, "--startGroups 111",
-        temporary, default, () => true, true, ProgramLaunchMode.ChildProcess)).Ok,
+        temporary, default, () => true, true, ProgramLaunchMode.ChildProcess)) is { Ok: true, LaunchedPid: 123 },
         "a named task proceeds without a second dispatch when foreground was declined");
     Expect("direct-focus:42:--startGroups 111");
     ExpectModes(ProgramLaunchMode.Explorer, null);
@@ -41,6 +41,10 @@ try
     Fixture.ReadyWithoutFocus = false;
     foreach (var selected in new[] { ProgramLaunchMode.Explorer, ProgramLaunchMode.HiddenBat })
     {
+        var desktopLaunch = await ActionService.LaunchFlowProgramAsync(account.Id, 42, "fixture-sid", executable,
+            "--startOneDragon 111", temporary, default, () => true, true, selected);
+        Check(desktopLaunch is { Ok: true, LaunchedPid: 123 }, "flow preserves the desktop helper's child PID for task verification");
+        Expect("prepare:42", $"selected:{selected}:42:--startOneDragon 111");
         var explicitAction = new ActionItem { AccountId = account.Id, ExePath = executable, Arguments = "--startGroups 111",
             LaunchMode = selected, LaunchModeExplicit = true };
         Check((await ActionService.ExecuteAsync(explicitAction, cfg)).Ok, "explicit BetterGI mode reaches its desktop dispatcher");
@@ -471,6 +475,7 @@ namespace SoulLink.Models
     public sealed class ExecResult
     {
         public bool Ok { get; set; }
+        internal int LaunchedPid { get; init; }
         internal bool OutcomeUnknown { get; init; }
         public string Message { get; set; } = "";
         public int ExitCode { get; set; }

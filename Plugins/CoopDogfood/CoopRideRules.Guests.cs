@@ -81,10 +81,18 @@ internal sealed partial class CoopRideRules
             }
             var configuration = CoopGuestLaunchConfiguration.ReadOrCreate(AppIdentity.DataDir, ride.AccountId);
             bool watch = SupportsLeave(engine);
-            var operation = SupportsCapability(engine, GuestDispatch.Script) ? GuestDispatch.Script : GuestDispatch.V2;
+            bool script = SupportsCapability(engine, GuestDispatch.Script);
             if (FindOwnMember(ride.Seat, ride.Members) is not { Position: >= 2 }) return false;
+            bool RestartRequested()
+            {
+                if (Presence is not { } access || !launchSettings.IndependentGuest(ride.AccountId)) return false;
+                var local = access.AuthorizedSeats().SingleOrDefault(s => s.Selection.Seat == ride.Seat);
+                return local != null && access.HasUniqueSessionBinding(local.Selection) &&
+                    access.ReadRoleSettings(local.Selection) is { } role && role.LocalAccountId == ride.AccountId &&
+                    launchSettings.RestartGuest(ride.AccountId, role.Main);
+            }
             byte[]? template = null;
-            if (operation == GuestDispatch.Script)
+            if (script)
             {
                 try { template = await ReadHostImageAsync(ride, current, ct).ConfigureAwait(false); }
                 catch (Exception ex) when (!ct.IsCancellationRequested)
@@ -98,6 +106,10 @@ internal sealed partial class CoopRideRules
                 Log("发车名单或小号席位无效，取消发车");
                 return false;
             }
+            bool restart = RestartRequested();
+            var operation = GuestDispatch.SelectOperation(script, SupportsCapability(engine, GuestDispatch.RestartScript), restart);
+            if (restart && operation != GuestDispatch.RestartScript)
+                Log("执行器暂不支持发车前重启原神，沿用原有接管方式", "请更新执行器至 1.0.301 或更高版本");
             var run = new Guest { Watch = watch };
             if (!guests.TryAdd(key, run)) { run.Stop.Dispose(); return false; }
             bool Authorized() => !stopping && !run.Stop.IsCancellationRequested && ReferenceEquals(Engine, engine) && current();
@@ -105,6 +117,11 @@ internal sealed partial class CoopRideRules
             void Signal(string signal)
             {
                 if (!Authorized()) throw new OperationCanceledException();
+                if (signal == GuestDispatch.RestartScript && run.State == "" && operation == GuestDispatch.RestartScript)
+                {
+                    if (!RestartRequested() || !Authorized()) throw new OperationCanceledException();
+                    return;
+                }
                 if (signal == "dispatched" && run.State == "")
                 {
                     run.Dispatched.TrySetResult();
@@ -119,7 +136,7 @@ internal sealed partial class CoopRideRules
                     if (!observing) Log("已启动团购小号脚本");
                     return;
                 }
-                if (operation == GuestDispatch.Script && run.State == "ready" && GuestDispatch.IsJoinObservation(signal))
+                if (script && run.State == "ready" && GuestDispatch.IsJoinObservation(signal))
                 {
                     // Each observation is idempotent per ride and seat. Preserve short-lived
                     // search failures even when the game advances before the next heartbeat.

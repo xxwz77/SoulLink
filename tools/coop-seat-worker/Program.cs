@@ -222,8 +222,6 @@ internal static class Program
         NavigationFailure failure when failure.Message.StartsWith("窗口采集失败 · ", StringComparison.Ordinal) => "capture-failed",
         NavigationFailure { Message: "传送后主界面已出现，但未能核实预期落点" } => "arrival-unverified",
         NavigationFailure { Message: "触发传送后未等到游戏主界面" } => "arrival-loading",
-        NavigationFailure { Message: "落地后未等到稳定位置和可用的 T 提示" } => "transform-not-ready",
-        NavigationFailure { Message: "按 T 后未到达附身起跳位置，已停止起跳" } => "transform-unconfirmed",
         NavigationFailure { Message: "已定位，无法确认小地图角色三角箭头" } => "heading-missing",
         NavigationFailure { Message: "小地图定位失败或坐标跳变" } => "position-lost",
         NavigationFailure { Message: "移动期间定位超时，已松开按键" } => "motion-stall",
@@ -398,13 +396,17 @@ internal static class Program
         stage("原神启动 · ");
         ct.ThrowIfCancellationRequested();
         bool running = Running("YuanShen", "GenshinImpact");
-        bool launching = !running && !string.IsNullOrWhiteSpace(job.GamePath);
-        if (!running && !launching)
+        bool restart = running && job.RestartGuest;
+        if (restart && (!guest || job.ModuleScript == null || !GuestDispatch.Accepts(GuestDispatch.Script, job)))
+            throw new InvalidDataException();
+        bool launching = !running || restart;
+        if (launching && string.IsNullOrWhiteSpace(job.GamePath))
         {
             stage("请先打开原神或绑定原神位置 · ");
-            failureReason("game-missing");
+            failureReason(restart ? "game-path-invalid" : "game-missing");
             throw new FileNotFoundException();
         }
+        var beforeStart = GameWindow.LastInputTick();
         if (launching)
         {
             stage("请检查绑定的原神位置 · ");
@@ -412,6 +414,15 @@ internal static class Program
             failureReason("game-path-invalid");
             string path = GameExecutable.Validate(job.GamePath!);
             failureReason(null);
+            if (restart)
+            {
+                stage("小号占位发车前重启原神 · ");
+                failureReason("guest-restart");
+                await GameWindow.CloseForGuestRestartAsync(path, () => !Running("BetterGI"),
+                    () => meet(GuestDispatch.RestartScript), diagnostic, ct);
+                diagnostic("guest-exited");
+                failureReason(null);
+            }
             // Guest dispatch already owns a turn in the same queue.
             if (!guest)
             {
@@ -427,11 +438,21 @@ internal static class Program
                 failureReason("bettergi-running");
                 throw new InvalidOperationException();
             }
+            // The launch queue may have taken a long time. Start watching for input now,
+            // including when the game appeared while we were waiting.
+            beforeStart = GameWindow.LastInputTick();
             if (!Running("YuanShen", "GenshinImpact"))
             {
                 using var gameProcess = Process.Start(new ProcessStartInfo(GameExecutable.Validate(path))
                     { UseShellExecute = false, WorkingDirectory = Path.GetDirectoryName(path)! })
                     ?? throw new InvalidOperationException();
+                diagnostic(GameWindow.TryGrantForeground(gameProcess, beforeStart, ct)
+                    ? "game-foreground-granted" : "game-foreground-pending");
+            }
+            else if (restart)
+            {
+                failureReason("guest-restart");
+                throw new InvalidOperationException("重启期间出现了其他原神实例。");
             }
             if (!guest) await meet("launched");
         }
@@ -464,7 +485,7 @@ internal static class Program
             stage(value + " · ");
             entry(value);
         }, ct, () => !Running("BetterGI"), consult, soloRecovery: job.Solo && !job.ExitOnly,
-           remoteLogin: job.RideEvents ? RemoteLogin : null);
+           remoteLogin: job.RideEvents ? RemoteLogin : null, beforeStart: beforeStart);
         // Only capture the verified game window after login, never the desktop or credentials.
         using var shots = job.Solo && job.SaveScreenshots ? new DebugShots() : null;
         if (shots is { Folder: { } screenshotFolder })

@@ -24,6 +24,35 @@ public static class PlcScanCheck
     static Task<FlowRunner.RunResult> Scan(AutomationFlow f,Func<FlowNode,bool> read,Action<FlowNode>? write=null,DateTime? at=null,Func<FlowActionResult,Task>? checkpoint=null)
         =>PlcScanEngine.ScanAsync(f,n=>Task.FromResult<PlcSignal>(read(n)),n=>{write?.Invoke(n);return Ok(n);},now:at,checkpoint:checkpoint);
 
+    private static async Task ManualDragonFailure()
+    {
+        var flow = new AutomationFlow();
+        var manual = C("manual", FlowNodeType.TrigManual);
+        var dragon = A("dragon", FlowNodeType.ActStartOneDragon);
+        var gate = C("gate", FlowNodeType.CondBgiActive);
+        var end = End();
+        flow.Nodes.AddRange([manual, dragon, gate, end]);
+        Link(flow, manual, dragon);
+        Link(flow, dragon, gate);
+        Link(flow, gate, end);
+        int requests = 0;
+        var now = DateTime.Now;
+        Task<FlowRunner.RunResult> Click() => PlcScanEngine.ScanAsync(flow,
+            n => Task.FromResult<PlcSignal>(n == manual),
+            _ => Task.FromResult(++requests == 1
+                ? new FlowActionResult { Message = "游戏窗口已最小化，一条龙未启动。" }
+                : new FlowActionResult { Ok = true, Message = "已启动" }), manual: true, now: now);
+        var failed = await Click();
+        Check(!failed.Passed && failed.Message.Contains("最小化") && flow.LastRunOk == false &&
+            flow.TodayCounts(now) == (0, 1) && !flow.RunningActions.ContainsKey(dragon.Id),
+            "一条龙前置失败时不计成功，不锁存等待后续动作");
+        var retry = await Click();
+        Check(requests == 2 && retry.Passed && flow.TodayCounts(now) == (1, 1),
+            "一条龙明确失败后可立即手动再运行");
+        await Click();
+        Check(requests == 2, "已确认启动且后续条件未满足时不重复投送");
+    }
+
     private static async Task ManualLoginDelay(bool live)
     {
         var flow = new AutomationFlow();
@@ -169,6 +198,7 @@ public static class PlcScanCheck
     {
         if (args is ["--manual-delay-live"]) { await ManualLoginDelay(true); return fails; }
         await ManualLoginDelay(false);
+        await ManualDragonFailure();
         await PathNotifications();
         var t=new DateTime(2026,11,18,4,0,0);
         // 无 END：循环执行——条件重新满足就再次执行，不设日界。

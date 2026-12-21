@@ -71,6 +71,7 @@ internal static class BitmapPresentationCheck
                 TestMissingBands();
                 TestRdpModuleRecovery();
                 TestCpuGfx();
+                TestReducedCpuInput();
                 TestNativeGpuSelection();
                 TestNativeGpuFaultIsolation();
                 foreach (bool leased in new[] { false, true })
@@ -767,6 +768,114 @@ internal static class BitmapPresentationCheck
         Check(commits == 1 && presenter.ReadManualPresented(replacement)?.Painted == 1 &&
             pixels.AsSpan().IndexOfAnyExcept((byte)120) < 0, "old paint leaked into the replacement share");
         Console.WriteLine($"PASS: blocked WPF {(leased ? "lease" : "stage")} allows polling, queuing and retirement");
+    }
+
+    // CPU GFX takes visibility from the destination and publishes only sequences above
+    // the caller's watermark. A hidden poll retires the current input proof.
+    private sealed class RetainedCpuDesktop : IDevSustainOutputNative, ICpuGfxInput,
+        IExactWindowsSessionHint, IDevSustainManualWriter
+    {
+        public bool RequiresGfxProof { get; init; } = true;
+        public bool HasManualWriter => true;
+        public SameStreamSessionHint? ReadWindowsSessionHint() => new(1, 2, 3, 4);
+        public CpuGfxInputProof InputProof { get; private set; }
+        internal ulong Sequence = 1, Published, Floor;
+        internal bool Visible;
+        internal readonly List<NativeManualAction> Sent = [];
+        public uint WriteInput(in NativeManualRequest input)
+        {
+            Sent.Add((NativeManualAction)input.Action);
+            return 0;
+        }
+        public DevSustainReply Poll(byte[] output, ulong afterSequence, uint waitMs) =>
+            throw new InvalidOperationException("CPU worker must use output control");
+        public DevNativeOutputReply PollOutput(byte[] output, ulong afterSequence, uint waitMs, uint intent)
+        {
+            var reply = new DevSustainReply { Stop = 2, Notice = 1, Transport = 1, ShareEpoch = 2,
+                Share = 3, SurfaceSequence = Sequence };
+            Visible = output != null;
+            if (!Visible) Floor = Sequence;
+            else if (Sequence > Math.Max(afterSequence, Published))
+            {
+                using var header = new BinaryWriter(new MemoryStream(output));
+                header.Write("SLF1"u8);
+                header.Write((ushort)1);
+                header.Write((ushort)NativeHeader);
+                header.Write((ushort)Width);
+                header.Write((ushort)Height);
+                header.Write(Stride);
+                header.Write(Stride * Height);
+                header.Write(reply.Share);
+                header.Write(reply.Transport);
+                header.Write(reply.ShareEpoch);
+                header.Write(Sequence);
+                reply.Stop = 1;
+                reply.FrameBytes = (uint)output.Length;
+                reply.PublishedSequence = Published = Sequence;
+            }
+            InputProof = Visible && Published > Floor ? new(1, 2, 3, 1, Floor, Published) : default;
+            return new() { Sustain = reply };
+        }
+        public void Dispose() { }
+    }
+
+    private static void TestReducedCpuInput()
+    {
+        var attempt = new EnduranceAttempt(EnduranceSlot.A2, Guid.NewGuid());
+        var desktop = new RetainedCpuDesktop();
+        var session = new DevSustainSession(attempt, desktop, Width, Height);
+        var gate = new NativeManualInputController(attempt.Id);
+        ulong painted = 0;
+        NativeManualScope? Current() => session.ReadManualScope(1, painted);
+        void Poll(bool copy, bool reduced, bool pause = false)
+        {
+            var result = session.ReadNextAsync(new(copy, (long)painted, Coalescing: reduced,
+                RequestsRemotePause: pause), default).Result;
+            using var frame = result.Frame;
+            Check(result.Kind != EndurancePollKind.Ended && (frame != null) == copy, "unexpected CPU frame");
+            if (frame != null) painted = (ulong)frame.Revision;
+            Check(gate.Pump(Current, session), "manual pump failed");
+        }
+        try
+        {
+            Poll(true, false);
+            desktop.Sequence++;
+            Poll(false, true);
+            Check(desktop.Visible && desktop.Published == 1 && gate.Inspect(Current()) == NativeManualCondition.Locked,
+                "visible reduced CPU poll lost takeover readiness or copied a skipped frame");
+            Check(gate.Unlock(Current().Value) && gate.Pump(Current, session), "reduced CPU takeover");
+            desktop.Sequence++;
+            Poll(false, true);
+            Check(gate.Inspect(Current()) == NativeManualCondition.Taken &&
+                gate.Enqueue(Current().Value, new(NativeManualAction.Move, X:1)) &&
+                gate.Enqueue(Current().Value, new(NativeManualAction.KeyDown, 30)) &&
+                gate.Enqueue(Current().Value, new(NativeManualAction.KeyUp, 30)), "grant lost between paints");
+            Poll(false, true);
+            Poll(true, false);
+            Check(painted == 3 && gate.Inspect(Current()) == NativeManualCondition.Taken &&
+                desktop.Sent.SequenceEqual([NativeManualAction.Probe, NativeManualAction.Unlock,
+                    NativeManualAction.Move, NativeManualAction.KeyDown, NativeManualAction.KeyUp]), "CPU input or latest frame lost");
+            Poll(false, false);
+            Check(!desktop.Visible && Current() == null && desktop.Sent[^1] == NativeManualAction.Relock,
+                "genuinely hidden CPU view retained input");
+            Poll(false, true);
+            Check(Current() == null, "skipped poll reauthorized a hidden frame");
+            desktop.Sequence++;
+            Poll(true, false);
+            Check(gate.Inspect(Current()) == NativeManualCondition.Locked, "fresh frame reused old grant");
+            Poll(false, true, pause: true);
+            Check(!desktop.Visible && Current() == null, "remote pause retained CPU input during coalescing");
+        }
+        finally { session.DisposeAsync().GetAwaiter().GetResult(); }
+        var bitmap = new RetainedCpuDesktop { RequiresGfxProof = false };
+        var legacy = new DevSustainSession(attempt, bitmap, Width, Height);
+        try
+        {
+            _ = legacy.ReadNextAsync(new(false, 0, Coalescing:true), default).Result;
+            Check(!bitmap.Visible && bitmap.Published == 0, "bitmap pacing changed");
+        }
+        finally { legacy.DisposeAsync().GetAwaiter().GetResult(); }
+        Console.WriteLine("PASS reduced CPU GFX takeover, skipped paints, hidden relock, fresh proof and bitmap pacing");
     }
 
     // Simulate the quiet desktop case: input arrives just after a read begins.

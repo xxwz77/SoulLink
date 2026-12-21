@@ -46,6 +46,9 @@ public static partial class BgiDataCenter
     internal static BgiDispatchedGroupStatus ReadHostedGroup(FlowBgiRunReceipt receipt, DateTimeOffset dispatchedAt, string? hostUid = null) =>
         HostedGroups.GetValue(receipt, run => new(run, dispatchedAt, hostUid)).ReadGroup(DateTime.Now);
 
+#else
+    internal static Func<BgiDragonStart> WatchDragonStart(FlowBgiRunReceipt receipt, int sessionId) =>
+        new TaskCompletionReader(receipt, sessionId).ReadDragonStart;
 #endif
     private static FileStream OpenTaskLog(string path) =>
         new(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
@@ -71,7 +74,7 @@ public static partial class BgiDataCenter
 #if COOP_DOGFOOD_MODULE
         internal TaskCompletionReader(FlowBgiRunReceipt receipt, DateTimeOffset? dispatchedAt = null, string? hostUid = null)
 #else
-        internal TaskCompletionReader(FlowBgiRunReceipt receipt)
+        internal TaskCompletionReader(FlowBgiRunReceipt receipt, int? dragonSession = null)
 #endif
         {
             _receipt = receipt;
@@ -94,7 +97,14 @@ public static partial class BgiDataCenter
                 return _atCurrentTail ? _parser.DispatchedGroup : new(BgiDispatchedGroupState.Unavailable);
             }
 #else
-                receipt.OneDragon ? BgiActiveTaskKind.OneDragon : BgiActiveTaskKind.Group, receipt.TaskName, receipt.CompletionGroup);
+                receipt.OneDragon ? BgiActiveTaskKind.OneDragon : BgiActiveTaskKind.Group, receipt.TaskName, receipt.CompletionGroup,
+                dragonSession);
+        }
+
+        internal BgiDragonStart ReadDragonStart()
+        {
+            Read(DateTime.Now);
+            return _invalid ? BgiDragonStart.Unavailable : _parser.DragonStart;
 #endif
         }
 

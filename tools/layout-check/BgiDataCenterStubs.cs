@@ -7,6 +7,11 @@ namespace SoulLink.Models
     }
 
     public sealed record Account(string UserName);
+    public sealed record FlowBgiRunReceipt(string Exe, string TaskName, bool OneDragon, int Pid,
+        DateTime ProcessStartUtc, DateTime LogDay, long LogOffset, string LogIdentity, string LogFingerprint)
+    {
+        public string? CompletionGroup { get; init; }
+    }
     public sealed record SessionInfo(int Id);
     public sealed record BgiAfterUpdateAction(bool StartsTask = false);
 

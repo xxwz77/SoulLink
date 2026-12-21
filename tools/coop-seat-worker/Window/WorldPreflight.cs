@@ -21,17 +21,21 @@ internal sealed class WorldPreflight
         ct.ThrowIfCancellationRequested();
         if (!exclusive()) throw Failure("bettergi-running");
         if (!running()) return "absent";
-        using var game = await BindAsync(startup => new GameWindow(ct, startup), exclusive, progress, ct);
+        using var game = await BindAsync(startup => new GameWindow(ct, startup), exclusive, progress, ct,
+            GameWindow.LastInputTick());
         return await RunAsync(game, progress, exclusive, ct);
     }
 
     // Only retry initial binding. Once bound, a focus change must never replay input or steal focus.
     internal static async Task<T> BindAsync<T>(Func<GameWindow.StartupActivation, T> open,
-        Func<bool> exclusive, Action<string> progress, CancellationToken ct)
+        Func<bool> exclusive, Action<string> progress, CancellationToken ct, uint? beforeStart = null)
     {
         int attempt = 0;
         const int lastCheck = 6;
-        var startup = new GameWindow.StartupActivation(exclusive, () => lastCheck - attempt >= 3, progress);
+        // A bounded caption attempt still fits after a restore, two activations and a
+        // focus request. Keep the longer allowance for UI Automation and the final poll.
+        var startup = new GameWindow.StartupActivation(exclusive, () => lastCheck - attempt >= 3, progress,
+            beforeStart, captionTimeLeft: () => lastCheck - attempt >= 2);
         string? lastStatus = null;
         for (; ; attempt++)
         {
@@ -39,9 +43,9 @@ internal sealed class WorldPreflight
             if (!exclusive()) throw Failure("bettergi-running");
             string code;
             try { return open(startup); }
-            catch (NavigationFailure ex) when (ex.ReasonCode is "window-minimized" or "window-focus-lost")
+            catch (NavigationFailure ex) when (ex.ReasonCode is "window-minimized" or "window-focus-lost" or "window-keyboard")
             {
-                code = ex.ReasonCode == "window-minimized" ? "window-minimized" : "window-background";
+                code = ex.ReasonCode == "window-focus-lost" ? "window-background" : ex.ReasonCode;
             }
             catch (WindowBindingFailure)
             {
@@ -53,6 +57,7 @@ internal sealed class WorldPreflight
             {
                 "window-unverified" => "等待本会话唯一可验证的原神窗口",
                 "window-minimized" => "正在还原原神窗口",
+                "window-keyboard" => "原神窗口尚未获得键盘焦点",
                 _ => "等待原神前台窗口"
             };
             if (status != lastStatus) progress(status);

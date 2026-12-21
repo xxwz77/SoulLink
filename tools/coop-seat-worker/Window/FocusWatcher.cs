@@ -31,10 +31,12 @@ internal sealed class FocusWatcher : IDisposable
         throw new Win32Exception(_startError, "无法监控原神窗口的焦点变化。");
     }
 
+    internal static void EnsureMessageQueue() => PeekMessageW(out _, 0, 0, 0, 0);
+
     private void Run()
     {
         _threadId = GetCurrentThreadId();
-        PeekMessageW(out _, 0, 0, 0, 0);
+        EnsureMessageQueue();
         var foreground = SetWinEventHook(Foreground, Foreground, 0, _callback, 0, 0, 0);
         var minimize = SetWinEventHook(MinimizeStart, MinimizeStart, 0, _callback, 0, 0, 0);
         if (foreground == 0 || minimize == 0) _startError = Math.Max(1, Marshal.GetLastPInvokeError());

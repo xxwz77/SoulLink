@@ -71,7 +71,7 @@ internal sealed class GameLocationPicker : StackPanel
             path.ToolTip = current.Length == 0 ? null : current;
             clear.IsEnabled = current.Length > 0;
             IsEnabled = true;
-            hint.Text = "仅对上方所选会话生效。小号占位和盗罐共用，已有原神时优先接管，未启动时按绑定路径打开。";
+            hint.Text = "仅对上方所选会话生效。小号占位和盗罐共用，未运行时按绑定路径打开。正式占位可在「狗粮排程」选择发车前重启原神。";
         }
         catch (Exception error)
         {

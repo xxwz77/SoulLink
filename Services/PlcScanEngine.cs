@@ -155,7 +155,10 @@ namespace SoulLink.Services
                     state.ObservedGroupState = signal.ObservedGroupState;
                     // 灯只看实时值；锁存只影响本轮是否导通。
                     state.Value = liveValues.TryGetValue(n.Id, out bool liveNow) ? liveNow : signal.Value;
-                    if (state.Value && state.Output && !pathsWaitingForReset.Contains(paths[n.Id]))
+                    // An explicit retry starts a fresh manual round even if the previous
+                    // failure is still present. A failed retry clears this latch below.
+                    bool manualTrigger = manual && n.Type == FlowNodeType.TrigManual && n.LatchesContact;
+                    if (state.Value && state.Output && (manualTrigger || !pathsWaitingForReset.Contains(paths[n.Id])))
                     {
                         bool latchable = n.LatchesContact;
                         bool newOccurrence = !latchable || flow.SatisfiedContacts.Add(n.Id);

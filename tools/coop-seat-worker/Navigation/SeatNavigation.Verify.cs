@@ -1401,20 +1401,6 @@ internal sealed partial class SeatNavigation
             doorway.ReturnSide(new(2669.5, 9453.5), 330) != null ||
             !PreciseApproach(path, next with { Mode = "fly" }))
             throw new InvalidDataException("08 线楼梯纠偏或门前起飞复位方向错误。");
-        var origin = new WorldPoint(13979.16, 470.81);
-        var target = new WorldPoint(13982.29, 463.10);
-        var landed = new WorldPoint(13983.23, 462.88);
-        var transform = new TransformProgress(target);
-        if (transform.Stable(origin, 0, 650) || transform.Stable(origin, 200, 650) ||
-            transform.Stable(null, 500, 650) || transform.Stable(origin, 700, 650) ||
-            transform.Stable(origin, 850, 650) || !transform.Stable(origin, 1400, 650) ||
-            transform.Ready(origin, true, false, 1450) || transform.Ready(origin, false, true, 1470) ||
-            transform.Stable(landed, 1500, 130) || !transform.Stable(landed, 1700, 130) ||
-            transform.Ready(landed, false, false, 1800) || transform.Ready(landed, true, false, 1900) ||
-            transform.Ready(null, false, false, 2300) || transform.Ready(landed, true, false, 2600) ||
-            transform.Ready(landed, true, false, 3200) || !transform.Ready(landed, true, false, 3300) ||
-            transform.Ready(landed, true, true, 3400))
-            throw new InvalidDataException("传送稳定、附身位移或动作栏交叉验证错误。");
         var post = new PlatformLeg(new(5319.03, -2399.66), new(5319.35, -2330.08));
         if (post.SideStep(new(5320.5, -2395.6), 270, SeatMotion.Normal, 100, 1.25) != null ||
             post.SideStep(new(5320.5, -2389.3), 265, SeatMotion.Normal, 800, 1.25) != "D")

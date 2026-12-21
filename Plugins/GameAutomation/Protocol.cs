@@ -29,6 +29,9 @@ internal sealed record Job(string Root, int Seat, string Settings, string Self, 
     internal const string DebugScreenshotPaths = "debug-screenshot-paths";
     internal const string DiagnosticSignal = "diagnostic-v1";
     public bool Diagnostics { get; init; }
+    // Set by the executor for a negotiated formal guest dispatch only.
+    [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
+    public bool RestartGuest { get; init; }
     public bool MavuikaTravel { get; init; }
     public bool RideEvents { get; init; }
     [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingDefault)]
@@ -158,11 +161,23 @@ internal static class ExecutionDiagnostics
         "worker" => "已核验并连接目标会话工作进程",
         "assets" => "正在校验执行资源",
         "game-check" => "正在检查本会话的游戏和 BetterGI",
+        "guest-restart" => "正在按发车设置关闭本会话的原神",
+        "guest-exited" => "已确认本会话原神退出，准备重新启动",
         "window-restore" => "正在还原原神窗口",
+        "window-iconic" => "原神窗口已最小化，等待还原",
+        "window-keyboard" => "原神窗口尚未获得键盘焦点",
+        "window-focus-request" => "已请求原神窗口获得键盘焦点，等待确认",
+        "window-focus-denied" => "原神窗口未接受键盘焦点请求",
+        "window-caption-skip" => "原神没有可安全点击的标题栏或窗口状态已变化，已跳过点击",
+        "window-caption-denied" => "原神窗口未接受标题栏点击或响应超时",
+        "window-caption-request" => "已尝试点击原神标题栏，等待确认键盘焦点",
+        "window-caption-focused" => "尝试点击原神标题栏后已确认键盘焦点",
         "window-desktop" => "已发送 Win+D，正在切回原神",
         "game-path" => "正在核验已绑定的原神位置",
         "launch-wait" => "等待本机错峰启动",
         "game-launch" => "正在启动原神",
+        "game-foreground-granted" => "已授予新启动的原神前台权限，等待确认窗口焦点",
+        "game-foreground-pending" => "未授予启动时的前台权限，等待核对原神窗口",
         "game-dispatched" => "已确认原神进程可用",
         "capture" => "尝试激活原神窗口，等待前台画面",
         "window" => "等待本会话唯一可验证的原神窗口",
@@ -208,6 +223,8 @@ internal static class ExecutionDiagnostics
         "guest-route-2P" => "正在验证 2P 占位路线",
         "guest-route-3P" => "正在验证 3P 占位路线",
         "guest-route-4P" => "正在验证 4P 占位路线",
+        "transform-displacement" => "已按 T，等待小地图位移",
+        "transform-landing" => "已检测到附身位移，等待落点稳定",
         "navigation-start" => "开始地图追踪，按小地图圆心和固定导航线定位",
         "navigation-rendered" => "地图追踪完成，已显示导航线",
         "navigation-no-frame" => "地图追踪完成，未确认导航线显示",
@@ -331,6 +348,14 @@ internal static class ExecutionDiagnostics
     {
         "等待原神前台窗口" => "capture",
         "正在还原原神窗口" => "window-restore",
+        "原神窗口已最小化，等待还原" => "window-iconic",
+        "原神窗口尚未获得键盘焦点" => "window-keyboard",
+        "已请求原神窗口获得键盘焦点，等待确认" => "window-focus-request",
+        "原神窗口未接受键盘焦点请求" => "window-focus-denied",
+        "原神没有可安全点击的标题栏或窗口状态已变化，已跳过点击" => "window-caption-skip",
+        "原神窗口未接受标题栏点击或响应超时" => "window-caption-denied",
+        "已尝试点击原神标题栏，等待确认键盘焦点" => "window-caption-request",
+        "尝试点击原神标题栏后已确认键盘焦点" => "window-caption-focused",
         "已发送 Win+D，正在切回原神" => "window-desktop",
         "等待本会话唯一可验证的原神窗口" => "window",
         "请保持原神窗口在前台" => "foreground",
@@ -396,6 +421,7 @@ internal static class ExecutionDiagnostics
         "window-unverified" => "未找到本会话唯一可验证的原神窗口",
         "window-minimized" => "原神窗口仍处于最小化状态，未能还原",
         "window-background" => "原神窗口未能进入前台",
+        "window-keyboard" => "原神窗口尚未获得键盘焦点",
         "window-focus-lost" => "检查期间原神窗口失去焦点或已关闭",
         "window-geometry" => "原神窗口尺寸不稳定或不是 16:9",
         "frame-timeout" => "等待原神窗口画面超时",
@@ -403,6 +429,7 @@ internal static class ExecutionDiagnostics
         "ocr-unavailable" => "当前 Windows 会话缺少 OCR 语言包",
         "game-missing" => "请打开原神或绑定原神位置",
         "game-path-invalid" => "已绑定的原神位置不可用",
+        "guest-restart" => "无法核实本会话唯一的原神实例、绑定路径或退出结果，已停止本次重启",
         "busy" => "执行器不可用或本会话已有任务",
         "capture-failed" => "原神前台窗口画面采集失败",
         "session-unavailable" => "目标账号的登录会话不可用，请核对当前账号与会话连接",
@@ -427,8 +454,10 @@ internal static class ExecutionDiagnostics
         "map-unseen" => "大地图被遮挡或无法确认缩放",
         "arrival-unverified" => "已回到主界面，未核实预期落点",
         "arrival-loading" => "触发传送后未等到游戏主界面",
-        "transform-not-ready" => "落地后未等到稳定位置和可用的 T 提示",
-        "transform-unconfirmed" => "按 T 后未到达附身起跳位置，已停止起跳",
+        "transform-not-ready" => "按 T 前未确认小地图位置稳定，已停止附身",
+        "transform-unconfirmed" => "按 T 后未检测到持续位移，已停止起跳",
+        "transform-unstable" => "按 T 后有位移，但落点未稳定，已停止起跳",
+        "transform-position-lost" => "附身时小地图定位中断，已停止后续动作",
         "heading-missing" => "已定位，无法确认小地图角色三角箭头",
         "position-lost" => "小地图定位失败或坐标跳变",
         "motion-stall" => "移动期间定位超时，已松开按键",
@@ -502,14 +531,17 @@ internal static class GuestDispatch
     internal const string V1 = "coop-guest-v1";
     internal const string V2 = "coop-guest-v2";
     internal const string Script = "coop-guest-script-v1";
+    internal const string RestartScript = "coop-guest-restart-v1";
+    internal static string SelectOperation(bool supportsScript, bool supportsRestart, bool restart) =>
+        !supportsScript ? V2 : supportsRestart && restart ? RestartScript : Script;
     internal const int MaxScriptBytes = 128 * 1024;
     internal static bool IsJoinObservation(string value) => value is "guest-not-found" or "guest-entry-denied"
         or "guest-name-mismatch" or "guest-join-waiting" or "guest-entered" or "guest-join-timeout";
 
     internal static bool Accepts(string operation, Job? job) =>
         job is { Seat: >= 2 and <= 4, TestGuest: false, Solo: false, ExitOnly: false, Root: { } root, FileRoute: null, PotRoleImages: null } &&
-        (operation is V2 or Script ? root.Length == 0 : operation == V1 && Path.IsPathFullyQualified(root)) &&
-        (operation != Script || job is { Routes: [], Members: [], Avatar: "", Host: "", NotifyLaunch: true,
+        (operation is V2 or Script or RestartScript ? root.Length == 0 : operation == V1 && Path.IsPathFullyQualified(root)) &&
+        (operation is not (Script or RestartScript) || job is { Routes: [], Members: [], Avatar: "", Host: "", NotifyLaunch: true,
             TeamName: "", Rotation: false, RideEvents: false, ReloginUsed: false, Fight: null, SaveScreenshots: false,
             MavuikaTravel: false, Settings.Length: > 0 and <= 8192 });
 }

@@ -56,11 +56,22 @@ Require(CoopRideRules.SelectRideExecutor(independentGroup, true, members[^1].Sea
     CoopRideRules.SelectRideExecutor(independentGroup, false, members[0].Seat, members) == null &&
     CoopRideRules.SelectRideExecutor(independentGroup, true, Guid.Empty, members) == null,
     "The logical group can never dispatch BetterGI, even after the setting changes or on an invalid seat.");
+Require(GuestDispatch.SelectOperation(true, true, true) == GuestDispatch.RestartScript &&
+    GuestDispatch.SelectOperation(true, false, true) == GuestDispatch.Script &&
+    GuestDispatch.SelectOperation(true, true, false) == GuestDispatch.Script &&
+    GuestDispatch.SelectOperation(false, false, true) == GuestDispatch.V2 &&
+    GuestDispatch.SelectOperation(false, true, true) == GuestDispatch.V2,
+    "Only an opted-in account and an executor supporting both capabilities can restart a guest.");
 foreach (var member in members.Where(m => m.Position > 1))
 {
     string? request = CoopRideRules.BuildIndependentGuestRequest(first, member.Seat, members, watch: true);
     var job = JsonSerializer.Deserialize<Job>(request ?? throw new Exception("Expected a guest request."))!;
     Require(job.Root == "" && job.Seat == member.Position && job.Self == member.Uid && job.NotifyLaunch && job.Watch &&
+        GuestDispatch.Accepts(GuestDispatch.RestartScript, job) && !job.RestartGuest &&
+        !GuestDispatch.Accepts(GuestDispatch.RestartScript, job with { Seat = 1 }) &&
+        !GuestDispatch.Accepts(GuestDispatch.RestartScript, job with { TestGuest = true }) &&
+        !GuestDispatch.Accepts(GuestDispatch.RestartScript, job with { ExitOnly = true }) &&
+        !GuestDispatch.Accepts(GuestDispatch.RestartScript, job with { Solo = true }) &&
         GuestDispatch.Accepts(GuestDispatch.Script, job) && GuestDispatch.Accepts(GuestDispatch.V2, job) &&
         !GuestDispatch.Accepts(GuestDispatch.V1, job) && job.ModuleScript == null,
         "A real guest request must work with both the module script and the previous v2 worker.");

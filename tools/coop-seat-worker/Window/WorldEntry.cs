@@ -36,7 +36,7 @@ internal sealed class WorldEntry : DoorPrompt
     }
 
     internal static async Task<GameWindow> WaitAsync(bool launching, Action<string> update, CancellationToken ct, Func<bool> exclusive, Func<GameScreen, OpenCvSharp.Mat, string>? consult = null, bool soloRecovery = false,
-        Func<GameWindow, Task>? remoteLogin = null)
+        Func<GameWindow, Task>? remoteLogin = null, uint? beforeStart = null)
     {
         var watch = Stopwatch.StartNew();
         // A process found on entry can still be in the middle of a cold start.
@@ -48,7 +48,7 @@ internal sealed class WorldEntry : DoorPrompt
         int retries = 0, poll = launching ? 900 : 550;
         string? lastCaptureError = null;
         bool receivedFrame = false;
-        var startup = new GameWindow.StartupActivation(exclusive, () => limit - watch.Elapsed > TimeSpan.FromSeconds(7), update);
+        var startup = new GameWindow.StartupActivation(exclusive, () => limit - watch.Elapsed > TimeSpan.FromSeconds(7), update, beforeStart);
         GameWindow? game = null;
         string? last = null;
         void Status(string message)
@@ -92,6 +92,8 @@ internal sealed class WorldEntry : DoorPrompt
                         Status(error switch
                         {
                             TimeoutException => "等待原神窗口画面",
+                            NavigationFailure { ReasonCode: "window-minimized" } => "原神窗口已最小化，等待还原",
+                            NavigationFailure { ReasonCode: "window-keyboard" } => "原神窗口尚未获得键盘焦点",
                             NavigationFailure => "请保持原神窗口在前台",
                             _ when !bound => "等待本会话唯一可验证的原神窗口",
                             _ => "等待原神窗口尺寸稳定（16:9）"

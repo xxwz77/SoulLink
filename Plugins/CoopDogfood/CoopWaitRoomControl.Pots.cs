@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Text.Json;
 using System.Threading;
@@ -132,9 +133,35 @@ internal sealed partial class CoopWaitRoomControl
 
     private void RenderGuestMenu(bool eligible, bool main)
     {
-        bool light = eligible && SelectedAccountId is { } id && _launchSettings.IndependentGuest(id);
+        var id = SelectedAccountId;
+        bool light = eligible && id != null && _launchSettings.IndependentGuest(id);
         _departureLabel.Text = main && light ? "大号发车前游戏处理" : "发车前游戏处理";
         _departure.Visibility = light && !main ? Visibility.Collapsed : Visibility.Visible;
+        bool supported = light && LightEngine is { } engine && SupportsCapability(engine, GuestDispatch.Script) &&
+            SupportsCapability(engine, GuestDispatch.RestartScript);
+        _restartGuest.Visibility = supported ? Visibility.Visible : Visibility.Collapsed;
+        _restartGuestHint.Visibility = light ? Visibility.Visible : Visibility.Collapsed;
+        _restartGuest.Tag = (id, main);
+        _restartGuest.IsChecked = light && _launchSettings.RestartGuest(id!, main);
+        _restartGuestHint.Text = supported
+            ? "仅在正式占位时生效。请先在「占位调试」绑定原神位置。未运行时直接启动。"
+            : "小号占位发车前重启原神需更新并启用执行器 1.0.301 或更高版本。当前沿用原有接管方式。";
+    }
+
+    private void SaveGuestRestart()
+    {
+        if (_restartGuest.Visibility != Visibility.Visible || _restartGuest.Tag is not (string id, bool main) ||
+            SelectedAccountId != id || !_launchSettings.IndependentGuest(id)) return;
+        try
+        {
+            _launchSettings.SaveGuestRestart(id, main, _restartGuest.IsChecked == true);
+            _closeGameSettingStatus.Text = "已保存当前会话的小号占位发车设置。";
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            _restartGuest.IsChecked = _launchSettings.RestartGuest(id, main);
+            _closeGameSettingStatus.Text = "暂时无法保存发车设置。";
+        }
     }
 
     private void UpdatePotSection()

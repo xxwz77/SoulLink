@@ -434,7 +434,7 @@ internal sealed partial class SeatNavigation : IDisposable
                         if (lift) await HoldPotAsync(node.Point, movement, false);
                         bool carryW = index < nodes.Length && TransfersForward(node with { Commands = commands }, nodes[index]);
                         await ExecuteAsync(ExecutionCommands(commands, carryW), carryW ? movement : null,
-                            verifyLift: previousNode != null && IsTransform(previousNode, node) &&
+                            traceLift: previousNode != null && IsTransform(previousNode, node) &&
                                 commands.Any(c => c is { Name: "keypress", Key: "E" }));
                         if (lift)
                         {
@@ -744,180 +744,124 @@ internal sealed partial class SeatNavigation : IDisposable
     // Do not shortcut unrelated T actions or synchronization points.
     private static bool IsTransform(SeatWaypoint node, SeatWaypoint next) =>
         node is { Type: "orientation", Action: "combat_script", SyncPoint: "",
-            Commands: [{ Name: "keypress", Key: "T" }, { Name: "wait" },
-                { Name: "keypress", Key: "T" }, { Name: "wait" }] } &&
+            Commands: [{ Name: "keypress", Key: "T" }, { Name: "wait", A: 200 },
+                { Name: "keypress", Key: "T" }, { Name: "wait", A: 400 }] } &&
         next is { Type: "orientation", Action: "combat_script",
             Commands: [{ Name: "keydown", Key: "SPACE" }, ..] };
 
-    private sealed class TransformProgress(WorldPoint target)
+    // Stop, turn and sample again before T. The displacement window starts only
+    // after pressing T, so coasting and camera motion never count.
+    private sealed class TransformProgress(long start, WorldPoint? baseline = null)
     {
-        private WorldPoint? previous;
-        private long since;
+        private WorldPoint? anchor;
+        private long since, lastFix;
+        private int movingSamples;
+        internal bool Moved { get; private set; }
+        internal long Deadline { get; private set; } = start + 9000;
 
-        internal bool Stable(WorldPoint? fix, long now, int duration)
+        internal bool Observe(WorldPoint? fix, long captured, long now)
         {
-            if (fix == null || previous == null || previous.Value.DistanceTo(fix.Value) > 1)
+            if (now >= Deadline || captured <= start || captured <= lastFix || now - captured is < 0 or > 250 ||
+                fix is not { } point || !double.IsFinite(point.X) || !double.IsFinite(point.Y))
             {
-                since = now;
-                previous = fix;
+                anchor = null;
+                movingSamples = 0;
                 return false;
             }
-            return now - since >= duration;
-        }
-
-        private long? readySince;
-
-        // A new minimap position can precede the end of the transformation.
-        // Neither a vanished T prompt nor the destination alone means Space is usable.
-        internal bool Ready(WorldPoint? fix, bool controls, bool activeT, long now)
-        {
-            if (fix is not { } point || !controls || activeT || point.DistanceTo(target) > 4)
+            if (captured - lastFix > 500)
             {
-                readySince = null;
+                anchor = null;
+                movingSamples = 0;
+            }
+            lastFix = captured;
+            if (baseline is { } origin)
+            {
+                // The standing fix can vary by one map unit in either direction.
+                // Require displacement beyond that noise on successive fresh frames.
+                if (point.DistanceTo(origin) <= 2)
+                {
+                    anchor = null;
+                    movingSamples = 0;
+                    return false;
+                }
+                if (!Moved)
+                {
+                    if (++movingSamples < 2) return false;
+                    Moved = true;
+                    Deadline = now + 4500;
+                }
+            }
+            // Compare against a fixed anchor, not the preceding frame. Small
+            // steps during a slide must not accumulate into a stationary hold.
+            if (anchor == null || anchor.Value.DistanceTo(point) > 1)
+            {
+                anchor = point;
+                since = captured;
                 return false;
             }
-            readySince ??= now;
-            return now - readySince >= 650;
+            return captured - since >= 650;
         }
+
+        internal string Failure(long now) => lastFix == 0 || now - lastFix > 500 ? "transform-position-lost" :
+            baseline == null ? "transform-not-ready" : Moved ? "transform-unstable" : "transform-unconfirmed";
     }
 
-    // A released movement key can leave the last measured fix behind the
-    // player. Re-anchor only after a stable stop at the authored approach.
     private static bool TransformOrigin(WorldPoint origin, WorldPoint? approach, WorldPoint stopped) =>
         stopped.DistanceTo(origin) <= 1.5 ||
         approach is { } end && stopped.DistanceTo(origin) <= 3.5 &&
         stopped.DistanceTo(end) <= 1.5 && stopped.DistanceTo(end) < origin.DistanceTo(end);
 
-    private sealed class TransformPrompt(WorldPoint anchor, long aimedAt)
-    {
-        private long lastActive;
-        internal bool Confirm(WorldPoint? fix, bool active, SeatMotion motion, long captured, long now)
-        {
-            if (fix is not { } point || point.DistanceTo(anchor) > 1 || !active ||
-                motion != SeatMotion.Normal || captured <= aimedAt || now - captured is < 0 or > 250)
-            {
-                lastActive = 0;
-                return false;
-            }
-            bool confirmed = lastActive > 0 && captured - lastActive is > 0 and <= 500 &&
-                captured - aimedAt >= OrientationSettleMs;
-            lastActive = captured;
-            return confirmed;
-        }
-    }
-
     private async Task TransformAsync(SeatWaypoint node, WorldPoint? approach)
     {
         var origin = _lastPosition ?? throw new NavigationFailure("小地图定位失败或坐标跳变");
-        var progress = new TransformProgress(node.Point);
-        TransformPrompt? prompt = null;
-        bool sent = false;
-        long tailUntil = 0, lastFrame = 0, deadline = Environment.TickCount64 + 9000, reportAt = 0;
-        string status = "等待新画面";
-        SoloProgress?.Invoke($"节点 {node.Id} · 等待落地稳定");
+        _game.ReleaseAll();
         Shots?.Stage("transform-settle");
-        bool rechecked = false;
-        while (true)
-        {
-            if (Environment.TickCount64 >= deadline)
-            {
-                if (rechecked) break;
-                rechecked = true;
-                _game.ReleaseAll();
-                SoloProgress?.Invoke($"节点 {node.Id} · {status} · 重新定位复核");
-                // Reacquire from a measured position. Never replay the T sequence.
-                if (!sent) prompt = null;
-                deadline = Environment.TickCount64 + 4500;
-                reportAt = 0;
-            }
-            await Task.Delay(80, _ct);
-            using var frame = NavigationFrame(true, out long captured);
-            if (_game is not GameWindow) captured = Environment.TickCount64;
-            bool main = frame != null && captured > lastFrame && _vision.IsMain(frame);
-            var fix = main ? Locate(frame!, origin)?.Point : null;
-            var key = main ? SeatVision.ReadTransformKey(frame!) : SeatVision.TransformKey.Missing;
-            bool active = key == SeatVision.TransformKey.Active;
-            bool controls = main && _vision.CanLaunch(frame!);
-            var motion = active ? _vision.Motion(frame!) : SeatMotion.Normal;
-            long now = Environment.TickCount64;
-            bool fresh = frame != null && captured > lastFrame && now - captured is >= 0 and <= 250;
-            if (!fresh) fix = null;
-            if (captured - lastFrame > 500)
-            {
-                progress.Stable(null, now, 0);
-                progress.Ready(null, false, false, now);
-            }
-            lastFrame = Math.Max(captured, lastFrame);
-            bool stable = progress.Stable(fix, now, prompt == null ? 650 : 130);
-            bool ready = progress.Ready(fix, controls, active, now);
-            bool confirmed = !sent && prompt?.Confirm(fix, active, motion, captured, now) == true;
-            if (SoloProgress != null)
-            {
-                string pose;
-                if (!fresh) pose = "没有新画面";
-                else if (!main) pose = "未见主界面";
-                else if (fix is not { } position) pose = "小地图未定位";
-                else if (!stable) pose = "位置未稳定";
-                else if (sent) pose = position.DistanceTo(node.Point) <= 4 ? "已到起跳点" : "未到起跳点";
-                else if (prompt == null) pose = TransformOrigin(origin, approach, position) ? "已停稳" : "偏离落点";
-                else pose = position.DistanceTo(origin) > 1 ? "转向后位置偏移" : "已转向并停稳";
-                string label = !fresh || !main ? "待核对" : key switch
-                {
-                    SeatVision.TransformKey.Missing => "未见键帽",
-                    SeatVision.TransformKey.Inactive => "图标未亮",
-                    _ => motion != SeatMotion.Normal ? "未处于地面" : "已亮"
-                };
-                status = $"{pose} · T {label} · 起跳动作栏{(fresh && controls ? "就绪" : "未就绪")}";
-                if (now >= reportAt && !confirmed && !ready)
-                {
-                    SoloProgress($"节点 {node.Id} · {status}");
-                    reportAt = now + 2000;
-                }
-            }
-            if (fix is not { } point) continue;
-            _lastPosition = point;
-            Shots?.Pose(point, null, point.DistanceTo(node.Point), active ? "T" : "wait");
-            if (!stable || now >= deadline) continue;
+        SoloProgress?.Invoke($"节点 {node.Id} · 等待落地稳定");
+        var stopped = await WaitForFixAsync(origin, approach, afterT: false);
+        Shots?.Stage("transform-aim");
+        await FaceAsync(node.Point, scripted: true);
+        Shots?.Stage("transform-baseline");
+        var baseline = await WaitForFixAsync(stopped, null, afterT: false);
+        _ct.ThrowIfCancellationRequested();
+        Shots?.Stage("transform-T");
+        // A second T can interrupt a delayed transformation. Observe without any further input.
+        await ExecuteAsync([node.Commands[0]], null);
+        long tailUntil = Environment.TickCount64 + CombatScriptTailMs;
+        Shots?.Stage("transform-displacement");
+        Diagnostic?.Invoke("transform-displacement");
+        SoloProgress?.Invoke($"节点 {node.Id} · 已按 T，等待小地图位移");
+        await WaitForFixAsync(baseline, null, afterT: true, tailUntil);
+        Shots?.Stage("transform-ready");
+        SoloProgress?.Invoke($"节点 {node.Id} · 已确认附身位移和落点稳定");
+        _bearing.Reset(_bearing.Forward);
 
-            if (ready && now >= tailUntil)
+        async Task<WorldPoint> WaitForFixAsync(WorldPoint reference, WorldPoint? end, bool afterT, long earliest = 0)
+        {
+            var progress = new TransformProgress(Environment.TickCount64, afterT ? reference : null);
+            while (Environment.TickCount64 < progress.Deadline)
             {
-                Shots?.Stage("transform-ready");
-                SoloProgress?.Invoke($"节点 {node.Id} · 已确认附身位置和起跳动作栏");
-                // The actor may rotate independently during T. Preserve the
-                // last camera axis for the next authored orientation.
-                _bearing.Reset(_bearing.Forward);
-                return;
+                await Task.Delay(80, _ct);
+                using var frame = NavigationFrame(true, out long captured);
+                if (_game is not GameWindow) captured = Environment.TickCount64;
+                var fix = frame != null && _vision.IsMain(frame) ? Locate(frame, reference)?.Point : null;
+                long now = Environment.TickCount64;
+                bool moved = progress.Moved;
+                bool stable = progress.Observe(fix, captured, now);
+                if (!moved && progress.Moved)
+                {
+                    Shots?.Stage("transform-landing");
+                    Diagnostic?.Invoke("transform-landing");
+                    SoloProgress?.Invoke($"节点 {node.Id} · 已检测到位移，等待落点稳定");
+                }
+                if (fix is not { } point) continue;
+                Shots?.Pose(point, null, point.DistanceTo(reference), afterT ? "displacement" : "stop");
+                if (!stable || now < earliest || !afterT && !TransformOrigin(reference, end, point)) continue;
+                _lastPosition = point;
+                return point;
             }
-            if (sent) continue;
-            if (prompt == null)
-            {
-                if (!TransformOrigin(origin, approach, point)) continue;
-                Shots?.Stage("transform-aim");
-                await FaceAsync(node.Point, scripted: true);
-                origin = point;
-                prompt = new TransformPrompt(point, Environment.TickCount64);
-                progress.Stable(null, Environment.TickCount64, 0);
-                SoloProgress?.Invoke($"节点 {node.Id} · 已转向，核对 T 提示和位置");
-                continue;
-            }
-            if (!confirmed) continue;
-            _ct.ThrowIfCancellationRequested();
-            if (Environment.TickCount64 - captured > 250) continue;
-            Shots?.Stage("transform-T");
-            // The two presses and waits form one authored BGI sequence. Gate
-            // the sequence, retain its timing, then verify control separately.
-            await ExecuteAsync(node.Commands, null);
-            SoloProgress?.Invoke($"节点 {node.Id} · 已执行 T 脚本，核对起跳位置和动作栏");
-            sent = true;
-            rechecked = false;
-            tailUntil = Environment.TickCount64 + CombatScriptTailMs;
-            deadline = Environment.TickCount64 + 9000;
-            progress.Stable(null, Environment.TickCount64, 0);
-            Shots?.Stage("transform-controls");
+            var reason = progress.Failure(Environment.TickCount64);
+            throw new NavigationFailure(ExecutionDiagnostics.Reason(reason)!) { ReasonCode = reason };
         }
-        SoloProgress?.Invoke($"节点 {node.Id} · {(sent ? "附身后" : "按 T 前")}核验超时 · {status}");
-        throw new NavigationFailure(!sent ? "落地后未等到稳定位置和可用的 T 提示" :
-            "附身后未确认起跳位置和动作栏就绪，已停止起跳");
     }
 
     private static bool TransfersForward(SeatWaypoint node, SeatWaypoint next)
@@ -3425,22 +3369,14 @@ internal sealed partial class SeatNavigation : IDisposable
     private long? _lastForwardSkill;
 
     private async Task ExecuteAsync(IReadOnlyList<SeatCommand> commands, SeatMovement? forward,
-        bool verifyLift = false)
+        bool traceLift = false)
     {
         groundPace.ForgetSpeed();
         flightPace.ForgetSpeed();
         bool transferred = false;
         _lastForwardSkill = null;
         bool trackTravel = MovesCamera(commands);
-        int liftSamples = 0;
-        bool missedLift = false;
-        if (verifyLift)
-        {
-            Shots?.Stage("script-before-lift");
-            using var ready = GameVision.CaptureIfAvailable(_game, true);
-            if (ready == null || !_vision.CanLaunch(ready))
-                throw new NavigationFailure("转向后未确认附身动作可用，未起跳");
-        }
+        if (traceLift) Shots?.Stage("script-before-lift");
         string trace = "start";
         long launchAt = 0, releasedAt = 0;
         try
@@ -3471,7 +3407,7 @@ internal sealed partial class SeatNavigation : IDisposable
                                 if (due - Environment.TickCount64 > 40) await Task.Delay(32, _ct);
                             }
                         }
-                        else if (verifyLift)
+                        else if (traceLift && Shots != null)
                         {
                             // Sample inside the authored interval, leaving its absolute end intact.
                             while (due - Environment.TickCount64 > 110)
@@ -3481,10 +3417,9 @@ internal sealed partial class SeatNavigation : IDisposable
                                 if (due - Environment.TickCount64 < 60) break;
                                 Shots?.Stage($"script-{trace}-{command.A + Environment.TickCount64 - due}ms");
                                 using var sample = GameVision.CaptureIfAvailable(_game, true);
-                                if (sample != null && _vision.Lifted(sample)) liftSamples++;
                             }
                         }
-                        else if (trackTravel && command.A >= 600)
+                        else if (!traceLift && trackTravel && command.A >= 600)
                         {
                             // Fast skills can cross the entire local search radius
                             // during one wait. Advance the anchor only on real fixes.
@@ -3506,7 +3441,7 @@ internal sealed partial class SeatNavigation : IDisposable
                             await Task.Delay((int)Math.Max(0, due - Environment.TickCount64 - 100), _ct);
                         }
                         else await Task.Delay(command.A >= 300 ? command.A - 100 : command.A, _ct);
-                        if (!verifyLift && command.A >= 300 && due - Environment.TickCount64 >= 50 &&
+                        if (!traceLift && command.A >= 300 && due - Environment.TickCount64 >= 50 &&
                             _lastPosition is { } expected)
                         {
                             using var frame = GameVision.CaptureIfAvailable(_game);
@@ -3524,11 +3459,11 @@ internal sealed partial class SeatNavigation : IDisposable
                     case "keydown":
                         trace = command.Key;
                         _game.KeyDown(command.Key);
-                        if (verifyLift && command.Key == "SPACE") launchAt = Environment.TickCount64;
+                        if (traceLift && command.Key == "SPACE") launchAt = Environment.TickCount64;
                         break;
                     case "keyup":
                         _game.KeyUp(command.Key);
-                        if (verifyLift && command.Key == "SPACE")
+                        if (traceLift && command.Key == "SPACE")
                         {
                             releasedAt = Environment.TickCount64;
                             Shots?.MarkJump($"hold-{releasedAt - launchAt}ms");
@@ -3542,11 +3477,9 @@ internal sealed partial class SeatNavigation : IDisposable
                         break;
                     case "keypress":
                         trace = command.Key;
-                        if (verifyLift && command.Key == "E")
+                        if (traceLift && command.Key == "E")
                         {
-                            // Record evidence without changing the script's key stream.
-                            missedLift = releasedAt == 0 || liftSamples < 2;
-                            verifyLift = false;
+                            traceLift = false;
                             Shots?.MarkJump($"release-to-skill-{Environment.TickCount64 - releasedAt}ms");
                             releasedAt = 0;
                         }
@@ -3611,8 +3544,6 @@ internal sealed partial class SeatNavigation : IDisposable
             }
             if (commands.Any(c => c.Name is "click" or "attack" or "bgi-attack" || c.Key is "E" or "Q"))
                 _bearing.Reset();
-            if (missedLift)
-                throw new NavigationFailure("简易策略已执行，未确认空格抬升");
             if (forward != null)
             {
                 _ct.ThrowIfCancellationRequested();

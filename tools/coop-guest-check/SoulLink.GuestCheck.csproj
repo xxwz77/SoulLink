@@ -8,5 +8,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="../coop-seat-worker/SoulLink.SeatWorker.csproj" />
+    <!-- Keep the shared launcher tests without linking desktop shortcuts into the game worker. -->
+    <Compile Include="../../Services/StartupDesktopShortcut.cs" Link="StartupDesktopShortcut.cs" />
   </ItemGroup>
 </Project>

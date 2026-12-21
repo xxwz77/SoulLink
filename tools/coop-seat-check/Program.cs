@@ -70,10 +70,14 @@ public sealed partial class GameAutomation
         Check(GuestDispatch.Accepts(GuestDispatch.V2, guest) &&
             plugin.GetService(typeof(Func<string, bool>)) is Func<string, bool> offers && offers(GuestDispatch.V2));
 #if !LEGACY_EXECUTOR_HOST
-        Check(plugin.GetService(typeof(Func<string, bool>)) is Func<string, bool> tasks && tasks(GuestDispatch.Script));
+        Check(plugin.GetService(typeof(Func<string, bool>)) is Func<string, bool> tasks &&
+            tasks(GuestDispatch.Script) && tasks(GuestDispatch.RestartScript));
         var scripted = new Job("", 2, "{}", "100000002", "", [], "", [], null, NotifyLaunch: true);
         Check(GuestDispatch.Accepts(GuestDispatch.Script, scripted));
-        foreach (var op in new[] { GuestDispatch.V2, GuestDispatch.Script })
+        Check(!System.Text.Json.JsonSerializer.Serialize(scripted).Contains("RestartGuest"));
+        Check(plugin.RunAsync("one", scripted with { RestartGuest = true }, null, _ => { }, () => true, default)
+            .Exception?.InnerException is InvalidDataException);
+        foreach (var op in new[] { GuestDispatch.V2, GuestDispatch.Script, GuestDispatch.RestartScript })
         {
             try
             {
@@ -255,6 +259,18 @@ public sealed partial class GameAutomation
             var recovery = type.GetNestedType("Recovery", BindingFlags.NonPublic)!;
             var defaults = Activator.CreateInstance(recovery, false, false);
             Check(Close("first") && !Close("second") && Read("first") == null && Equals(Read("second"), defaults));
+            bool Restart(string id, bool standby) => (bool)type.GetMethod("RestartGuest", flags)!.Invoke(Load(), [id, standby])!;
+            void SetRestart(string id, bool standby, bool value) =>
+                type.GetMethod("SaveGuestRestart", flags)!.Invoke(Load(), [id, standby, value]);
+            Check(Restart("first", false) && !Restart("first", true) && !Restart("second", false));
+            SetRestart("second", true, true);
+            Check(Restart("second", true) && !Restart("second", false) && Equals(Read("second"), defaults));
+            SetRestart("first", false, false);
+            Check(!Close("first") && !Restart("first", false) && Restart("second", true));
+            SetRestart("first", false, true);
+            SetRestart("second", true, false);
+            Check(!Restart("second", true) && Close("first") && !Restart("first", true));
+            Console.WriteLine("Small-account departure preferences and independent standby restart passed.");
             type.GetMethod("SaveDeparture", flags)!.Invoke(Load(), ["second", false, null]);
             Check(!Close("second") && Read("second") == null && Equals(Read("third"), defaults));
             var policy = Activator.CreateInstance(recovery, true, false);

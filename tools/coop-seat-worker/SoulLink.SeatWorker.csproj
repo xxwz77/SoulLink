@@ -4,7 +4,7 @@
     <OutputType>WinExe</OutputType>
     <RuntimeIdentifier>win-x64</RuntimeIdentifier>
     <SelfContained>false</SelfContained>
-    <Version>1.0.298</Version>
+    <Version>1.0.301</Version>
     <AssemblyTitle>SoulLink 会话执行通道</AssemblyTitle>
     <AssemblyName>SoulLink.Worker</AssemblyName>
     <Description>SoulLink 轻量化BGI执行器</Description>
@@ -44,7 +44,7 @@
     <Content Include="@(DropImage->'../../bgi-scripts/AAA_联机罐子/assets/targetItems/%(Identity).png')" Link="Assets/targetItems/%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="../../bgi-scripts/AAA_联机罐子/assets/F_Dialogue.png" Link="Assets/F_Dialogue.png" CopyToOutputDirectory="PreserveNewest" />
     <Compile Include="../../Plugins/GameAutomation/Protocol.cs" Link="Protocol.cs"/>
-    <Compile Include="../../Services/StartupDesktopShortcut.cs" Link="StartupDesktopShortcut.cs" />
+    <FrameworkReference Include="Microsoft.WindowsDesktop.App" />
     <Compile Include="../../Plugins/GameAutomation/GameExecutable.cs" Link="GameExecutable.cs"/>
   </ItemGroup>
   <Target Name="OmitUnusedVideoDecoder" AfterTargets="ComputeFilesToPublish">

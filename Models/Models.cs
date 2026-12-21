@@ -1474,6 +1474,7 @@ namespace SoulLink.Models
     public class ExecResult
     {
         public bool Ok { get; set; }
+        internal int LaunchedPid { get; init; }
         internal bool OutcomeUnknown { get; init; }
         public string Message { get; set; } = "";
         public int ExitCode { get; set; }

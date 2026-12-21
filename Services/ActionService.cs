@@ -113,7 +113,8 @@ namespace SoulLink.Services
                 .ConfigureAwait(false);
             if (BgiSessionLaunch.TryExecutable(exe, out _) && MissingBgiForeground(result))
                 return ExecResult.Fail("BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。");
-            return result.Ok ? ExecResult.Success(result.Message) : ExecResult.Fail(result.Message);
+            return result.Ok ? new ExecResult { Ok = true, Message = result.Message, LaunchedPid = result.Pid }
+                : ExecResult.Fail(result.Message);
         }
 
         private static bool MissingBgiForeground(SystemLauncher.Result result) =>
@@ -800,7 +801,7 @@ namespace SoulLink.Services
                 return ExecResult.Fail("BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。");
             return new ExecResult { Ok = result.Ok, ExitCode = result.Ok ? 0 : 1, Message = result.Message,
                 Command = result.DispatchRoute + " → 会话 " + sessionId + " · BetterGI.exe",
-                ElapsedMs = result.ElapsedMs };
+                ElapsedMs = result.ElapsedMs, LaunchedPid = result.Ok ? result.Pid : 0 };
         }
 
         private static Func<bool> CreateDispatchAuthorization(Target target, AppConfig cfg, Func<bool>? authorize,

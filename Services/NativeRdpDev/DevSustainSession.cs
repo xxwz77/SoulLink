@@ -143,10 +143,15 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
         {
             ct.ThrowIfCancellationRequested();
             if(_terminal || _owned==null) return ValueTask.FromResult(End());
-            DevSustainFrameBuffers.Lease? lease=surface.Visible?_buffers.Rent(surface.Accounting,surface.CopyMode):null;
+            // CPU GFX treats a null destination as a hidden view and revokes its input grant.
+            // Between reduced-rate paints keep a real slot, but request no pixels on this poll.
+            bool skipPaint = surface.Coalescing && !surface.Visible && !surface.RequestsRemotePause &&
+                _owned is ICpuGfxInput { RequiresGfxProof: true };
+            bool needsSlot = surface.Visible || skipPaint;
+            var lease=needsSlot?_buffers.Rent(surface.Accounting,surface.CopyMode):null;
             try
             {
-                surface.Accounting?.Poll(surface.CopyMode,lease!=null,surface.Visible && lease==null);
+                surface.Accounting?.Poll(surface.CopyMode,lease!=null,needsSlot && lease==null);
                 // If hidden locally, there may be one newer complete surface in the
                 // bounded native raster even though the desktop now sits still. Allow
                 // exactly the newest observed hidden revision, not an older raster
@@ -154,6 +159,8 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                 ulong localFloor=surface.Visible && _hiddenThrough>0?_hiddenThrough-1:_hiddenThrough;
                 ulong after=Math.Max(Math.Max(localFloor,_suppressedThrough),(ulong)Math.Max(0,surface.LastPainted));
                 if(surface.Visible) after=Math.Max(after,_published);
+                // This is only a per-call lower bound. Never advance the published or painted sequence here.
+                if(skipPaint) after=ulong.MaxValue;
                 _startupTiming?.Record(NativeTabConnectStage.FirstNativeRead);
                 uint wait=surface.PollWaitMs is >=NativeManualInputController.MinimumPollMs and <=PollWaitMs
                     ? surface.PollWaitMs : PollWaitMs;
