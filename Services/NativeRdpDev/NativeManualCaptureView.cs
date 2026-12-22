@@ -79,6 +79,7 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
                 Relock();
                 return;
             }
+            NativeManualKeyboard.Activated(this);
             if(GetCursorPos(out var pointer)) _pointerGesture.BeginPointerTracking(pointer,PointerInside(focused));
         }
     }
@@ -173,6 +174,15 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
     }
     private void OnWindowChanged(object? sender,EventArgs e)
     { Refresh(); }
+
+    // Called on the input thread. Never consult a WPF object or the transport here.
+    internal bool HasKeyboardForeground()
+    {
+        var hwnd = Volatile.Read(ref _windowHandle);
+        return Volatile.Read(ref _hasFocus) != 0 && Volatile.Read(ref _foreground) != 0 &&
+            Volatile.Read(ref _remoteMaskBlocking) == 0 && Volatile.Read(ref _ownerStopped) == 0 &&
+            !NativeHotkey.HotkeysSuppressed && hwnd != 0 && GetForegroundWindow() == hwnd;
+    }
 
     internal NativeManualScope? ReadKeyboardScope()
     {

@@ -91,11 +91,11 @@ namespace SoulLink.Services
         public Action? Pressed { get; set; }
         internal Func<uint, bool, uint, bool>? HandlePhysicalKey { get; set; }
         internal Func<ScanEvent, bool>? HandleForegroundScanCode { get; set; }
-        public bool IsHooked => _hook != IntPtr.Zero;
+        public bool IsHooked => System.Threading.Volatile.Read(ref _hook) != IntPtr.Zero;
 
         internal static bool IsPhysicalKeyDown(int key) => (GetAsyncKeyState(key) & 0x8000) != 0;
 
-        public bool Install() => Install(preserveKeyPress: false);
+        public bool Install() => DesktopInputThread.Run(() => Install(preserveKeyPress: false));
 
         private bool Install(bool preserveKeyPress)
         {
@@ -125,22 +125,23 @@ namespace SoulLink.Services
         /// RDP 获得焦点后重挂本机钩子，修正两个 LL 钩子的先后顺序。
         /// 只在 UI 消息处理路径调用，不在另一个钩子回调里嵌套重挂。
         /// </summary>
-        public bool Rearm()
+        public bool Rearm() => DesktopInputThread.Run(() =>
         {
             if (_hook == IntPtr.Zero) return false;
-            Uninstall();
+            UninstallCore();
             return Install(preserveKeyPress: true);
-        }
+        });
 
-        public void Uninstall()
+        public void Uninstall() => DesktopInputThread.Remove(UninstallCore);
+
+        private void UninstallCore()
         {
             if (_hook == IntPtr.Zero) return;
             try { UnhookWindowsHookEx(_hook); } catch { }
             _hook = IntPtr.Zero;
             Interlocked.Decrement(ref _installedCount);
             _modifiers = 0;
-            Volatile.Write(ref _sharedModifiers, 0);
-
+            if (Volatile.Read(ref _installedCount) == 0) Volatile.Write(ref _sharedModifiers, 0);
         }
 
         private IntPtr Next(int nCode, IntPtr wParam, IntPtr lParam)
@@ -174,16 +175,13 @@ namespace SoulLink.Services
                     return (IntPtr)1;
                 if (matched)
                 {
-                    SoulLink.Controls.RdpConsole.Debug("本机热键命中：" + _spec
-                        + " vk=" + info.vkCode + " mods=" + _modifiers + " injected=False");
                     try { Pressed?.Invoke(); } catch { }
                 }
                 return swallow ? (IntPtr)1 : Next(nCode, wParam, lParam);
             }
-            catch (Exception ex)
+            catch (Exception)
             {
-                // 识别失败时放行，绝不能让键盘失效。
-                SoulLink.Controls.RdpConsole.Debug("键盘热键识别异常：" + ex.Message);
+                // Fail open. No logging or other I/O inside the hook.
                 return Next(nCode, wParam, lParam);
             }
         }

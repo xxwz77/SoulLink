@@ -426,7 +426,7 @@ namespace SoulLink.Views
 
         /// <summary>按当前模式重排所有格子。只改几何与可见性，不增删控件。</summary>
         private bool _applyingLayout;
-        private bool _changingFullScreenLayout;
+        private volatile bool _changingFullScreenLayout;
         private System.Windows.Threading.DispatcherOperation? _viewportClipSync;
 
         private RdpConsole[] BeginFullScreenLayoutChange()

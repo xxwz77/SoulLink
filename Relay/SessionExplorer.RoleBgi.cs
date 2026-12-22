@@ -18,7 +18,10 @@ internal static partial class SessionExplorer
     internal const string PreviousBgiCommand = "roleBgiStartV3";
     private static readonly TimeSpan RoleBgiStartupLimit = TimeSpan.FromSeconds(18);
     internal sealed record BgiRequest(Binding Session, string Exe, string Arguments, string WorkingDirectory,
-        bool CheckOnly, int ExistingPid = 0);
+        bool CheckOnly, int ExistingPid = 0)
+    {
+        public bool RestoreDragonGame { get; init; }
+    }
 
     internal sealed class BgiReadinessException(string message) : Exception(message);
 
@@ -58,6 +61,16 @@ internal static partial class SessionExplorer
                 if (!string.IsNullOrWhiteSpace(request.Arguments)) throw new BgiReadinessException("已有 BetterGI 的前台请求不能附带参数。");
                 return ((uint)request.ExistingPid, LaunchForeground.ActivateExistingBgi(request.ExistingPid, exe, desktop, ct,
                     () => Inspect(current.SessionId) == request.Session), 0);
+            }
+            if (request.RestoreDragonGame && BgiTaskArguments.StartsOneDragon(request.Arguments))
+            {
+                var restore = LaunchForeground.RestoreDragonGame(exe, desktop, ct);
+                ApplicationLog.Write("BGI", $"operation=dragon-game-window result={restore}");
+                if (restore == BgiGameRestore.Result.Failed)
+                    throw new BgiReadinessException("原神窗口已最小化，未能确认还原。请还原游戏窗口后重新运行一条龙。");
+                ct.ThrowIfCancellationRequested();
+                if (Inspect(current.SessionId) != request.Session || !AgentSecurity.InputDesktopReady(current.SessionId))
+                    throw new BgiReadinessException("还原原神窗口期间登录会话或桌面已变化。");
             }
         }
         uint pid = CreateDesktopChild(token, exe, $"\"{exe}\" {request.Arguments}", directory,

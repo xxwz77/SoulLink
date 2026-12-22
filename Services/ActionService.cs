@@ -89,7 +89,7 @@ namespace SoulLink.Services
 
         internal static async Task<ExecResult> LaunchFlowProgramAsync(string accountId, int sessionId, string ownerSid, string exe,
             string arguments, string directory, CancellationToken ct, Func<bool> authorized, bool bringToForeground,
-            ProgramLaunchMode mode)
+            ProgramLaunchMode mode, bool restoreDragonGame = false)
         {
             if (BgiTaskArguments.StartsTask(arguments) && BgiSessionLaunch.TryExecutable(exe, out _))
             {
@@ -109,7 +109,8 @@ namespace SoulLink.Services
 
             // Quick actions and typed automation use the same role-agent path for local BetterGI child processes.
             var result = await SystemLauncher.LaunchQuickActionAsync(sessionId, ownerSid, false, exe, arguments,
-                directory, ct, authorized, bringToForeground, mode == ProgramLaunchMode.ChildProcess ? null : mode)
+                directory, ct, authorized, bringToForeground, mode == ProgramLaunchMode.ChildProcess ? null : mode,
+                restoreDragonGame && mode == ProgramLaunchMode.ChildProcess && BgiTaskArguments.StartsOneDragon(arguments))
                 .ConfigureAwait(false);
             if (BgiSessionLaunch.TryExecutable(exe, out _) && MissingBgiForeground(result))
                 return ExecResult.Fail("BetterGI 可能已启动，但未确认窗口取得前台。请查看目标会话。");

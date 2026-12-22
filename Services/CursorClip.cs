@@ -65,6 +65,14 @@ namespace SoulLink.Services
         {
             private readonly Lock _gate = new();
             private Rectangle? _owned;
+            private object? _owner;
+
+            // A delayed release must not undo a newer capture, even at identical coordinates.
+            internal void ReleaseOwned(object owner)
+            {
+                lock (_gate)
+                    if (ReferenceEquals(_owner, owner)) Release();
+            }
 
             internal bool IsClipped
             {
@@ -76,7 +84,7 @@ namespace SoulLink.Services
                 lock (_gate) return _owned is { } area && area.Contains(x, y);
             }
 
-            internal bool Apply(Rectangle area)
+            internal bool Apply(Rectangle area, object? owner = null)
             {
                 if (area.Width <= 0 || area.Height <= 0) return false;
                 lock (_gate)
@@ -85,6 +93,7 @@ namespace SoulLink.Services
                     {
                         if (!write(area)) return false;
                         _owned = area;
+                        _owner = owner;
                         return true;
                     }
                     catch (Exception) { return false; }
@@ -92,12 +101,12 @@ namespace SoulLink.Services
             }
 
             // Windows 可能在布局未变时解除 ClipCursor。只恢复本次持有的限制，不覆盖其他窗口。
-            internal bool Ensure(Rectangle? previous, Rectangle requested, bool force, out Rectangle area)
+            internal bool Ensure(Rectangle? previous, Rectangle requested, bool force, out Rectangle area, object? owner = null)
             {
                 area = default;
                 lock (_gate)
                 {
-                    if (_owned != previous) return false;
+                    if (_owned != previous || (previous.HasValue && !ReferenceEquals(owner, _owner))) return false;
                     try
                     {
                         var desktop = virtualScreen?.Invoke() ?? VirtualScreen();
@@ -106,11 +115,13 @@ namespace SoulLink.Services
                         if (current != previous && current != desktop)
                         {
                             _owned = null;
+                            _owner = null;
                             return false;
                         }
                         if (!force && previous == area && current == area) return true;
                         if (!write(area)) return false;
                         _owned = area;
+                        _owner = owner;
                     }
                     catch (Exception) { return false; }
                     try { if (read() == area) return true; }
@@ -128,7 +139,7 @@ namespace SoulLink.Services
                     try
                     {
                         if (read() is not { } current) return;
-                        if (current != owned || write(null)) _owned = null;
+                        if (current != owned || write(null)) { _owned = null; _owner = null; }
                     }
                     catch (Exception) { }
                 }

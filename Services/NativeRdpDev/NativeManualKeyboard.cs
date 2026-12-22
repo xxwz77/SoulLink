@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 using System.Windows.Threading;
 
 namespace SoulLink.Services;
@@ -14,39 +15,121 @@ internal sealed class NativeManualKeyboard
     private readonly LowLevelKeyboardHook _hook;
     private readonly NativeManualKeyOwnership _presses = new();
     private readonly HashSet<uint> _downBeforeInstall = [];
-    private NativeManualCaptureView? _owner;
+    private readonly Dispatcher _ui = Dispatcher.CurrentDispatcher;
+    private readonly InputSnapshot<Grant> _grant = new();
+    private volatile NativeManualCaptureView? _owner;
+    private IDisposable? _pulse;
     private ulong _capture;
+
+    private sealed record Grant(NativeManualCaptureView View, NativeManualScope Scope, ulong Capture)
+    {
+        internal int Revoked;
+        internal bool Active => Volatile.Read(ref Revoked) == 0 && View.HasKeyboardForeground();
+    }
 
     private NativeManualKeyboard()
     {
         _hook = new() { HandleForegroundScanCode = OnKey };
-        Dispatcher.CurrentDispatcher.ShutdownStarted += (_, _) => _hook.Dispose();
+        _ui.ShutdownStarted += (_, _) =>
+        {
+            _grant.Publish(null);
+            _pulse?.Dispose();
+            _hook.Dispose();
+        };
+    }
+
+    private bool EnsureHook()
+    {
+        if (_hook.IsHooked) return true;
+        _downBeforeInstall.Clear();
+        for (int vk = 8; vk < 0xff; vk++)
+            if (LowLevelKeyboardHook.IsPhysicalKeyDown(vk)) _downBeforeInstall.Add((uint)vk);
+        return _hook.Install();
     }
 
     internal static bool Start(NativeManualCaptureView view)
     {
         var keyboard = _currentThread ??= new();
-        if (keyboard._owner is { } previous && !ReferenceEquals(previous, view))
-            previous.Relock();
-        if (!keyboard._hook.IsHooked)
-        {
-            keyboard._downBeforeInstall.Clear();
-            for (int vk = 8; vk < 0xff; vk++)
-                if (LowLevelKeyboardHook.IsPhysicalKeyDown(vk))
-                    keyboard._downBeforeInstall.Add((uint)vk);
-            if (!keyboard._hook.Install()) return false;
-        }
+        keyboard._ui.VerifyAccess();
+        if (keyboard._owner is { } previous && !ReferenceEquals(previous, view)) previous.Relock();
+        keyboard._grant.Publish(null);
         keyboard._owner = view;
         keyboard._capture++;
-        return true;
+        if (DesktopInputThread.Run(keyboard.EnsureHook)) return true;
+        End(view);
+        return false;
+    }
+
+    // Unlock requests are asynchronous. Do not forward until Inspect reports Taken.
+    internal static void Activated(NativeManualCaptureView view)
+    {
+        var keyboard = _currentThread;
+        if (keyboard == null || !ReferenceEquals(keyboard._owner, view)) return;
+        keyboard._pulse ??= TickHub.RegisterVisualFrames(InputSnapshot<Grant>.RefreshHz, _ => keyboard.Refresh());
+        keyboard.Refresh();
+    }
+
+    internal static IDisposable WatchPointer(object owner)
+    {
+        var keyboard = _currentThread!;
+        return TickHub.RegisterBackground("NativeRdp.Pointer", 1, () =>
+        {
+            if (keyboard._grant.Read()?.Active != true) CursorClip.Clip.ReleaseOwned(owner);
+        });
+    }
+
+    private void Refresh()
+    {
+        if (_owner is not { } view) return;
+        var previous = _grant.Last;
+        if (previous == null && view.InspectManualInput() == NativeManualCondition.Unlocking) return;
+        if (view.ReadKeyboardScope() is not { } scope || !ReferenceEquals(view, _owner) ||
+            previous != null && (!previous.Active || !scope.SameOwner(previous.Scope) || _grant.Read() == null))
+        {
+            if (ReferenceEquals(view, _owner)) view.Relock();
+            return;
+        }
+        _grant.Publish(previous ?? new Grant(view, scope, _capture));
     }
 
     internal static void End(NativeManualCaptureView view)
     {
         var keyboard = _currentThread;
         if (keyboard == null || !ReferenceEquals(keyboard._owner, view)) return;
+        keyboard._grant.Publish(null);
         keyboard._owner = null;
-        keyboard.StopIfReleased();
+        keyboard._pulse?.Dispose();
+        keyboard._pulse = null;
+        DesktopInputThread.Remove(keyboard.StopIfReleased);
+    }
+
+    private void Revoke(Grant grant)
+    {
+        if (Interlocked.Exchange(ref grant.Revoked, 1) != 0) return;
+        _ui.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (ReferenceEquals(_grant.Last, grant)) grant.View.Relock();
+        }));
+    }
+
+    private bool PostKey(Grant grant, LowLevelKeyboardHook.ScanEvent key, NativeManualEvent evt, bool repeat)
+    {
+        long posted = Environment.TickCount64;
+        uint modifiers = LowLevelKeyboardHook.CurrentModifiers;
+        _ui.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+        {
+            if (!ReferenceEquals(_grant.Last, grant)) return;
+            var view = grant.View;
+            if (!grant.Active || _grant.Read() == null || Environment.TickCount64 - posted > InputSnapshot<Grant>.ExpiryMs ||
+                view.ReadKeyboardScope() is not { } scope || !scope.SameOwner(grant.Scope))
+            {
+                if (ReferenceEquals(_grant.Last, grant)) view.Relock();
+                return;
+            }
+            if (!view.LocalKey(scope, key, evt, repeat, modifiers) && !view.QueueKeyboard(scope, evt, repeat))
+                view.Relock();
+        }));
+        return true;
     }
 
     private bool OnKey(LowLevelKeyboardHook.ScanEvent key)
@@ -57,12 +140,14 @@ internal sealed class NativeManualKeyboard
             return false;
         }
         if (!TryScanCode(key, out var code, out var flags)) return false;
-
-        var view = _owner;
-        var scope = view?.ReadKeyboardScope();
-        bool suppress = _presses.Handle(code, flags, key.Down, scope.HasValue ? _capture : 0,
-            (evt, repeat) => scope.HasValue && (view!.LocalKey(scope.Value,key,evt,repeat) ||
-                view.QueueKeyboard(scope.Value, evt, repeat)));
+        var grant = _grant.Read(out var observed);
+        if (grant == null || !grant.Active)
+        {
+            if (observed != null) Revoke(observed);
+            grant = null;
+        }
+        bool suppress = _presses.Handle(code, flags, key.Down, grant?.Capture ?? 0,
+            (evt, repeat) => grant != null && PostKey(grant, key, evt, repeat));
         StopIfReleased();
         return suppress;
     }

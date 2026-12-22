@@ -19,7 +19,7 @@ internal sealed class NativeLookPointer(FrameworkElement surface, CursorClip.Own
         if (_disposed) return false;
         var pixels = NativeRdpPictureGeometry.ScreenPixels(surface, visibleBounds());
         if (pixels.IsEmpty || !clip.Ensure(_area, new(pixels.X, pixels.Y, pixels.Width, pixels.Height),
-            force, out var area)) return false;
+            force, out var area, this)) return false;
         bool starting = !_area.HasValue;
         _area = area;
         if (starting)
@@ -41,7 +41,7 @@ internal sealed class NativeLookPointer(FrameworkElement surface, CursorClip.Own
         if (_disposed) return;
         _disposed = true;
         if (_area is not { } area) return;
-        clip.Release(area);
+        clip.ReleaseOwned(this);
         surface.RemoveHandler(Mouse.QueryCursorEvent, new QueryCursorEventHandler(ShowArrow));
         Mouse.UpdateCursor();
     }

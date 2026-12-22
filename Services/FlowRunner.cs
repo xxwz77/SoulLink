@@ -1031,9 +1031,17 @@ namespace SoulLink.Services
                         }
                         if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out _)) return (false, "当前账号绑定的程序不是有效的 BetterGI.exe。");
                         var baseline = dragonName == null ? default : BgiDataCenter.ReadTaskLogBaseline(exe, DateTime.Now);
+                        bool BoundGameTarget()
+                        {
+                            string user = UserOf(accountId, cfg);
+                            return string.Equals(BgiPathResolver.GetBoundPath(user), exe, StringComparison.OrdinalIgnoreCase) &&
+                                !BgiPathResolver.HasSharedBoundDirectory(user, exe);
+                        }
+                        bool restoreGame = dragonName != null && launchMode == ProgramLaunchMode.ChildProcess && BoundGameTarget();
                         var requested = DateTime.UtcNow;
                         var r = await ActionService.LaunchFlowProgramAsync(accountId, sessionId, ownerSid, exe, args, "", ct,
-                            () => ownsSession() && MayLaunch(), bringToForeground, launchMode).ConfigureAwait(false);
+                            () => ownsSession() && MayLaunch() && (!restoreGame || BoundGameTarget()),
+                            bringToForeground, launchMode, restoreGame).ConfigureAwait(false);
                         if (!r.Ok || dragonName == null) return (r.Ok, r.Message);
                         bool Current() => ownsSession() && MayLaunch() &&
                             string.Equals(BgiExeOf(accountId, cfg), exe, StringComparison.OrdinalIgnoreCase);

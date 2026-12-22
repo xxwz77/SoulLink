@@ -143,7 +143,6 @@ internal static class LaunchForeground
             if (budget < remaining) remaining = budget;
             bool sawWindow = false, sawUsableWindow = false, restoreRequested = false;
             int attempts = 0;
-            var shortcut = new StartupDesktopShortcut();
             Outcome? lastAttempt = null;
             while (wait.Elapsed < remaining)
             {
@@ -199,14 +198,8 @@ internal static class LaunchForeground
                     {
                         if (!retryable || !useForegroundInputQueue || ++attempts >= 3) return result;
                         lastAttempt = result;
-                        // Keep the final attempt for restoring this exact BetterGI process.
-                        if (shortcut.ShouldTry(window, remaining - wait.Elapsed > TimeSpan.FromSeconds(1)) &&
-                            TryShowDesktopForBgi(target, window, pid, desktop, ct, authorize, out uint shortcutTick))
-                        {
-                            restoreRequested = false;
-                            desktop = desktop with { LastInput = shortcutTick };
-                            if (ct.WaitHandle.WaitOne(350)) return new(false, "切换桌面后已取消前台确认。");
-                        }
+                        // Retry only the attested window. Never minimize other windows
+                        // or rewrite the desktop's original input timestamp.
                     }
                 }
 
@@ -223,24 +216,74 @@ internal static class LaunchForeground
         }
     }
 
-    private static bool TryShowDesktopForBgi(SafeProcessHandle target, IntPtr window, int pid,
-        DesktopSnapshot desktop, CancellationToken ct, Func<bool>? authorize, out uint tick)
-    {
-        tick = desktop.LastInput;
-        var image = new StringBuilder(32768);
-        int length = image.Capacity;
-        if (!QueryFullProcessImageNameW(target, 0, image, ref length) ||
-            !BgiSessionLaunch.TryExecutable(image.ToString(), out _)) return false;
-        var foreground = GetForegroundWindow();
-        return StartupDesktopShortcut.TryShow(foreground, desktop.LastInput, () =>
-            CheckDesktop(desktop, ct, authorize) == null && WaitForSingleObject(target, 0) == 258 &&
-            FindResponsiveWindow(pid) == window && !IsIconic(window) && !HasKeyboardFocus(foreground, pid) &&
-            (WindowPid(foreground) == pid || ReadForegroundState(desktop, foreground) == ForegroundState.Unchanged),
-            ct, out tick);
-    }
-
     private static bool IsCurrentSession(int sessionId)
         => ProcessIdToSessionId((uint)Environment.ProcessId, out uint actual) && actual == (uint)sessionId;
+
+    internal static BgiGameRestore.Result RestoreDragonGame(string bgiExe, DesktopSnapshot desktop, CancellationToken ct)
+    {
+        string? game = BgiGameRestore.ReadGame(bgiExe);
+        if (game == null) return BgiGameRestore.Result.Unbound;
+        var binding = desktop.Session;
+        int pid = UniqueGamePid(binding.SessionId);
+        if (pid == 0) return BgiGameRestore.Result.NoTarget;
+        using var process = OpenProcess(0x1000 | 0x100000, false, (uint)pid);
+        if (process.IsInvalid || !HasOwner(process, binding.OwnerSid) ||
+            !ProcessIdToSessionId((uint)pid, out uint session) || session != binding.SessionId)
+            return BgiGameRestore.Result.NoTarget;
+        var image = new StringBuilder(32768);
+        int size = image.Capacity;
+        if (!QueryFullProcessImageNameW(process, 0, image, ref size) ||
+            !string.Equals(image.ToString(), game, StringComparison.OrdinalIgnoreCase))
+            return BgiGameRestore.Result.NoTarget;
+
+        var window = UniqueGameWindow(pid);
+        if (window == 0) return BgiGameRestore.Result.NoTarget;
+        bool? Minimized() => WaitForSingleObject(process, 0) == 258 && WindowPid(window) == pid &&
+            IsWindowVisible(window) && IsWindowEnabled(window) ? IsIconic(window) : null;
+        bool SameTarget() => CheckDesktop(desktop, ct, null) == null &&
+            ReadForegroundState(desktop, GetForegroundWindow()) == ForegroundState.Unchanged &&
+            HasOwner(process, binding.OwnerSid) && UniqueGameWindow(pid) == window;
+        bool Restore()
+        {
+            const int showNoActivate = 4; // SW_SHOWNOACTIVATE, never SW_RESTORE or a focus request.
+            return string.Equals(BgiGameRestore.ReadGame(bgiExe), game, StringComparison.OrdinalIgnoreCase) &&
+                UniqueGamePid(binding.SessionId) == pid && SameTarget() && Minimized() == true &&
+                !ct.IsCancellationRequested && ShowWindowAsync(window, showNoActivate);
+        }
+        var result = BgiGameRestore.Restore(Minimized, Restore, ct);
+        return result == BgiGameRestore.Result.Restored && (!SameTarget() || Minimized() != false)
+            ? BgiGameRestore.Result.Failed : result;
+    }
+
+    private static int UniqueGamePid(int session)
+    {
+        int found = 0;
+        foreach (string name in new[] { "YuanShen", "GenshinImpact" })
+        {
+            foreach (var candidate in Process.GetProcessesByName(name))
+            using (candidate)
+            {
+                if (!ProcessIdToSessionId((uint)candidate.Id, out uint actual) || actual != session) continue;
+                found = found == 0 ? candidate.Id : -1;
+            }
+        }
+        return found > 0 ? found : 0;
+    }
+
+    private static IntPtr UniqueGameWindow(int pid)
+    {
+        IntPtr found = 0;
+        var name = new StringBuilder(128);
+        bool complete = EnumWindows((window, _) =>
+        {
+            if (WindowPid(window) != pid || !IsWindowVisible(window) || GetWindow(window, 4) != 0 ||
+                GetClassNameW(window, name, name.Capacity) == 0 || name.ToString() != "UnityWndClass") return true;
+            if (found != 0) return false;
+            found = window;
+            return true;
+        }, 0);
+        return complete ? found : 0;
+    }
 
     private static bool HasOwner(SafeProcessHandle target, string expectedOwnerSid)
     {
@@ -503,6 +546,8 @@ internal static class LaunchForeground
     }
 
     private delegate bool WindowCallback(IntPtr window, IntPtr parameter);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    private static extern int GetClassNameW(IntPtr window, StringBuilder name, int count);
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern IntPtr SendMessageTimeoutW(IntPtr window, uint message, IntPtr wParam, IntPtr lParam,
         uint flags, uint timeout, out UIntPtr result);

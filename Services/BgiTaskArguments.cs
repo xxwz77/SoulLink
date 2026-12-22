@@ -19,6 +19,10 @@ namespace SoulLink.Services
             string.Equals(arguments?.Trim(), "--startOneDragon", StringComparison.OrdinalIgnoreCase) ||
             TryParseNamedTask(arguments, out _, out _);
 
+        internal static bool StartsOneDragon(string? arguments) =>
+            string.Equals(arguments?.Trim(), "--startOneDragon", StringComparison.OrdinalIgnoreCase) ||
+            TryParseNamedTask(arguments, out var name, out _) && name != null;
+
         internal static bool TryParseNamedTask(string? arguments, out string? oneDragon, out string[] groups)
         {
             oneDragon = null;

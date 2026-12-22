@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="DesktopInputThreadCheck.cs" />
+    <Compile Include="../../Services/DesktopInputThread.cs" />
+    <Compile Include="../../Services/CursorClip.cs" />
+    <Compile Include="../../Services/NativeRdpDev/NativeManualKeyboard.cs" />
+  </ItemGroup>
+</Project>

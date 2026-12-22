@@ -54,9 +54,31 @@ public static class HotkeyFocusCheck
                 $"{button} 的按下和抬起均不匹配鼠标移动");
         }
 
+        var desktop = typeof(HotkeySpec).Assembly;
+        var launcher = desktop.GetType("SoulLink.Services.LaunchForeground", throwOnError: true)!;
+        var methods = launcher.GetMethods(System.Reflection.BindingFlags.Static |
+            System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public);
+        Check(desktop.GetType("SoulLink.Services.StartupDesktopShortcut") == null &&
+              Array.TrueForAll(methods, m => m.Name != "TryShowDesktopForBgi" && m.Name != "SendInput"),
+              "BGI 启动与前台确认不能向整个桌面发送快捷键");
+
         string console = FindSource("Controls", "RdpConsole.cs");
         string page = FindSource("Views", "ConsolePage.xaml.cs");
         string mouseHook = FindSource("Services", "LowLevelMouseHook.cs");
+        var constructor = page[..page.IndexOf("private void AttachRdpWindowState", StringComparison.Ordinal)];
+        Check(!constructor.Contains("InstallFullScreenHooks();") &&
+              constructor.Contains("ViewPage.IsVisibleChanged += (_, _) => RefreshLocalRdpInput();"),
+              "构造与隐藏页面不提前安装全局输入钩子");
+        Check(page.Contains("IsLoaded && IsVisible && ViewPage.IsVisible &&") &&
+              page.Contains("_rdpStateOwner is { IsActive: true, WindowState: not WindowState.Minimized }") &&
+              page.Contains("_viewing?.Console is { IsConnected: true }") &&
+              page.Split("if (!CanOwnLocalRdpInput()) { ReleaseLocalRdpInput(); return; }").Length == 4,
+              "后台重连、配置变更及窗口激活都要核对前台画面");
+        Check(page.Contains("owner.Deactivated += OnRdpOwnerDeactivated;") &&
+              page.Contains("owner.Deactivated -= OnRdpOwnerDeactivated;") &&
+              page.Contains("owner.Activated -= OnRdpOwnerActivated;") &&
+              page.Contains("FullScreenHotkeysChanged -= OnFullScreenHotkeysChanged;"),
+              "离开窗口后解除热键并解绑窗口事件");
         int skipMovement = mouseHook.IndexOf("if (msg == WM_MOUSEMOVE && !ObserveMovement)", StringComparison.Ordinal);
         int readMessage = mouseHook.IndexOf("Marshal.PtrToStructure<MSLLHOOKSTRUCT>", StringComparison.Ordinal);
         Check(page.Contains("new LowLevelMouseHook { ObserveMovement = false }") &&

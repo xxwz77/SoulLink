@@ -55,7 +55,7 @@ namespace SoulLink.Services
         private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
 
         [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
-        private static extern IntPtr GetModuleHandle(string lpModuleName);
+        private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
         private IntPtr _hook = IntPtr.Zero;
         private LowLevelMouseProc? _proc;      // 必须保持引用，否则会被 GC 回收导致回调崩溃
@@ -74,9 +74,18 @@ namespace SoulLink.Services
         internal bool ObserveMovement { get; init; } = true;
 
         /// <summary>是否已挂上</summary>
-        public bool IsHooked => _hook != IntPtr.Zero;
+        public bool IsHooked => System.Threading.Volatile.Read(ref _hook) != IntPtr.Zero;
 
         public bool Install()
+        {
+#if SOULLINK_AGENT
+            return InstallCore();
+#else
+            return DesktopInputThread.Run(InstallCore);
+#endif
+        }
+
+        private bool InstallCore()
         {
             if (_hook != IntPtr.Zero) return true;
             _proc = Callback;
@@ -95,6 +104,15 @@ namespace SoulLink.Services
 
         public void Uninstall()
         {
+#if SOULLINK_AGENT
+            UninstallCore();
+#else
+            DesktopInputThread.Remove(UninstallCore);
+#endif
+        }
+
+        private void UninstallCore()
+        {
             if (_hook == IntPtr.Zero) return;
             try { UnhookWindowsHookEx(_hook); } catch { }
             _hook = IntPtr.Zero;
@@ -102,9 +120,18 @@ namespace SoulLink.Services
 
         internal bool Rearm()
         {
+#if SOULLINK_AGENT
+            return RearmCore();
+#else
+            return DesktopInputThread.Run(RearmCore);
+#endif
+        }
+
+        private bool RearmCore()
+        {
             if (!IsHooked) return false;
-            Uninstall();
-            return Install();
+            UninstallCore();
+            return InstallCore();
         }
 
         private IntPtr Callback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -118,18 +145,7 @@ namespace SoulLink.Services
                 if (msg == WM_MOUSEMOVE && !ObserveMovement)
                     return CallNextHookEx(_hook, nCode, wParam, lParam);
 
-                // ★★ 2026-11-22 性能修复：复用同一个事件对象，不再每次 new。★★
-                //
-                //   实测（dotnet-trace 15s）：LowLevelMouseHook.Callback 自身占 3.80%，
-                //   排在全部自有代码第 4 位；而且父帧是 Dispatcher.GetMessageW，
-                //   说明它跑在 **UI 线程的消息泵**里。
-                //
-                //   原因：这是 WH_MOUSE_LL 全局钩子，**每一个**系统鼠标事件都要回调一次
-                //   （鼠标移动时每秒几百次），每次都要 Marshal.PtrToStructure + new 一个
-                //   事件对象 → 持续 GC 压力 + UI 线程被占。
-                //
-                //   改成复用单个实例（钩子回调本身是串行的，不存在并发写）。
-                //   注意：Handler 拿到的是同一个对象，**不允许**把它存起来跨事件使用。
+                // Hook callbacks are serialized. Never retain this event in queued work.
                 var info = Marshal.PtrToStructure<MSLLHOOKSTRUCT>(lParam);
 
                 var ev = _reuse;

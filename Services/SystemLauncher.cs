@@ -187,9 +187,9 @@ namespace SoulLink.Services
 
         internal static Task<Result> LaunchQuickActionAsync(int sessionId, string ownerSid, bool primary,
             string exePath, string arguments, string workingDir, CancellationToken ct, Func<bool>? authorize,
-            bool bringToForeground = false, SoulLink.Models.ProgramLaunchMode? launchMode = null)
+            bool bringToForeground = false, SoulLink.Models.ProgramLaunchMode? launchMode = null, bool restoreDragonGame = false)
             => LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, true, null, ct, null, ownerSid, primary,
-                authorize, bringToForeground, launchMode);
+                authorize, bringToForeground, launchMode, restoreDragonGame);
 
         private static readonly System.Collections.Concurrent.ConcurrentDictionary<int, SemaphoreSlim> RoleLaunchGates = new();
 
@@ -391,7 +391,7 @@ namespace SoulLink.Services
         private static async Task<Result> LaunchGuardedAsync(int sessionId, string exePath, string arguments,
             string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
             Dictionary<string, string>? env, string expectedOwnerSid, bool verifyPrimary, Func<bool>? authorize,
-            bool bringToForeground, SoulLink.Models.ProgramLaunchMode? launchMode)
+            bool bringToForeground, SoulLink.Models.ProgramLaunchMode? launchMode, bool restoreDragonGame = false)
         {
             if (!verifyPrimary && AccountScope.OnlyAutomationAccounts())
             {
@@ -440,7 +440,7 @@ namespace SoulLink.Services
                 {
                     if (PrepareRoleBgi(sessionId, expectedOwnerSid, exePath, arguments, workingDir) is not { } request)
                         return Result.Fail("角色会话或 BetterGI 路径无效。");
-                    return await RunRoleBgiAsync(request, () => authorize?.Invoke() != false, ct,
+                    return await RunRoleBgiAsync(request with { RestoreDragonGame = restoreDragonGame }, () => authorize?.Invoke() != false, ct,
                         replaceExisting: BgiTaskArguments.StartsTask(arguments)).ConfigureAwait(false);
                 }
                 if (!BgiTaskArguments.StartsTask(arguments))

@@ -215,6 +215,7 @@ namespace SoulLink.Controls
             // ★ 恢复后必须显式把键盘焦点交回 RDP：
             //   禁用期间 SetFocus 全部失败，不补这一步用户会觉得"点了没反应"。
             if (restoreFocus) GiveKeyboardFocus();
+            if (was) PublishHookState();
         }
 
         /// <summary>
@@ -455,7 +456,7 @@ namespace SoulLink.Controls
             try { ShieldClicked?.Invoke(this); } catch { }
         }
         /// <summary>连接代次：每次主动重连递增，后台恢复时可据此重新锁定。</summary>
-        public int ConnectionGeneration => _connectionGeneration;
+        public int ConnectionGeneration => Volatile.Read(ref _connectionGeneration);
 
         /// <summary>实际承载 ActiveX 的原生窗口；重连后句柄可能变化。</summary>
         public IntPtr NativeViewportHandle
@@ -581,6 +582,8 @@ namespace SoulLink.Controls
         private LookInputQueue? _lookQueue;
         private Task? _previousLookCapture;
         private System.Drawing.Rectangle? _captureClip;
+        private volatile object? _clipOwner;
+        private IDisposable? _clipWatch;
         private bool _captureClipRefreshPending;
         private bool _captureReleasePending;
         private int _captureRequestId;
@@ -589,7 +592,7 @@ namespace SoulLink.Controls
             UsesFreeRdp && Volatile.Read(ref _hotkeyWindows)?.IsForeground() == true;
         internal bool OwnsForegroundFreeLook => _captured && !_disposed && IsVisible &&
             _captureConnectionGeneration == ConnectionGeneration && HasFreeLookForeground;
-        private long? _movementWithoutRawInputSince;
+        private long _movementWithoutRawInputSince;
         private long _lastUnmatchedMoveAt;
         private const int RawInputLossTimeoutMs = 1000;
         private const int RawInputMovementGapMs = 250;
@@ -646,7 +649,7 @@ namespace SoulLink.Controls
                 DeferCaptureRelease("相对输入通道断开");
                 return;
             }
-            _movementWithoutRawInputSince = null;
+            Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
             _lastInputAt = DateTime.UtcNow;
             _lookQueue?.EnqueueMove(dx, dy);
         }
@@ -746,7 +749,12 @@ namespace SoulLink.Controls
                 //   停掉后切回来不会自动重建，表现为"按侧键没反应/进不去自由视角"。
                 //   真正需要停止的场景（断开、销毁）由 Disconnect/Dispose 负责。
             }
-            else PrewarmRelativeInput();
+            else
+            {
+                InstallMouseHook();
+                EnsureToggleHotkey();
+                PrewarmRelativeInput();
+            }
             RefreshFreeRdpInteractionProtection();
         }
 
@@ -1424,16 +1432,80 @@ namespace SoulLink.Controls
             catch { return null; }
         }
 
+        // All WPF / COM reads stay on the UI dispatcher. The input thread only
+        // checks this short-lived grant, the current HWND and generation counters.
+        private sealed record HookState(HotkeyWindows Windows, int Generation, int Context, int Capture,
+            bool Looking, bool NativeRelative, bool RelayReady, bool WatchPointer, bool FreeRdp,
+            HotkeySpec? Toggle);
+        private readonly InputSnapshot<HookState> _hookState = new();
+        private IDisposable? _hookPulse;
+        private string? _parsedToggle;
+        private HotkeySpec? _hookToggle;
+        private int _watchPosted, _releasePosted;
+        private int _mouseCapture = -1;
+
+        private void PublishHookState()
+        {
+            if (_mouseHook == null || !IsCurrentHotkeySurface || !IsHotkeySurfaceReady ||
+                _captureReleasePending || (!_captured && !IsConnected))
+            {
+                _hookState.Publish(null);
+                return;
+            }
+            UpdateHotkeyWindows();
+            if (_hotkeyWindows is not { } windows) { _hookState.Publish(null); return; }
+            if (_parsedToggle != ToggleHotkey)
+            {
+                _parsedToggle = ToggleHotkey;
+                _hookToggle = HotkeySpec.Parse(_parsedToggle);
+            }
+            bool relay = _captured && _lookQueue != null && ReferenceEquals(Input, _captureInput) && IsRelativeInputReady;
+            bool watch = CaptureOnClick && _pointerCaptured && !_captured;
+            var state = _hookState.Last;
+            if (state == null || state.Windows != windows || state.Generation != ConnectionGeneration ||
+                state.Context != HotkeyContext || state.Capture != FreeLookCaptureId || state.Looking != _captured ||
+                state.NativeRelative != _nativeRelativeMouse || state.RelayReady != relay ||
+                state.WatchPointer != watch || state.FreeRdp != UsesFreeRdp || state.Toggle != _hookToggle)
+                state = new(windows, ConnectionGeneration, HotkeyContext, FreeLookCaptureId, _captured,
+                    _nativeRelativeMouse, relay, watch, UsesFreeRdp, _hookToggle);
+            _hookState.Publish(state);
+        }
+
+        private bool CurrentGrant(HookState state) => IsCurrentHotkeySurface && !_hostDisabled &&
+            state.Generation == ConnectionGeneration && state.Context == HotkeyContext &&
+            state.Capture == FreeLookCaptureId && ReferenceEquals(state.Windows, Volatile.Read(ref _hotkeyWindows));
+
+        internal bool CanReceiveHook((int X, int Y)? point = null, bool requireCapture = false)
+        {
+            if (NativeHotkey.HotkeysSuppressed || _hookState.Read() is not { } state || !CurrentGrant(state))
+                return false;
+            if (requireCapture) return state.Looking && state.Windows.IsForeground();
+            return point is { } p ? state.Windows.HitTest(p.X, p.Y) : state.Windows.HasFocus(state.FreeRdp);
+        }
+
+        private void PostCaptureRelease(HookState state, string reason)
+        {
+            if (Interlocked.Exchange(ref _releasePosted, 1) != 0) return;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            {
+                Interlocked.Exchange(ref _releasePosted, 0);
+                if (_captured && state.Capture == FreeLookCaptureId && state.Generation == ConnectionGeneration)
+                    DeferCaptureRelease(reason);
+            }));
+        }
+
         private void InstallMouseHook()
         {
-            if (_disposed || !IsVisible || _ownerWindow == null || !_ownerWindow.IsActive) return;
-            if (_mouseHook != null) return;   // ★ 单例，避免泄漏多个钩子
+            if (!IsCurrentHotkeySurface || _disposed || !IsVisible || _ownerWindow == null || !_ownerWindow.IsActive) return;
+            if (_mouseHook != null) { PublishHookState(); return; }
             try
             {
                 var hook = new LowLevelMouseHook();
                 hook.Handler = OnGlobalMouse;
                 if (!hook.Install()) { Debug("全局鼠标钩子安装失败"); return; }
                 _mouseHook = hook;
+                _hookPulse = TickHub.RegisterVisualFrames(InputSnapshot<HookState>.RefreshHz, _ => PublishHookState());
+                PublishHookState();
                 Debug("全局鼠标钩子已安装");
             }
             catch (Exception ex) { Debug("安装鼠标钩子异常：" + ex.Message); }
@@ -1442,7 +1514,9 @@ namespace SoulLink.Controls
         private void UninstallMouseHook()
         {
             // 本方案不隐藏、不定位、不裁剪本机光标，也不修改系统鼠标加速。
-            _passingMouseHotkey = null;
+            _hookState.Publish(null);
+            _hookPulse?.Dispose();
+            _hookPulse = null;
 
             var hk = _escapeHotkey;
             _escapeHotkey = null;
@@ -1652,7 +1726,7 @@ namespace SoulLink.Controls
                 }
             }
 
-            _movementWithoutRawInputSince = null;
+            Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
             _lastInputAt = DateTime.UtcNow;
             _captureInput = input;
             _captureConnectionGeneration = ConnectionGeneration;
@@ -1663,6 +1737,7 @@ namespace SoulLink.Controls
 
             StartLockWatchdog();
             EnsureToggleHotkey();
+            PublishHookState();
             try { ShieldVisibleRequested?.Invoke(this, false); } catch { }
             InputModeChanged?.Invoke(this, InputMode);
 
@@ -1686,7 +1761,7 @@ namespace SoulLink.Controls
             //   · 用户改成 Ctrl+Alt+J 后，这里直接 return，新热键永远没注册
             //   现在：规格不一致就先释放再重注册；一致才跳过。
             if (_disposed || !IsVisible || _ownerWindow == null || !_ownerWindow.IsActive) return;
-            if (_escapeHotkey != null && _hotkeySpec == ToggleHotkey && IsVisible) return;
+            if (!IsCurrentHotkeySurface || (_escapeHotkey != null && _hotkeySpec == ToggleHotkey && IsVisible)) return;
 
             var old = _escapeHotkey;
             _escapeHotkey = null;
@@ -1755,14 +1830,14 @@ namespace SoulLink.Controls
             _captured = false;
             _captureInput = null;
             _captureReleasePending = false;
-            _movementWithoutRawInputSince = null;
+            Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
             InputMode = ConsoleInputMode.Pointer;
             StopLockWatchdog();
             ReleaseCursorClip();
             StopRawInput();
             StopLookInput();
-            _injectedButtons.Clear();
             ReleasePointerCapture();
+            PublishHookState();
 
             if (!wasCaptured) return;
             RefreshFreeRdpInteractionProtection();
@@ -1778,8 +1853,11 @@ namespace SoulLink.Controls
         private void ReleaseCursorClip()
         {
             if (_captureClip == null) return;
+            _clipWatch?.Dispose();
+            _clipWatch = null;
             _captureClip = null;
-            CursorClip.Release();
+            if (_clipOwner is { } owner) CursorClip.Clip.ReleaseOwned(owner);
+            _clipOwner = null;
         }
 
         private void QueueCaptureClipRefresh()
@@ -1800,9 +1878,18 @@ namespace SoulLink.Controls
             {
                 var clip = new System.Drawing.Rectangle(r.left, r.top, r.width, r.height);
                 if (_captureClip == clip) return;
-                if (CursorClip.Apply(r.left, r.top, r.width, r.height))
+                var owner = _clipOwner ??= new object();
+                if (CursorClip.Clip.Apply(clip, owner))
                 {
                     _captureClip = clip;
+                    _clipWatch ??= TickHub.RegisterBackground("RdpConsole.Pointer", 1, () =>
+                    {
+                        if (_hookState.Read() is { Looking: true } grant && CurrentGrant(grant) &&
+                            grant.Windows.IsForeground()) return;
+                        CursorClip.Clip.ReleaseOwned(owner);
+                        if (_hookState.Last is { Looking: true } stale && ReferenceEquals(_clipOwner, owner))
+                            PostCaptureRelease(stale, "前台输入授权失效");
+                    });
                     return;
                 }
             }
@@ -1892,87 +1979,82 @@ namespace SoulLink.Controls
         /// <summary>自由视角将鼠标输入交给相对通道。指针模式使用原生 RDP 鼠标。</summary>
         private bool OnGlobalMouse(MouseHookEvent ev)
         {
-            try
+            var state = _hookState.Read(out var observed);
+            if (state == null || !CurrentGrant(state) || !state.Windows.IsForeground())
             {
-                if (_disposed || _captureReleasePending) return false;
-                if (ev.IsMove) WatchPointerCaptureEventDriven(ev.X, ev.Y);
-
-                if (_captured && !HasFreeLookForeground)
-                {
-                    DeferCaptureRelease("窗口不在前台");
-                    return false;
-                }
-                if (!ev.IsInjected && PassLocalMouseHotkey(ev)) return false;
-                if (!_captured || _nativeRelativeMouse) return false;
-
-                var queue = _lookQueue;
-                if (queue == null || !ReferenceEquals(Input, _captureInput) || !IsRelativeInputReady)
-                {
-                    DeferCaptureRelease("相对输入通道断开");
-                    return false;
-                }
-
-                if (ev.IsInjected)
-                {
-                    // A remote controller's pointer and drag travel together through the RDP client.
-                    // Physical mouse input still uses Raw Input and the relative relay below.
-                    if (!_hostDisabled && _injectedButtons.Count == 0)
-                    {
-                        _movementWithoutRawInputSince = null;
-                        _lastInputAt = DateTime.UtcNow;
-                        return false;
-                    }
-                    return true;
-                }
-
-                if (ev.IsMove)
-                {
-                    // WM_INPUT 发送原始位移，拦住旧式移动可防止 RDP 同步绝对光标。
-                    // 设备持续只发旧式坐标时解除捕获，本机和 RDP 恢复正常指针操作。
-                    long now = Environment.TickCount64;
-                    if (_movementWithoutRawInputSince == null || now - _lastUnmatchedMoveAt > RawInputMovementGapMs)
-                        _movementWithoutRawInputSince = now;
-                    _lastUnmatchedMoveAt = now;
-                    if (now - _movementWithoutRawInputSince.Value < RawInputLossTimeoutMs) return true;
-                    DeferCaptureRelease("设备未提供原始鼠标位移");
-                    return false;
-                }
-                bool down = ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown;
-                bool up = ev.IsLeftUp || ev.IsRightUp || ev.IsMiddleUp;
-                if (!(down || up || ev.IsWheel)) return false;
-                if (up)
-                {
-                    string button = ButtonNameOf(ev);
-                    if (!_injectedButtons.Remove(button)) return false;
-                    _lastInputAt = DateTime.UtcNow;
-                    queue.EnqueueButton(button, false);
-                    return true;
-                }
-
-                if (!RdpSurfaceContainsPoint(ev.X, ev.Y)) return false;
-                _lastInputAt = DateTime.UtcNow;
-                if (down)
-                {
-                    string button = ButtonNameOf(ev);
-                    _injectedButtons.Add(button);
-                    queue.EnqueueButton(button, true);
-                }
-                else
-                {
-                    queue.EnqueueWheel(ev.WheelDelta);
-                }
-                return true;
-            }
-            catch (Exception ex)
-            {
-                try { DeferCaptureRelease("回调异常：" + ex.GetType().Name); } catch { }
+                if (observed is { Looking: true } prior) PostCaptureRelease(prior, "前台输入授权失效");
                 return false;
             }
+            if (state.WatchPointer && ev.IsMove && Interlocked.Exchange(ref _watchPosted, 1) == 0)
+            {
+                Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+                {
+                    Interlocked.Exchange(ref _watchPosted, 0);
+                    if (CurrentGrant(state) && GetCursorPos(out var pt)) WatchPointerCaptureEventDriven(pt.X, pt.Y);
+                }));
+            }
+            if (!state.Looking || Volatile.Read(ref _releasePosted) != 0) return false;
+            if (_mouseCapture != state.Capture)
+            {
+                _mouseCapture = state.Capture;
+                _injectedButtons.Clear();
+                _passingMouseHotkey = null;
+            }
+            if (!ev.IsInjected && PassLocalMouseHotkey(ev, state)) return false;
+            if (state.NativeRelative) return false;
+            if (!state.RelayReady)
+            {
+                PostCaptureRelease(state, "相对输入通道断开");
+                return false;
+            }
+            if (ev.IsInjected)
+            {
+                if (_injectedButtons.Count != 0) return true;
+                Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
+                return false;
+            }
+            if (ev.IsMove)
+            {
+                // WM_INPUT delivers movement separately and clears this timestamp.
+                long now = Environment.TickCount64;
+                long since = Volatile.Read(ref _movementWithoutRawInputSince);
+                if (since == 0 || now - _lastUnmatchedMoveAt > RawInputMovementGapMs)
+                    Interlocked.Exchange(ref _movementWithoutRawInputSince, since = now);
+                _lastUnmatchedMoveAt = now;
+                if (now - since < RawInputLossTimeoutMs) return true;
+                PostCaptureRelease(state, "设备未提供原始鼠标位移");
+                return false;
+            }
+
+            bool down = ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown;
+            bool up = ev.IsLeftUp || ev.IsRightUp || ev.IsMiddleUp;
+            if (!(down || up || ev.IsWheel)) return false;
+            // The hook reuses ev. Copy the edge, never retain ev in a dispatcher operation.
+            string? button = ev.IsWheel ? null : ButtonNameOf(ev);
+            int delta = ev.WheelDelta;
+            if (up ? !_injectedButtons.Remove(button!) : !state.Windows.HitTest(ev.X, ev.Y)) return false;
+            if (down) _injectedButtons.Add(button!);
+            long posted = Environment.TickCount64;
+            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            {
+                if (!_captured || FreeLookCaptureId != state.Capture || ConnectionGeneration != state.Generation) return;
+                if (!CurrentGrant(state) || !OwnsForegroundFreeLook || !ReferenceEquals(Input, _captureInput) ||
+                    _captureReleasePending || _lookQueue == null || !IsRelativeInputReady ||
+                    _hookState.Read() == null || Environment.TickCount64 - posted > InputSnapshot<HookState>.ExpiryMs)
+                {
+                    DeferCaptureRelease("鼠标输入已过期");
+                    return;
+                }
+                _lastInputAt = DateTime.UtcNow;
+                if (button != null) _lookQueue.EnqueueButton(button, down);
+                else _lookQueue.EnqueueWheel(delta);
+            }));
+            return true;
         }
 
         // Only pair the two reports of a side-button press. Two presses from the same
         // input source remain independent, including rapid double clicks.
-        private readonly (bool Seen, bool Raw, uint Time)[] _lastSidePress = new (bool, bool, uint)[2];
+        private readonly long[] _lastSidePress = new long[2];
         private readonly long[] _sideActionUntil = new long[2];
         internal volatile bool RawSideInputAttached;
         private bool IsSidePressEcho(HotkeySpec spec)
@@ -1982,15 +2064,16 @@ namespace SoulLink.Controls
         {
             int index = button == "X1" ? 0 : 1;
             Volatile.Write(ref _sideActionUntil[index], Environment.TickCount64 + 400);
-            var prior = _lastSidePress[index];
-            int delta = unchecked((int)(time - prior.Time));
-            if (prior.Seen && prior.Raw != raw && delta is >= -8 and <= 8)
+            // Upper bits encode present + source. Raw Input and LL now race on different threads.
+            const long seen = 1L << 33, source = 1L << 32;
+            while (true)
             {
-                _lastSidePress[index] = default;
-                return false;
+                long prior = Volatile.Read(ref _lastSidePress[index]);
+                int delta = unchecked((int)(time - (uint)prior));
+                bool echo = (prior & seen) != 0 && ((prior & source) != 0) != raw && delta is >= -8 and <= 8;
+                long next = echo ? 0 : seen | (raw ? source : 0) | time;
+                if (Interlocked.CompareExchange(ref _lastSidePress[index], next, prior) == prior) return !echo;
             }
-            _lastSidePress[index] = (true, raw, time);
-            return true;
         }
 
         internal bool HandleRawLookButton(string button)
@@ -2012,7 +2095,7 @@ namespace SoulLink.Controls
         private HotkeySpec? _passingMouseHotkey;
 
         // 自由视角钩子先于 RDP 收到鼠标键。放行配对事件，Relay 回传由本机命中时间去重。
-        private bool PassLocalMouseHotkey(MouseHookEvent ev)
+        private bool PassLocalMouseHotkey(MouseHookEvent ev, HookState state)
         {
             if (_passingMouseHotkey?.MatchesMouseRelease(ev) == true)
             {
@@ -2021,21 +2104,22 @@ namespace SoulLink.Controls
             }
             if (_passingMouseHotkey?.MatchesMouse(ev) == true) return true;
 
-            if (!_captured || !(ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown
+            if (!(ev.IsLeftDown || ev.IsRightDown || ev.IsMiddleDown
                   || ev.IsXButton1Down || ev.IsXButton2Down)) return false;
-            var spec = HotkeySpec.Parse(ToggleHotkey);
+            var spec = state.Toggle;
             if (spec?.MatchesMouse(ev) != true || !spec.ModifiersMatch())
                 spec = ev.IsXButton1Down ? EmergencyMouseHotkey : null;
-            if (spec == null || !CanUseMouseToggleHotkey(ev.X, ev.Y)) return false;
+            if (spec == null || !CanReceiveHook((ev.X, ev.Y))) return false;
 
             _passingMouseHotkey = spec;
             if (RawSideInputAttached && spec.MouseButton is "X1" or "X2"
                 && !ClaimSidePress(spec.MouseButton, false, ev.Timestamp)) return true;
             Volatile.Write(ref _localHotkeyHandledAt, Environment.TickCount64);
-            int context = HotkeyContext;
+            long posted = Environment.TickCount64;
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
             {
-                if (_captured && context == HotkeyContext && CanUseMouseToggleHotkey())
+                if (_captured && Environment.TickCount64 - posted <= InputSnapshot<HookState>.ExpiryMs &&
+                    CurrentGrant(state) && _hookState.Read() != null && CanUseMouseToggleHotkey())
                     SetInputMode(ConsoleInputMode.Pointer);
             }));
             return true;

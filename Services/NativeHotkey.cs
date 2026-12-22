@@ -42,13 +42,14 @@ namespace SoulLink.Services
         {
             // 通用调用保留低级键盘钩子；RDP 控制台必须走 RegisterForConsole 的 Raw Input。
             var self = new NativeHotkey(spec.ToString());
+            var ui = Application.Current?.Dispatcher;
             var hook = new LowLevelKeyboardHook
             {
                 Spec = spec.Clone(),
                 CanTrigger = () => !HotkeysSuppressed,
                 Pressed = () =>
                 {
-                    try { Application.Current?.Dispatcher.BeginInvoke(pressed); } catch { }
+                    try { ui?.BeginInvoke(pressed); } catch { }
                 }
             };
             if (!hook.Install()) { hook.Dispose(); return null; }
@@ -70,15 +71,17 @@ namespace SoulLink.Services
                     var hook = new LowLevelKeyboardHook
                     {
                         Spec = spec.Clone(),
-                        CanTrigger = () => console.CanUseToggleHotkey,
+                        CanTrigger = () => console.CanReceiveHook(),
                         Pressed = () =>
                         {
+                            long posted = Environment.TickCount64;
                             int context = console.HotkeyContext;
                             int connection = console.ConnectionGeneration;
                             console.Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input,
                                 new Action(() =>
                                 {
-                                    if (context == console.HotkeyContext && connection == console.ConnectionGeneration
+                                    if (Environment.TickCount64 - posted <= InputSnapshot<RdpConsole>.ExpiryMs &&
+                                        context == console.HotkeyContext && connection == console.ConnectionGeneration
                                         && console.CanUseToggleHotkey) pressed();
                                 }));
                         }

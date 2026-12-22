@@ -8,6 +8,7 @@ try
 {
     string executable = Path.Combine(temporary, "BetterGI.exe");
     File.WriteAllText(executable, "inert test placeholder");
+    CheckDragonRestore(executable, temporary);
     var account = new Account { Id = "fixture", UserName = Environment.UserName, SessionId = 42 };
     var cfg = new AppConfig { Accounts = [account] };
     var action = new ActionItem { AccountId = account.Id, ExePath = executable,
@@ -34,6 +35,16 @@ try
         "a named task proceeds without a second dispatch when foreground was declined");
     Expect("direct-focus:42:--startGroups 111");
     ExpectModes(ProgramLaunchMode.Explorer, null);
+    foreach (var (argsText, optIn, restore) in new[] {
+        ("--startOneDragon \"联机锄地\"", true, true), ("--startOneDragon", true, true),
+        ("--startOneDragon \"其他\"", false, false), ("--startGroups 111", true, false), ("", true, false) })
+    {
+        var attempt = await ActionService.LaunchFlowProgramAsync(account.Id, 42, "fixture-sid", executable,
+            argsText, temporary, default, () => true, true, ProgramLaunchMode.ChildProcess, optIn);
+        Check(attempt.Ok && Fixture.RestoreDragonGame == restore, "only opted-in one-dragon launches can restore a game");
+        Expect("direct-focus:42:" + argsText);
+        ExpectModes((ProgramLaunchMode?)null);
+    }
     CoopMainOnlineRuntime.RideActive = true;
     Check(!(await ActionService.ExecuteAutomationActionAsync(action, cfg)).Ok, "an active ride still blocks task replacement");
     Expect();
@@ -396,6 +407,44 @@ try
 }
 finally { Directory.Delete(temporary, recursive: true); }
 
+static void CheckDragonRestore(string bgiExe, string root)
+{
+    var config = Path.Combine(Directory.CreateDirectory(Path.Combine(root, "User")).FullName, "config.json");
+    string? Game(string path)
+    {
+        File.WriteAllText(config, JsonSerializer.Serialize(new { genshinStartConfig = new { installPath = path } }));
+        return BgiGameRestore.ReadGame(bgiExe);
+    }
+    string folder = Directory.CreateDirectory(Path.Combine(root, "原神 Game")).FullName;
+    string domestic = Path.Combine(folder, "YuanShen.exe");
+    string global = Path.Combine(folder, "GenshinImpact.exe");
+    Check(Game("") == null && Game(folder) == null && Game(bgiExe) == null, "empty or unrelated game paths leave the desktop alone");
+    File.WriteAllText(domestic, "inert");
+    Check(Game(domestic) == null, "an executable without the game's data is not a binding");
+    Directory.CreateDirectory(Path.Combine(folder, "YuanShen_Data"));
+    Check(Game(domestic) == domestic && Game(folder) == domestic, "explicit and directory bindings select the same executable");
+    File.WriteAllText(global, "inert");
+    Directory.CreateDirectory(Path.Combine(folder, "GenshinImpact_Data"));
+    Check(Game(folder) == null && Game(global) == global, "ambiguous folders are skipped, exact international paths are supported");
+    File.WriteAllText(config, "{");
+    Check(BgiGameRestore.ReadGame(bgiExe) == null, "incomplete settings do not authorize a restore");
+
+    int actions = 0;
+    bool Restore() { ++actions; return true; }
+    Check(BgiGameRestore.Restore(() => null, Restore, default) == BgiGameRestore.Result.NoTarget &&
+        BgiGameRestore.Restore(() => false, Restore, default) == BgiGameRestore.Result.AlreadyVisible &&
+        BgiGameRestore.Restore(() => true, Restore, new(true)) == BgiGameRestore.Result.NoTarget &&
+        actions == 0, "missing, mismatched, already visible or fullscreen windows and cancellation cause no action");
+    Check(BgiGameRestore.Restore(() => actions == 0, Restore, default) == BgiGameRestore.Result.Restored &&
+        actions == 1, "restore once and verify");
+    Check(BgiGameRestore.Restore(() => actions == 1 ? true : null, Restore, default) == BgiGameRestore.Result.Failed &&
+        actions == 2, "loss of window identity after restore cannot report success or replay");
+    Check(BgiGameRestore.Restore(() => true, () => false, default) == BgiGameRestore.Result.Failed &&
+        BgiGameRestore.Restore(() => true, Restore, default) == BgiGameRestore.Result.Failed && actions == 3,
+        "rejected and unconfirmed restores preserve failure without retrying");
+    Console.WriteLine("One-dragon game binding and non-activating restore policy passed.");
+}
+
 static void Check(bool valid, string description)
 {
     if (!valid) throw new InvalidOperationException(description);
@@ -512,6 +561,7 @@ namespace SoulLink.Services
     }
     internal static class Fixture
     {
+        internal static bool RestoreDragonGame;
         internal static readonly List<string> Calls = [];
         internal static readonly List<ProgramLaunchMode?> LaunchModes = [];
         internal static bool UseDesktopHelper, HelperFails, PreparationFails, SubmittedOnly, TeaReceiptLost, ReadyWithoutFocus;
@@ -607,8 +657,10 @@ namespace SoulLink.Services
             string workingDir, CancellationToken ct, string expectedOwnerSid, bool bringToForeground, ProgramLaunchMode? launchMode)
             => Record(session, args, workingDir, bringToForeground, launchMode);
         internal static Task<Result> LaunchQuickActionAsync(int session, string sid, bool primary, string path, string args,
-            string dir, CancellationToken ct, Func<bool>? authorize, bool bringToForeground, ProgramLaunchMode? launchMode)
+            string dir, CancellationToken ct, Func<bool>? authorize, bool bringToForeground, ProgramLaunchMode? launchMode,
+            bool restoreDragonGame = false)
         {
+            Fixture.RestoreDragonGame = restoreDragonGame;
             var beforeDispatch = Fixture.BeforeDispatch;
             Fixture.BeforeDispatch = null;
             beforeDispatch?.Invoke();
@@ -785,6 +837,11 @@ namespace SoulLink.Relay
 {
     internal static class SessionExplorer
     {
+        internal static bool TryNormalizePath(string? value, out string path)
+        {
+            path = value ?? "";
+            return RdpFileDropProtocol.IsDrivePath(path) && Path.GetFullPath(path) == path;
+        }
         internal sealed record Binding(int Id, long LogonTime);
         internal static Binding? InspectLoggedOn(int id) => new(id, Fixture.LogonTime);
     }

@@ -15,6 +15,7 @@ internal sealed partial class NativeManualCaptureView
     internal bool Looking => _lookQueue != null;
     private RawMouseInput? _motion;
     private NativeLookPointer? _lookPointer;
+    private IDisposable? _lookWatch;
     private LookInputQueue? _lookQueue;
     private SessionInput? _lookInput;
     private Task? _priorCapture;
@@ -32,11 +33,11 @@ internal sealed partial class NativeManualCaptureView
     private bool Current(NativeManualScope original) => Selected && _surface.IsKeyboardFocused &&
         ForegroundScope() is {} scope && original.SameOwner(scope) && _gate.Inspect(scope)==NativeManualCondition.Taken;
 
-    private bool RouteShortcut(string? button, uint key, NativeManualScope scope)
+    private bool RouteShortcut(string? button, uint key, NativeManualScope scope, uint? modifiers = null)
     {
         if (!Selected) return false;
         bool Match(string? value,string? fallback=null) =>
-            HotkeySpec.ParseRdpHotkey(value,fallback) is {} spec && spec.ModifiersMatch() &&
+            HotkeySpec.ParseRdpHotkey(value,fallback) is {} spec && spec.ToModifiers() == (modifiers ?? LowLevelKeyboardHook.CurrentModifiers) &&
             (button!=null ? spec.MouseButton==button : !spec.IsMouse && spec.Key==key);
         var settings=App.Config.Settings;
         bool full=Match(settings.FullScreenHotkey,"F11");
@@ -63,9 +64,9 @@ internal sealed partial class NativeManualCaptureView
         return true;
     }
 
-    internal bool LocalKey(NativeManualScope scope,LowLevelKeyboardHook.ScanEvent key,NativeManualEvent evt,bool repeat)
+    internal bool LocalKey(NativeManualScope scope,LowLevelKeyboardHook.ScanEvent key,NativeManualEvent evt,bool repeat,uint modifiers)
     {
-        if (key.VirtualKey==0x1B && (!_esc.IsIdle || key.Down && !repeat && LowLevelKeyboardHook.CurrentModifiers==0 &&
+        if (key.VirtualKey==0x1B && (!_esc.IsIdle || key.Down && !repeat && modifiers==0 &&
             (Looking || Picture?.IsFullScreen?.Invoke()==true)))
         {
             if (key.Down)
@@ -88,7 +89,7 @@ internal sealed partial class NativeManualCaptureView
         }
         if (!key.Down) return _localKeys.Remove(key.VirtualKey);
         if (repeat) return _localKeys.Contains(key.VirtualKey);
-        if (!RouteShortcut(null,key.VirtualKey,scope)) return false;
+        if (!RouteShortcut(null,key.VirtualKey,scope,modifiers)) return false;
         _localKeys.Add(key.VirtualKey);
         return true;
     }
@@ -159,6 +160,8 @@ internal sealed partial class NativeManualCaptureView
             }
             if (version!=_revision) return;
             if (!Current(scope)) { Relock(); return; }
+            var pointerOwner = _lookPointer;
+            _lookWatch = NativeManualKeyboard.WatchPointer(pointerOwner);
             _lookScope=scope;
             _lookInput=input;
             double speed=App.Config.Settings.LookSensitivity;
@@ -205,6 +208,8 @@ internal sealed partial class NativeManualCaptureView
         ++_revision;
         _startingLook=false;
         if (Looking && GetCursorPos(out var position)) _pointerGesture.BeginPointerTracking(position, true);
+        _lookWatch?.Dispose();
+        _lookWatch = null;
         _lookPointer?.Dispose();
         _lookPointer=null;
         _motion?.Dispose();

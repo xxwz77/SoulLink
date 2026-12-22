@@ -14,7 +14,7 @@ public partial class ConsolePage
     private LowLevelKeyboardHook? _rdpEscapeHook;
     private EscapePress? _escapePress;
     private CancellationTokenSource? _escapeHold;
-    private int _escapeContext;
+    private volatile int _escapeContext;
 
     private sealed record EscapePress(RdpConsole Console, int Generation, int Context, int FocusContext,
         int CaptureId, bool FullScreen, bool Looking);
@@ -27,44 +27,63 @@ public partial class ConsolePage
             if (_rdpEscapeHook.Rearm()) return;
         }
 
-        if (LowLevelKeyboardHook.IsPhysicalKeyDown((int)EscapeKey))
-            _escapeGesture.Down(false, Environment.TickCount64, out _);
-        else if (!_escapeGesture.IsIdle)
+        // Only the hook thread touches these two fields after installation.
+        // null = idle, false = the original down was delivered to Windows.
+        bool? owned = LowLevelKeyboardHook.IsPhysicalKeyDown((int)EscapeKey) ? false : null;
+        EscapePress? origin = null;
+        _rdpEscapeHook = new LowLevelKeyboardHook
         {
-            _escapeGesture.Up(Environment.TickCount64, out _);
-            ClearEscapePress();
-        }
-        _rdpEscapeHook ??= new LowLevelKeyboardHook { HandlePhysicalKey = HandleRdpEscapeKey };
+            HandlePhysicalKey = (key, down, modifiers) =>
+            {
+                if (key != EscapeKey) return false;
+                if (down)
+                {
+                    if (owned.HasValue) return owned.Value;
+                    owned = false;
+                    var target = _hookTarget;
+                    if (target == null || modifiers != 0 || LowLevelKeyboardHook.ReadPhysicalModifiers() != 0) return false;
+                    bool looking = target.CanReceiveHook(requireCapture: true);
+                    if (!looking && (!_isFullScreen || !ReferenceEquals(ReadHookTarget(), target))) return false;
+                    origin = new(target, target.ConnectionGeneration, _escapeContext, target.HotkeyContext,
+                        target.FreeLookCaptureId, _isFullScreen, looking);
+                    owned = true;
+                    PostEscapeEdge(origin, true);
+                    return true;
+                }
+                bool handled = owned == true;
+                owned = null;
+                var completed = origin;
+                origin = null;
+                if (handled && completed != null) PostEscapeEdge(completed, false);
+                return handled;
+            }
+        };
         _rdpEscapeHook.Install();
     }
 
-    private bool HandleRdpEscapeKey(uint key, bool down, uint modifiers)
+    private void PostEscapeEdge(EscapePress press, bool down)
     {
-        if (key != EscapeKey) return false;
         long now = Environment.TickCount64;
-        if (down)
+        Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
         {
-            // At Esc-down the system already knows the state of other keys, including both sides of a modifier.
-            var console = _escapeGesture.IsIdle && modifiers == 0 && LowLevelKeyboardHook.ReadPhysicalModifiers() == 0
-                ? GetRdpEscapeTarget() : null;
-            bool swallow = _escapeGesture.Down(console != null, now, out bool started);
-            if (started && console != null)
+            if (press.Context != _escapeContext) return;
+            bool current = Environment.TickCount64 - now <= InputSnapshot<RdpConsole>.ExpiryMs &&
+                ReferenceEquals(GetRdpEscapeTarget(), press.Console) && press.Generation == press.Console.ConnectionGeneration &&
+                press.FullScreen == _isFullScreen && press.Looking == press.Console.IsLooking &&
+                (press.Looking ? press.CaptureId == press.Console.FreeLookCaptureId : press.FocusContext == press.Console.HotkeyContext);
+            if (down)
             {
-                var press = new EscapePress(console, console.ConnectionGeneration, _escapeContext, console.HotkeyContext,
-                    console.FreeLookCaptureId, _isFullScreen, console.IsLooking);
+                if (!current || !_escapeGesture.Down(true, now, out var started) || !started) return;
                 _escapePress = press;
                 _escapeHold = new CancellationTokenSource();
                 _ = FinishEscapeHoldAsync(press, _escapeHold.Token);
+                return;
             }
-            return swallow;
-        }
-
-        bool handled = _escapeGesture.Up(now, out var action);
-        var completed = _escapePress;
-        ClearEscapePress();
-        if (completed != null && action != RdpEscapeAction.None)
-            Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() => ApplyEscapeAction(completed, action)));
-        return handled;
+            _escapeGesture.Up(now, out var action);
+            bool same = ReferenceEquals(press, _escapePress);
+            ClearEscapePress();
+            if (current && same && action != RdpEscapeAction.None) ApplyEscapeAction(press, action);
+        }));
     }
 
     private async Task FinishEscapeHoldAsync(EscapePress press, CancellationToken ct)
@@ -75,6 +94,7 @@ public partial class ConsolePage
             await Dispatcher.InvokeAsync(() =>
             {
                 if (!ReferenceEquals(_escapePress, press) || !_escapeGesture.Hold()) return;
+                if (!press.Console.CanReceiveHook(requireCapture: press.Looking)) { ClearEscapePress(); return; }
                 ClearEscapePress();
                 ApplyEscapeAction(press, RdpEscapeAction.ExitLocal);
             }, DispatcherPriority.Input, ct);
@@ -85,7 +105,7 @@ public partial class ConsolePage
     private void CancelRdpEscape()
     {
         _escapeContext++;
-        _escapeGesture.Cancel();
+        _escapeGesture.Up(Environment.TickCount64, out _);
         ClearEscapePress();
     }
 
