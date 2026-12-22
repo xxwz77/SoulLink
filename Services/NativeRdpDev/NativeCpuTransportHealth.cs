@@ -8,7 +8,8 @@ namespace SoulLink.Services;
 internal sealed class NativeCpuTransportHealth(long started, TimeSpan pollTimeout, TimeSpan paintWarning)
 {
     internal enum Notice { None, Sample, PaintDelayed, PaintResumed, PollStalled, SessionDisconnected }
-    private readonly long _pollLimit = pollTimeout >= TimeSpan.FromSeconds(5) ? (long)pollTimeout.TotalMilliseconds : 0;
+    internal static bool MonitorsPolls(TimeSpan timeout) => timeout >= TimeSpan.FromSeconds(5);
+    private readonly long _pollLimit = MonitorsPolls(pollTimeout) ? (long)pollTimeout.TotalMilliseconds : 0;
     private readonly long _paintLimit = paintWarning >= TimeSpan.FromSeconds(1) ? (long)paintWarning.TotalMilliseconds : 0;
     private long _lastPoll = started, _lastPdu = -1, _lastDecode = -1, _lastFrame = -1, _lastPaint = -1;
     private long _pdus, _surface, _posted, _painted;

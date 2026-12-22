@@ -10,6 +10,8 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
 {
     private readonly object _lane=new();
     private Task? _disposed;
+    private CancellationTokenSource? _pollStop;
+    private CancellationToken _monitoredPoll;
     internal NativeRdpWorkerProcess Process=>process;
     internal NativeRdpWorkerChannel Channel=>process.Channel;
     private ManualResetEvent? _clipboard;
@@ -49,30 +51,51 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
         }
     }
 
+    // Called once after the verified first frame, before the receive loop starts.
+    // NativeCpuTransportHealth counts continuous missed polls, excluding scheduling
+    // gaps. Cancelling a pipe read on a separate three-second timer destroys the
+    // stream, even when the worker is already returning a valid frame.
+    internal void UseBitmapPollMonitor(TimeSpan pollTimeout)
+    {
+        if (!NativeCpuTransportHealth.MonitorsPolls(pollTimeout)) return;
+        _pollStop = new CancellationTokenSource();
+        _monitoredPoll = _pollStop.Token;
+    }
+
     // Interrupt only this authenticated worker, even if its call lane is wedged.
     // Process teardown is idempotent. The poll owner still owns all raster leases.
     internal ValueTask RetireUnresponsiveAsync()
     {
         CloseClipboard();
         process.MarkStopRequested();
+        using var stop = Interlocked.Exchange(ref _pollStop, null);
+        stop?.Cancel();
         return process.DisposeAsync();
     }
 
     internal T Call<T>(NativeRdpWorkerOperation operation,byte[] request) where T:unmanaged
     {
-        using var wait=new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        bool monitored = operation == NativeRdpWorkerOperation.BitmapPoll && _monitoredPoll.CanBeCanceled;
+        using var wait = monitored ? null : new CancellationTokenSource(TimeSpan.FromSeconds(3));
+        var token = wait?.Token ?? _monitoredPoll;
+        long started = Environment.TickCount64;
         bool entered=false;
         try
         {
             Monitor.TryEnter(_lane,TimeSpan.FromSeconds(3),ref entered);
             if(!entered)throw new OperationCanceledException("RDP worker call lane timeout");
             if(_disposed!=null)throw new ObjectDisposedException(nameof(NativeRdpWorkerClient));
-            Channel.SendAsync((byte)operation,request,wait.Token).AsTask().GetAwaiter().GetResult();
-            var response=NativeRdpWorkerWire.Require(Channel.ReceiveAsync(wait.Token).AsTask().GetAwaiter().GetResult(),
+            Channel.SendAsync((byte)operation,request,token).AsTask().GetAwaiter().GetResult();
+            var response=NativeRdpWorkerWire.Require(Channel.ReceiveAsync(token).AsTask().GetAwaiter().GetResult(),
                 NativeRdpWorkerOperation.Result);
-            return NativeRdpWorkerWire.Unpack<T>(response.Payload);
+            var result = NativeRdpWorkerWire.Unpack<T>(response.Payload);
+            long elapsed = Environment.TickCount64 - started;
+            if (monitored && elapsed >= 3000)
+                ApplicationLog.Write("rdp-native-startup",
+                    $"worker attempt={process.Attempt:N} stage=bitmap-poll-resumed pid={process.ProcessId} elapsed_ms={elapsed}");
+            return result;
         }
-        catch(OperationCanceledException) when(!entered || wait.IsCancellationRequested)
+        catch(OperationCanceledException) when(!entered || wait?.IsCancellationRequested == true)
         {
             ApplicationLog.Write("rdp-native-startup",
                 $"stage=worker-ipc-timeout pid={process.ProcessId} operation={operation} entered={entered} timeout_ms=3000",
@@ -114,7 +137,11 @@ internal sealed class NativeRdpWorkerClient(NativeRdpWorkerProcess process) : IA
             }
             catch(Exception error) when(error is IOException or OperationCanceledException or ObjectDisposedException) { }
         }
-        finally{await process.DisposeAsync().ConfigureAwait(false);}
+        finally
+        {
+            Interlocked.Exchange(ref _pollStop, null)?.Dispose();
+            await process.DisposeAsync().ConfigureAwait(false);
+        }
     }
 }
 

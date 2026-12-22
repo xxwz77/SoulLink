@@ -185,9 +185,16 @@ namespace SoulLink.Services
             => await LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, interactive, bootstrapExe,
                 ct, env, expectedOwnerSid, verifyPrimary: false, authorize: null, bringToForeground, launchMode).ConfigureAwait(false);
 
+        // Keep the compiled entry point used by modules built before the game-restore option.
         internal static Task<Result> LaunchQuickActionAsync(int sessionId, string ownerSid, bool primary,
             string exePath, string arguments, string workingDir, CancellationToken ct, Func<bool>? authorize,
-            bool bringToForeground = false, SoulLink.Models.ProgramLaunchMode? launchMode = null, bool restoreDragonGame = false)
+            bool bringToForeground = false, SoulLink.Models.ProgramLaunchMode? launchMode = null)
+            => LaunchQuickActionAsync(sessionId, ownerSid, primary, exePath, arguments, workingDir, ct, authorize,
+                bringToForeground, launchMode, restoreDragonGame: false);
+
+        internal static Task<Result> LaunchQuickActionAsync(int sessionId, string ownerSid, bool primary,
+            string exePath, string arguments, string workingDir, CancellationToken ct, Func<bool>? authorize,
+            bool bringToForeground, SoulLink.Models.ProgramLaunchMode? launchMode, bool restoreDragonGame)
             => LaunchGuardedAsync(sessionId, exePath, arguments, workingDir, true, null, ct, null, ownerSid, primary,
                 authorize, bringToForeground, launchMode, restoreDragonGame);
 

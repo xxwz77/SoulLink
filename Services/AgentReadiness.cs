@@ -8,6 +8,13 @@ namespace SoulLink.Services;
 
 internal static class AgentReadiness
 {
+    // An unknown receipt alone is insufficient to retire a process. It must
+    // predate the verified replacement on disk. Never recycle a working channel.
+    internal static bool ShouldReplaceGuard(bool guarded, bool hasLiveChannel, Version? running,
+        Version? required, bool installationReady, bool imageReplaced) =>
+        guarded && !hasLiveChannel && installationReady && required != null &&
+        (running != null ? running < required : imageReplaced);
+
     internal readonly record struct Binding(AgentDeliveryMode? Mode, string? Account, int Session, string? Sid, long Login)
     {
         internal bool Matches(Binding active) => Mode != null && !string.IsNullOrEmpty(Account) &&

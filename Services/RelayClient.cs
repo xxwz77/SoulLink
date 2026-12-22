@@ -621,7 +621,29 @@ namespace SoulLink.Services
                 _agentSessionLogon = originalLogin ?? 0;
                 RunningAgentVersion = EngineComponentVersions.ReadAgentInstance(agent, _agentStartedUtc, pong.AppVersion);
                 if (!EngineComponentVersions.MeetsMinimum(RunningAgentVersion, minimum))
+                {
+                    // A desktop update can replace the installed image while the service
+                    // keeps its old guard alive. Reattaching to that PID cannot upgrade it.
+                    // Only this verified attachment may relinquish its own grant. The
+                    // broker compares the login, owner and nonce again under its gate.
+                    bool replaced = _guarded && (File.GetCreationTimeUtc(agent) > _agentStartedUtc ||
+                        File.GetLastWriteTimeUtc(agent) > _agentStartedUtc);
+                    if (_guarded && !AgentSync.InstallingComponents &&
+                        AgentReadiness.ShouldReplaceGuard(_guarded, FindLiveBySession(SessionId) != null,
+                            RunningAgentVersion, minimum, AgentSync.IsAgentCurrent, replaced) &&
+                        !_disposed && CanDeploy() && !process.HasExited && DeploymentNonce == deploymentNonce &&
+                        WtsSessionQuery.ReadIdentity(SessionId)?.LogonTime == _guardLogin &&
+                        _guardSid == verifiedBrokerPeerSid && MatchesFileDropPeer(
+                            new System.Security.Principal.SecurityIdentifier(_guardSid), out var peer) && peer == launch.Pid)
+                    {
+                        var retired = await RetireGuardAsync().ConfigureAwait(false);
+                        ApplicationLog.Write("app", $"stage=agent-version-handoff session={SessionId} pid={launch.Pid} " +
+                            $"running={RunningAgentVersion?.ToString(3) ?? "unknown"} required={minimum} retired={retired.Ok}");
+                        if (retired.Ok)
+                            return (false, "已请求释放旧版守护代理，稍后重新投送并核验新版。");
+                    }
                     return (false, "运行中的注入代理版本无法确认或低于最低要求，请在设置中更新引擎组件。");
+                }
                 AgentInfo = pong.Info;
                 ScreenWidth = pong.ScreenWidth;
                 ScreenHeight = pong.ScreenHeight;

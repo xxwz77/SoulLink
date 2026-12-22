@@ -52,6 +52,7 @@ internal static partial class SessionExplorer
         LaunchForeground.DesktopSnapshot? desktop = null;
         LaunchForeground.Outcome? foreground = null;
         long readyStartUtcTicks = 0;
+        BgiGameRestore.Handoff? handoff = null;
         if (!request.CheckOnly)
         {
             desktop = LaunchForeground.CaptureDesktop(current.SessionId, request.Session.OwnerSid, out string diagnostic);
@@ -64,7 +65,7 @@ internal static partial class SessionExplorer
             }
             if (request.RestoreDragonGame && BgiTaskArguments.StartsOneDragon(request.Arguments))
             {
-                var restore = LaunchForeground.RestoreDragonGame(exe, desktop, ct);
+                var restore = LaunchForeground.RestoreDragonGame(exe, desktop, ct, out handoff);
                 ApplicationLog.Write("BGI", $"operation=dragon-game-window result={restore}");
                 if (restore == BgiGameRestore.Result.Failed)
                     throw new BgiReadinessException("原神窗口已最小化，未能确认还原。请还原游戏窗口后重新运行一条龙。");
@@ -78,7 +79,7 @@ internal static partial class SessionExplorer
             confirm: (process, childPid) =>
             {
                 var (readyPid, activated, started) = ConfirmRoleBgiWindow(
-                    process, childPid, exe, request.Session, user, logonId, elevated, desktop, ct);
+                    process, childPid, exe, request.Session, user, logonId, elevated, desktop, ct, handoff);
                 readyStartUtcTicks = started;
                 foreground ??= activated;
                 return readyPid;
@@ -114,15 +115,15 @@ internal static partial class SessionExplorer
 
     private static (uint Pid, LaunchForeground.Outcome? Foreground, long ReadyStartUtcTicks) ConfirmRoleBgiWindow(SafeProcessHandle rootHandle,
         uint pid, string image, Binding binding, SecurityIdentifier user, long logonId, bool elevated,
-        LaunchForeground.DesktopSnapshot? desktop, CancellationToken ct)
+        LaunchForeground.DesktopSnapshot? desktop, CancellationToken ct, BgiGameRestore.Handoff? handoff)
         => ConfirmBgiWindow(rootHandle, pid, image, binding, desktop, ct,
             process => MatchesBgiProcess(process, image,
                 token => RdpFileDropProtocol.MatchesRoleLaunchToken(token, user, binding.SessionId, logonId, elevated)),
-            () => true, fromExplorer: false);
+            () => true, fromExplorer: false, handoff: handoff);
 
     private static (uint Pid, LaunchForeground.Outcome? Foreground, long ReadyStartUtcTicks) ConfirmBgiWindow(SafeProcessHandle rootHandle,
         uint pid, string image, Binding binding, LaunchForeground.DesktopSnapshot? desktop, CancellationToken ct,
-        Func<SafeProcessHandle, bool> matches, Func<bool> authorize, bool fromExplorer)
+        Func<SafeProcessHandle, bool> matches, Func<bool> authorize, bool fromExplorer, BgiGameRestore.Handoff? handoff = null)
     {
         if (!ReadRoleProcessTimes(rootHandle, out long creation, out _, out _, out _))
             throw new BgiReadinessException("BetterGI 进程已创建，无法验证启动实例。");
@@ -133,12 +134,28 @@ internal static partial class SessionExplorer
         long noLiveProcessSince = -1, windowSince = 0;
         uint lastWindowPid = 0;
         IntPtr lastWindow = IntPtr.Zero;
+        void CheckGame()
+        {
+            if (handoff is not { Finished: false }) return;
+            try
+            {
+                if (handoff.Observe(ct) is { } outcome)
+                    ApplicationLog.Write("BGI", $"operation=dragon-game-handoff child={pid} result={outcome}");
+            }
+            catch (Exception error) when (error is InvalidOperationException or System.ComponentModel.Win32Exception
+                or UnauthorizedAccessException or ArgumentException or System.Security.SecurityException)
+            {
+                handoff = null;
+                ApplicationLog.Write("BGI", $"operation=dragon-game-handoff child={pid} result=unverified");
+            }
+        }
         try
         {
             while (timer.Elapsed < RoleBgiStartupLimit)
             {
                 if (ct.IsCancellationRequested || !authorize() || Inspect(binding.SessionId) != binding)
                     throw new BgiReadinessException("BetterGI 进程已创建，登录会话变化，无法确认就绪。");
+                CheckGame();
                 TrackBgiSuccessors(tracked, image, matches, fromExplorer ? desktop!.CapturedAt : creation);
                 if (fromExplorer && tracked.Values.Count(candidate => candidate.Parent == pid) > 1)
                     throw new BgiReadinessException("资源管理器创建了多个 BetterGI 候选进程，无法确认本次启动实例。");
@@ -178,10 +195,12 @@ internal static partial class SessionExplorer
                         && matches(ready.Handle);
                     if (StillAuthorized())
                     {
+                        CheckGame();
                         LaunchForeground.Outcome? foreground = desktop == null ? null :
                             LaunchForeground.ActivateWithin((int)windowPid, ready.Creation, desktop,
                                 RoleBgiStartupLimit, RoleBgiStartupLimit - timer.Elapsed, ct, StillAuthorized,
                                 useForegroundInputQueue: true);
+                        CheckGame();
                         // Focus can be declined after new input. Only attest a new instance
                         // while its verified process still has a responsive window.
                         if (!fromExplorer && foreground is { Confirmed: false } &&
@@ -193,7 +212,15 @@ internal static partial class SessionExplorer
                     }
                 }
 
-                ct.WaitHandle.WaitOne(150);
+                // BGI can check the game before its own window has been stable
+                // for 800 ms. Keep process discovery at its original cadence.
+                if (handoff is not { Finished: false }) ct.WaitHandle.WaitOne(150);
+                else
+                {
+                    long until = timer.ElapsedMilliseconds + 150;
+                    while (timer.ElapsedMilliseconds < until && !ct.WaitHandle.WaitOne(15))
+                        CheckGame();
+                }
             }
             throw new BgiReadinessException("BetterGI 进程已创建，但等待同一会话的可用窗口超时。");
         }

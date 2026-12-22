@@ -12,6 +12,23 @@ internal static class NativeCpuTransportHealthCheck
             if (!valid) throw new InvalidOperationException(test);
         }
 
+        Require(!NativeCpuTransportHealth.MonitorsPolls(default) &&
+            !NativeCpuTransportHealth.MonitorsPolls(TimeSpan.FromMilliseconds(4999)) &&
+            NativeCpuTransportHealth.MonitorsPolls(TimeSpan.FromSeconds(5)),
+            "Only modules with a working stall monitor may replace the short IPC deadline");
+        foreach (bool drawing in new[] { true, false })
+        {
+            var recovering = Start();
+            recovering.SetDrawing(drawing);
+            recovering.Poll(1, 1, 1);
+            Require(recovering.Check(4610, false) == Notice.Sample,
+                "A delayed heartbeat with an outstanding poll is diagnostic only");
+            recovering.Poll(4635, drawing ? 2 : 0, drawing ? 2 : 1);
+            Require(recovering.Check(5000, false) == Notice.None, "Accept the original late poll");
+            for (int i = 1; i <= 15; i++)
+                Require(recovering.Check(5000 + i * 1000, false) == (i == 15 ? Notice.PollStalled : Notice.None),
+                    "Only a new continuous stall after recovery can end the connection");
+        }
         var live = Start();
         live.SetDrawing(true);
         live.Posted(1, 1);

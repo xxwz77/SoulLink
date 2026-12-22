@@ -381,6 +381,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                         var pollTimeout = policy?.PollStallTimeout ?? default;
                         var paintWarning = policy?.PresentationWarningDelay ?? default;
                         var manualPollTimeout = policy?.ManualInputPollTimeout ?? default;
+                        client.UseBitmapPollMonitor(pollTimeout);
                         var connection=await mount.Dispatcher.InvokeAsync(()=>Fresh() ? new NativeDeferredFrameConnection(
                             mount,_proof,approval.Requested,native!,frame,cpuGfx:result.CpuGfx,
                             pollTimeout:pollTimeout, paintWarning:paintWarning,

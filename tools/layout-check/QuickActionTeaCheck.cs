@@ -442,7 +442,39 @@ static void CheckDragonRestore(string bgiExe, string root)
     Check(BgiGameRestore.Restore(() => true, () => false, default) == BgiGameRestore.Result.Failed &&
         BgiGameRestore.Restore(() => true, Restore, default) == BgiGameRestore.Result.Failed && actions == 3,
         "rejected and unconfirmed restores preserve failure without retrying");
-    Console.WriteLine("One-dragon game binding and non-activating restore policy passed.");
+    // Observed intervals from preflight to BGI failure and to the later agent receipt.
+    // The exact minimize time was not recorded. Exercise windows before and after the handoff.
+    foreach (var (failure, receipt) in new[] { (3047, 3895), (3332, 4333), (2964, 3881), (2872, 3627) })
+    {
+        int now = 0, requests = 0;
+        bool minimized = false;
+        var watch = new BgiGameRestore.Handoff(() => minimized, () =>
+        {
+            requests++;
+            minimized = false;
+            return true;
+        });
+        for (; now <= receipt; now += 15)
+        {
+            if (now >= failure - 100 && requests == 0) minimized = true;
+            if (now >= failure + 100) minimized = true;
+            if (watch.Observe(default) is { } state)
+                Check(state == BgiGameRestore.Result.Restored && now < failure, "handoff must precede the BGI check");
+        }
+        Check(watch.Finished && requests == 1, "one request only during startup");
+    }
+    foreach (bool cancel in new[] { false, true })
+    {
+        bool valid = false;
+        var watch = new BgiGameRestore.Handoff(() => valid ? true : null, () => throw new Exception("unexpected restore"));
+        Check(watch.Observe(new CancellationToken(cancel)) == BgiGameRestore.Result.NoTarget, "input/identity change or cancellation");
+        valid = true;
+        Check(watch.Observe(default) == null, "do not rearm after losing authorization");
+    }
+    var denied = new BgiGameRestore.Handoff(() => true, () => false);
+    Check(denied.Observe(default) == BgiGameRestore.Result.Failed && denied.Observe(default) == null,
+        "rejected handoff is never replayed");
+    Console.WriteLine("One-dragon game binding, handoff windows, user takeover and non-activating restore policy passed.");
 }
 
 static void Check(bool valid, string description)

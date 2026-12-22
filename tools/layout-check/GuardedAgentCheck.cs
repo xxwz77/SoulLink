@@ -28,6 +28,18 @@ foreach (var mode in new[] { AgentDeliveryMode.WindowsService, AgentDeliveryMode
         mode + " rejects stale session, recycled login, changed account and changed delivery mode");
 }
 var retry = new BrokerGuard.Retry();
+var minimum = new Version(1, 0, 58);
+var older = new Version(1, 0, 55);
+Require(AgentReadiness.ShouldReplaceGuard(true, false, older, minimum, true, false) &&
+    AgentReadiness.ShouldReplaceGuard(true, false, null, minimum, true, true),
+    "verified replacement can retire an obsolete guard or a pre-update instance without a receipt");
+Require(!AgentReadiness.ShouldReplaceGuard(true, false, null, minimum, true, false) &&
+    !AgentReadiness.ShouldReplaceGuard(true, false, minimum, minimum, true, true) &&
+    !AgentReadiness.ShouldReplaceGuard(true, true, older, minimum, true, true) &&
+    !AgentReadiness.ShouldReplaceGuard(false, false, older, minimum, true, true) &&
+    !AgentReadiness.ShouldReplaceGuard(true, false, older, minimum, false, true) &&
+    !AgentReadiness.ShouldReplaceGuard(true, false, older, null, true, true),
+    "unproven, current, live, unmanaged and unready agents are not recycled");
 foreach (int expected in new[] { 1, 3, 5, 10, 30, 30 })
 {
     retry.Failed(100);
@@ -99,6 +111,15 @@ try
     c.Events.Dispose();
     while (guard.Owns(session)) await Task.Delay(100, ct);
     Require(SystemLauncher.Starts == 2, "no respawn after retirement");
+    var replacement = Request();
+    var next = await Attach(replacement);
+    Require(next.Pid != c.Pid && SystemLauncher.Starts == 3 &&
+        !(await Call(third with { Command = "unguard" })).Ok,
+        "new deployment gets a fresh agent and the old grant cannot retire it");
+    Require((await Call(replacement with { Command = "unguard" })).Ok, "retire fixture replacement");
+    next.Commands.Dispose();
+    next.Events.Dispose();
+    while (guard.Owns(session)) await Task.Delay(100, ct);
 }
 finally
 {
