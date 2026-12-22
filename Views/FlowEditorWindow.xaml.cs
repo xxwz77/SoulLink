@@ -2377,6 +2377,7 @@ namespace SoulLink.Views
         private async void RunNow_Click(object sender, RoutedEventArgs e)
         {
             if (_mergeDraft?.Joint == true) return;
+            AutomationFlow? running = null;
             try
             {
                 if (ProtectUnsavedNaturalDraft) return;
@@ -2396,18 +2397,18 @@ namespace SoulLink.Views
                 int sid = s?.Id ?? 0; // 无会话的触点也能判断；真正需要会话的 OUT 会报告明确错误。
 
                 LogBus.Info("手动运行流程：" + live.DisplayName);
+                running = live;
                 var result = await FlowRunner.RunAsync(live, sid, _cfg, manual: true, bringToForeground: true);
                 SyncDraftRuntime();
                 Canvas.Redraw();
                 RefreshDailyState();
 
-                string detail = string.Join(Environment.NewLine, result.Steps);
-                ThemedMessage.Info(this, "执行结果",
-                    result.Message + (detail.Length > 0 ? ("\n\n" + detail) : ""));
+                FlowResult.Report(live, result);
             }
             catch (Exception ex)
             {
-                ThemedMessage.Info(this, "提示", "运行失败：" + ex.Message);
+                if (running != null) FlowResult.ReportError(running, ex);
+                else ThemedMessage.Info(this, "提示", "运行失败：" + ex.Message);
             }
         }
     }

@@ -219,8 +219,10 @@ internal static class LaunchForeground
     private static bool IsCurrentSession(int sessionId)
         => ProcessIdToSessionId((uint)Environment.ProcessId, out uint actual) && actual == (uint)sessionId;
 
-    internal static BgiGameRestore.Result RestoreDragonGame(string bgiExe, DesktopSnapshot desktop, CancellationToken ct)
+    internal static BgiGameRestore.Result RestoreDragonGame(string bgiExe, DesktopSnapshot desktop, CancellationToken ct,
+        out BgiGameRestore.Handoff? handoff)
     {
+        handoff = null;
         string? game = BgiGameRestore.ReadGame(bgiExe);
         if (game == null) return BgiGameRestore.Result.Unbound;
         var binding = desktop.Session;
@@ -251,6 +253,32 @@ internal static class LaunchForeground
                 !ct.IsCancellationRequested && ShowWindowAsync(window, showNoActivate);
         }
         var result = BgiGameRestore.Restore(Minimized, Restore, ct);
+        if (result == BgiGameRestore.Result.AlreadyVisible &&
+            GetProcessTimes(process, out long created, out _, out _, out _))
+        {
+            // The preflight handle closes on return. Reopen and compare its creation
+            // time before acting. Do not adopt a replacement game, even with a reused PID.
+            bool? Observe()
+            {
+                if (!ReadLastInput(out var input) || input != desktop.LastInput ||
+                    WindowPid(window) != pid || !IsWindowVisible(window) || !IsWindowEnabled(window))
+                    return null;
+                return IsIconic(window);
+            }
+            bool RestoreDuringLaunch()
+            {
+                if (ct.IsCancellationRequested || CheckDesktop(desktop, ct, null) != null ||
+                    !string.Equals(BgiGameRestore.ReadGame(bgiExe), game, StringComparison.OrdinalIgnoreCase) ||
+                    UniqueGamePid(binding.SessionId) != pid) return false;
+                using var live = OpenProcess(0x1000 | 0x100000, false, (uint)pid);
+                return !live.IsInvalid && GetProcessTimes(live, out var start, out _, out _, out _) &&
+                    start == created && HasOwner(live, binding.OwnerSid) &&
+                    ProcessIdToSessionId((uint)pid, out var sessionId) && sessionId == binding.SessionId &&
+                    UniqueGameWindow(pid) == window && WaitForSingleObject(live, 0) == 258 &&
+                    Observe() == true && !ct.IsCancellationRequested && ShowWindowAsync(window, 4);
+            }
+            handoff = new BgiGameRestore.Handoff(Observe, RestoreDuringLaunch);
+        }
         return result == BgiGameRestore.Result.Restored && (!SameTarget() || Minimized() != false)
             ? BgiGameRestore.Result.Failed : result;
     }

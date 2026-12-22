@@ -1068,7 +1068,7 @@ namespace SoulLink.Views
         }
 
         /// <summary>
-        /// 卡片上的 ▶ 按钮：**手动**请求运行一次 → 弹窗显示结果。
+        /// 卡片上的 ▶ 按钮：手动请求运行一次并在本页反馈。
         /// ★ 自动触发（调度器）完全不经过这里，那边只写日志、不弹窗。
         /// </summary>
         private async Task RunFlowNowAsync(AutomationFlow flow)
@@ -1082,11 +1082,7 @@ namespace SoulLink.Views
 
                 var result = await FlowRunner.RunAsync(flow, sess.Id, App.Config, manual: true, bringToForeground: true);
                 ConfigStore.Save(App.Config);
-                string detail = string.Join(Environment.NewLine, result.Steps);
-
-                // 手动点击 → 弹窗（主题样式）
-                ThemedMessage.Info(Window.GetWindow(this), "执行结果",
-                    result.Message + (detail.Length > 0 ? ("\n\n" + detail) : ""));
+                FlowResult.Report(flow, result);
 
                 LogBus.Write(result.Passed ? LogLevel.Ok : LogLevel.Info,
                     "手动运行「" + flow.DisplayName + "」", result.Message);
@@ -1097,7 +1093,7 @@ namespace SoulLink.Views
             catch (Exception ex)
             {
                 LogBus.Error("手动运行失败：" + ex.Message);
-                ThemedMessage.Error(Window.GetWindow(this), "运行失败", ex.Message);
+                FlowResult.ReportError(flow, ex);
             }
         }
 

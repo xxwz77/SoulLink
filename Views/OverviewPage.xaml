@@ -1088,6 +1088,8 @@
                         </ScrollViewer>
                         </Grid>
                         <Button x:Name="NewFlowButton" Visibility="{Binding Visibility, ElementName=FlowsDetails}" Content="＋  新建" HorizontalAlignment="Left" Style="{StaticResource OverviewHeaderLink}" Click="NewFlow_Click" />
+                        <views:ManualFlowResultButton x:Name="FlowResult" Style="{StaticResource OverviewHeaderLink}"
+                            MaxWidth="500" Margin="0,3" />
                         <Grid x:Name="FlowsDetails" Visibility="Collapsed" Margin="0,5,0,0">
                         <TextBlock x:Name="NoFlows" Text="暂无自动化流程" Foreground="{DynamicResource TextSecondary}" Margin="2,6,0,0" />
                         <ScrollViewer MaxHeight="172" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">

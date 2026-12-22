@@ -274,15 +274,13 @@ public partial class OverviewPage
 
             int sessionId = sessions == null ? 0 : SessionService.Find(sessions, login)?.Id ?? 0;
             var result = await FlowRunner.RunAsync(flow, sessionId, config, manual: true, bringToForeground: true);
-            string details = string.Join(Environment.NewLine, result.Steps);
             LogBus.Write(result.Passed ? LogLevel.Ok : LogLevel.Info, $"手动运行「{flow.DisplayName}」", result.Message);
-            ThemedMessage.Info(Window.GetWindow(this), "执行结果",
-                details.Length == 0 ? result.Message : result.Message + Environment.NewLine + Environment.NewLine + details);
+            FlowResult.Report(flow, result);
         }
         catch (Exception error)
         {
             App.AppendErrorLog("OverviewFlowRunOnce", error);
-            ThemedMessage.Error(Window.GetWindow(this), "运行失败", error.Message);
+            FlowResult.ReportError(flow, error);
         }
         finally
         {

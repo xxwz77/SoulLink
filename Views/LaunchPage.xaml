@@ -100,6 +100,8 @@
                             <TextBlock FontFamily="Segoe MDL2 Assets" Text="&#xE946;" FontSize="12" Margin="0,0,8,0" VerticalAlignment="Center" />
                             <TextBlock x:Name="FlowHelp" TextWrapping="Wrap" FontSize="12" />
                         </DockPanel>
+                        <views:ManualFlowResultButton x:Name="FlowResult" DockPanel.Dock="Top"
+                            Style="{StaticResource DesktopButton}" Margin="12,4" MaxWidth="600" />
                         <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
                             <StackPanel>
                                 <StackPanel x:Name="AutomationList" />

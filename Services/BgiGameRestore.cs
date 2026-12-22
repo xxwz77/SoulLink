@@ -12,6 +12,22 @@ internal static class BgiGameRestore
 {
     internal enum Result { Unbound, NoTarget, AlreadyVisible, Restored, Failed }
 
+    // One budget shared by preflight and the child startup handoff. A successful
+    // preflight restore consumes it. Never restart BGI or request foreground here.
+    internal sealed class Handoff(Func<bool?> minimized, Func<bool> restore)
+    {
+        internal bool Finished { get; private set; }
+
+        internal Result? Observe(CancellationToken ct)
+        {
+            if (Finished) return null;
+            var state = ct.IsCancellationRequested ? null : minimized();
+            if (state == false) return null;
+            Finished = true;
+            return state == null ? Result.NoTarget : Restore(minimized, restore, ct);
+        }
+    }
+
     internal static string? ReadGame(string bgiExe)
     {
         try
