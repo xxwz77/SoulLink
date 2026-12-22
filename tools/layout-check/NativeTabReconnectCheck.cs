@@ -13,6 +13,7 @@ internal static class NativeTabReconnectCheck
     internal static async Task RunAsync()
     {
         await CheckAutomationAsync();
+        await CheckManagedRecoveryAsync();
         await CheckGraphicsFallbackAsync();
         await CheckLiveGraphicsFallbackAsync();
         await CheckQueuedCurrentAsync();
@@ -61,7 +62,7 @@ internal static class NativeTabReconnectCheck
             manualOnly.DropOriginal();
             await WaitFor(tab, NativeTabState.ReconnectBlocked);
             Check(manualOnly.Dials == 1 && manualOnly.Credentials == 1 && manualOnly.InputConfirmations == 1 &&
-                manualOnly.ExpectedLogin == Detached && manualOnly.DialAuthorizations.SequenceEqual([false]) && manualOnly.StartupReads == 0,
+                manualOnly.ExpectedLogin == Detached && manualOnly.DialAuthorizations.SequenceEqual([false]) && manualOnly.GrantReads == 0,
                 $"{intent} restores only the original desktop once with startup disabled");
 
             var mismatch = new Provider(Local, permitUnattended: false, changedPeerAt: 1);
@@ -77,16 +78,17 @@ internal static class NativeTabReconnectCheck
                     ? NativeTabState.NeedsTargetApproval : NativeTabState.ReconnectBlocked);
             Check(unattended.Dials == 0 && unattended.Credentials == 0, $"{intent} cannot reuse a manual permit to resume");
         }
-        var explicitOpen = new Provider(Local, original: Login, permitUnattended: false, savedBackground: true);
+        var explicitOpen = new Provider(Local, original: Login, reconnected: Login, permitUnattended: false, savedBackground: true);
         var manualTab = Start(explicitOpen, (_, expected, stage) =>
             Evaluate(stage == Stage.Active ? [Login] : [Detached], expected, stage), NativeTabIntent.Manual, singleSession: true);
         await WaitFor(manualTab, NativeTabState.Connected);
         Check(explicitOpen.Dials == 1 && explicitOpen.InputConfirmations == 1 && explicitOpen.ExpectedLogin == Detached &&
             explicitOpen.StartupReads == 0, "manual open ignores a separately saved startup grant");
         explicitOpen.DropOriginal();
-        await WaitFor(manualTab, NativeTabState.ReconnectBlocked);
-        Check(explicitOpen.Dials == 1 && explicitOpen.Credentials == 1 && explicitOpen.StartupReads == 0,
-            "transport loss never promotes a manual permit to a separately saved background grant");
+        await WaitFor(manualTab, NativeTabState.Connected, 2);
+        Check(explicitOpen.Dials == 2 && explicitOpen.Credentials == 2 && explicitOpen.InputConfirmations == 2 &&
+            explicitOpen.DialAuthorizations.SequenceEqual([false, true]),
+            "a live manual tab recovers its original login using the independent background grant");
         await manualTab.RetireAsync();
         foreach (var intent in new[] { NativeTabIntent.Manual, NativeTabIntent.Auto, NativeTabIntent.Reconnect, NativeTabIntent.PasswordLogin })
         {
@@ -245,8 +247,8 @@ internal static class NativeTabReconnectCheck
         reconnect.DropOriginal();
         var lostResult = await WaitFor(reconnectTab, NativeTabState.ReconnectBlocked);
         Check(reconnect.Dials == 1 && reconnect.Credentials == 1 && lostResult.ExistingLogin == Login &&
-            lostResult.ReconnectRefusal?.Contains("一个会话") == true,
-            "transport loss without single-session policy preserves the confirmed login without another password exchange");
+            lostResult.ReconnectRefusal?.Contains("未确认") == true,
+            "a missing original desktop cannot turn a managed recovery into a cold login");
 
         var unverified = new Provider(Local, waitForDrop: true);
         var unverifiedTab = Start(unverified, (_, expected, stage) => Evaluate([], expected, stage));
@@ -361,6 +363,76 @@ internal static class NativeTabReconnectCheck
         }
     }
 
+    private static async Task CheckManagedRecoveryAsync()
+    {
+        const NativeLoginOutcome ready = NativeLoginOutcome.Authenticated;
+        foreach (var intent in new[] { NativeTabIntent.Auto, NativeTabIntent.Manual })
+        foreach (var fault in new[] { NativeTabDisconnect.GraphicsUnavailable, NativeTabDisconnect.PicturePresentationFailed,
+            NativeTabDisconnect.TransportLost })
+        {
+            var provider = new Provider(Local, original: Login, reconnected: Login, permitUnattended: false,
+                savedBackground: true, graphicsOutcomes: [ready, ready]);
+            var tab = Start(provider, (_, expected, stage) => Evaluate(provider.Credentials == 0 ? [] :
+                stage == Stage.Active ? [Login] : [Detached], expected, stage), intent, singleSession: false);
+            var before = await WaitFor(tab, NativeTabState.Connected);
+            provider.DropOriginal(fault);
+            var after = await WaitFor(tab, NativeTabState.Connected, 2);
+            Check(after.Generation == before.Generation && tab.ReadPictureStatus().Ready &&
+                provider.Dials == 2 && provider.Credentials == 2 && provider.ExpectedLogin == Detached &&
+                provider.InputConfirmations == 1 && provider.ConnectionDisposals == 1 && provider.Retired == 1 &&
+                provider.DialAuthorizations.SequenceEqual([intent == NativeTabIntent.Auto, true]) &&
+                provider.GraphicsAdvances == (fault == NativeTabDisconnect.TransportLost ? 0 : 1),
+                $"{intent} actively recovers the verified desktop after {fault} without a single-session registry guarantee");
+            await tab.RetireAsync();
+        }
+
+        foreach (var change in new[] { "disabled", "revoked", "lease race", "recycled", "unknown", "ended" })
+        {
+            var provider = new Provider(Local, original: Login, reconnected: Login, permitUnattended: false,
+                savedBackground: true, graphicsOutcomes: [ready, ready]);
+            var tab = Start(provider, (_, expected, stage) =>
+            {
+                if (stage == Stage.Disconnected && change == "revoked") provider.BackgroundApprovalAvailable = false;
+                return Evaluate(provider.Credentials == 0 ? [] : stage == Stage.Active ? [Login] :
+                    change == "recycled" || change == "lease race" && provider.Trace.Contains("lease:2:1")
+                        ? [Detached with { LogonTime = Login.LogonTime + 1 }] : [Detached], expected, stage);
+            }, NativeTabIntent.Manual, allowAuto: change != "disabled");
+            await WaitFor(tab, NativeTabState.Connected);
+            provider.DropOriginal(change switch
+            {
+                "unknown" => NativeTabDisconnect.Unknown, "ended" => NativeTabDisconnect.Ended,
+                _ => NativeTabDisconnect.GraphicsUnavailable
+            });
+            await WaitFor(tab, change switch
+            {
+                "unknown" or "ended" => NativeTabState.Stopped, "lease race" => NativeTabState.ReconnectBlocked,
+                _ => NativeTabState.PictureRecoveryStopped
+            });
+            Check(provider.Dials == (change == "lease race" ? 2 : 1) && provider.Credentials == 1 &&
+                provider.InputConfirmations == 0, $"managed recovery withholds credentials on {change}");
+            await tab.RetireAsync();
+        }
+
+        foreach (bool changed in new[] { false, true })
+        {
+            var provider = new Provider(Local, original: Login, reconnected: Login, permitUnattended: false);
+            var tab = Start(provider, (_, expected, stage) => Evaluate(provider.Credentials == 0 ? [] :
+                stage == Stage.Active ? [Login] : [Detached], expected, stage), NativeTabIntent.Manual, allowAuto: false);
+            await WaitFor(tab, NativeTabState.Connected);
+            provider.DropOriginal();
+            await WaitFor(tab, NativeTabState.ReconnectBlocked);
+            await tab.RetireAsync();
+            provider.RenewApproval(changed);
+            Check(tab.TryStart(NativeTabIntent.Reconnect), "request manual recovery of this tab's last proven desktop");
+            await WaitFor(tab, changed ? NativeTabState.ReconnectBlocked : NativeTabState.Connected);
+            Check(provider.Dials == (changed ? 1 : 2) && provider.Credentials == provider.Dials &&
+                provider.InputConfirmations == (changed ? 0 : 1) && provider.DialAuthorizations.All(grant => !grant),
+                changed ? "changed binding prevents reuse of the old desktop proof" :
+                "a new manual permit can recover the same proven desktop without enabling unattended login");
+            await tab.RetireAsync();
+        }
+    }
+
     private static async Task CheckTransportRecoveryAsync()
     {
         var provider = new Provider(Local, original: Login, reconnected: Login);
@@ -426,7 +498,6 @@ internal static class NativeTabReconnectCheck
             ("reissued grant", NativeTabState.TargetChanged, 1, 1),
             ("changed target", NativeTabState.TargetChanged, 1, 1),
             ("auto disabled", NativeTabState.TargetChanged, 1, 1),
-            ("policy disabled", NativeTabState.ReconnectBlocked, 1, 1),
             ("replaced after backoff", NativeTabState.ReconnectBlocked, 1, 1),
             ("changed peer", NativeTabState.PeerRejected, 2, 1),
             ("active during peer check", NativeTabState.ReconnectBlocked, 2, 1),
@@ -449,7 +520,7 @@ internal static class NativeTabReconnectCheck
                         delayed && change == "replaced after backoff" ? [Replacement] :
                         stage == Stage.Active || guarded.Dials == 2 && change == "active during peer check" ? [Login] :
                         [Detached], expected, stage);
-                }, () => !delayed || change != "policy disabled");
+                }, () => false);
             Check(guardedTab.TryStart(NativeTabIntent.Auto), "start authorized transport recovery fixture");
             await WaitFor(guardedTab, NativeTabState.Connected);
             guarded.DropOriginal();
@@ -490,7 +561,7 @@ internal static class NativeTabReconnectCheck
         foreach (bool alreadyDetached in new[] { false, true })
         {
             var manual = new Provider(Local, reconnected: Login, permitUnattended: false, savedBackground: alreadyDetached,
-                graphicsOutcomes: [decodeError, ready], verifiedFailure: true);
+                graphicsOutcomes: [decodeError, ready, ready], verifiedFailure: true);
             var tab = Start(manual, (_, expected, stage) => Evaluate(stage switch
             {
                 Stage.Capture or Stage.Active => [Login],
@@ -498,10 +569,21 @@ internal static class NativeTabReconnectCheck
             }, expected, stage), NativeTabIntent.Manual, allowAuto: alreadyDetached, singleSession: true);
             await WaitFor(tab, NativeTabState.Connected);
             manual.DropOriginal(NativeTabDisconnect.GraphicsUnavailable);
-            await WaitFor(tab, NativeTabState.PictureRecoveryStopped);
-            Check(manual.ExpectedLogin == Detached && manual.DialAuthorizations.SequenceEqual([false, false]) &&
-                manual.InputConfirmations == 1 && manual.GraphicsAdvances == 1 && manual.StartupReads == 0,
-                $"manual {(alreadyDetached ? "resume" : "cold open")} can change renderer before first picture only");
+            if (alreadyDetached)
+            {
+                await WaitFor(tab, NativeTabState.Connected, 3);
+                Check(manual.ExpectedLogin == Detached && manual.DialAuthorizations.SequenceEqual([false, false, true]) &&
+                    manual.InputConfirmations == 2 && manual.GraphicsAdvances == 2,
+                    "manual startup fallback can later recover a managed desktop with its independent grant");
+                await tab.RetireAsync();
+            }
+            else
+            {
+                await WaitFor(tab, NativeTabState.PictureRecoveryStopped);
+                Check(manual.ExpectedLogin == Detached && manual.DialAuthorizations.SequenceEqual([false, false]) &&
+                    manual.InputConfirmations == 1 && manual.GraphicsAdvances == 1 && manual.GrantReads == 0,
+                    "a manual cold open without background permission can only change renderer during startup");
+            }
         }
         foreach (bool alreadyDetached in new[] { false, true })
         {
@@ -730,11 +812,11 @@ internal static class NativeTabReconnectCheck
         {
             ("no saved background approval", false, false, NativeTabDisconnect.GraphicsUnavailable),
             ("approval revoked during the Windows roster inspection", true, true, NativeTabDisconnect.GraphicsUnavailable),
-            ("an unverified local presentation failure", true, false, NativeTabDisconnect.PicturePresentationFailed)
+            ("a presentation failure without a proven stream login", true, false, NativeTabDisconnect.PicturePresentationFailed)
         })
         {
             var guarded = new Provider(Local, original: Login, permitUnattended: false, savedBackground: saved,
-                graphicsOutcomes: [ready, ready]);
+                graphicsOutcomes: [ready, ready]) { HideReconnectProof = fault == NativeTabDisconnect.PicturePresentationFailed };
             var guardedTab = Start(guarded, (_, expected, stage) =>
             {
                 if (revoke && stage == Stage.Disconnected) guarded.BackgroundApprovalAvailable = false;
@@ -981,6 +1063,7 @@ internal static class NativeTabReconnectCheck
         internal SoulLinkNativeTarget Target => target;
         internal int Dials => Volatile.Read(ref _dials);
         internal int StartupReads;
+        internal int GrantReads;
         internal int Credentials => Volatile.Read(ref _credentials);
         internal int Retired => Volatile.Read(ref _retired);
         internal int ConnectionDisposals => Volatile.Read(ref _connectionDisposals);
@@ -1010,6 +1093,7 @@ internal static class NativeTabReconnectCheck
         public NativeTabApproval? ReadBackgroundApproval(SoulLinkNativeTarget exact)
         {
             Interlocked.Increment(ref StartupReads);
+            Interlocked.Increment(ref GrantReads);
             return BackgroundApprovalAvailable && ReadApproval(exact) is { } grant && (grant.PermitUnattended || savedBackground)
                 ? grant with { PermitUnattended = true } : null;
         }

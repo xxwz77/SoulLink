@@ -133,6 +133,12 @@ internal sealed class NativeDeferredEnrollment(string packageRoot,NativeEnrollme
                     if(!store.Remember(pin,selected,Fresh))return NativeAuthorizationResult.BindingUnavailable;
                     _restoredWithoutStartupGrant[id]=revision;
                 }
+                else if(prior is {AutoGranted:true} && !_blocked.ContainsKey(id) && store.Read(selected)==prior)
+                {
+                    // Startup skips tabs opened by the user. Restore only the independently
+                    // saved grant for the same listener. The gesture keeps its own permit.
+                    _approved.TryAdd(id,(prior,revision));
+                }
                 if(!Fresh())return NativeAuthorizationResult.Unavailable;
 
                 _manual[id]=new(Plan(selected,Guid.NewGuid(),observed,false),observed);
