@@ -47,7 +47,10 @@
                     <ColumnDefinition Width="Auto" />
                 </Grid.ColumnDefinitions>
                 <StackPanel Grid.Column="0">
-                    <TextBlock Text="会话瘦身" Style="{StaticResource Title}" />
+                    <DockPanel>
+                        <Image Style="{StaticResource MoonSectionIcon}" Width="29" Height="29" Source="{DynamicResource MoonArt.compass}" />
+                        <TextBlock Text="会话瘦身" Style="{StaticResource Title}" />
+                    </DockPanel>
                     <TextBlock x:Name="SubText" Text="清理会话里与挂机无关的外围进程，降低内存与 CPU 占用" Style="{StaticResource Caption}" Margin="0,3,0,0" />
                 </StackPanel>
                 <Button Grid.Column="1" Style="{StaticResource GhostButton}" Height="36" Padding="14,0"

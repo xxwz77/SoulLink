@@ -28,6 +28,7 @@ public interface IDesktopSidebarModule : ISoulLinkDesktopPlugin { }
 /// <summary>独立侧栏页，按声明顺序展示同一作者、同一分类中已启用的模块。名称来自签名发布条目。</summary>
 public interface IDesktopSidebarGroup : IDesktopSidebarModule
 {
+    /// <summary>在需要的位置加入本模块 ID 可显示自身设置页。不能嵌套其他侧栏组。</summary>
     System.Collections.Generic.IReadOnlyList<string> PageModuleIds { get; }
 }
 

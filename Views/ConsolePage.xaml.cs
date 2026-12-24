@@ -1495,7 +1495,8 @@ namespace SoulLink.Views
                     {
                         // Agent delivery and native preview have separate clocks.
                         // A missing agent/session must not report native startup skipped.
-                        if(!RdpBackendPolicy.UsesLegacy(row.Account) || App.LoginSequence is { Waiting: true })continue;
+                        if (App.StartupRdp.PausedForDevUpdate || !RdpBackendPolicy.UsesLegacy(row.Account) ||
+                            App.LoginSequence is { Waiting: true }) continue;
                         if (_sessionSeen.Remove(row.Account.Id))
                             Debug("会话监控：「" + caption + "」会话不可用，计时清零");
 

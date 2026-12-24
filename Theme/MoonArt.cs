@@ -13,7 +13,7 @@ internal static class MoonArt
     [
         "moon", "scene0", "knot", "luna", "sleep", "crescent", "compass", "calendar",
         "book", "home", "win", "peek", "mora0", "mora1", "mora2", "mora3",
-        "mora4", "mora5", "mora6", "mora7"
+        "mora4", "mora5", "mora6", "mora7", "pendant", "girl0", "girl1", "girl2", "girl3"
     ];
 
     // Only the thumbnail outlives a change of theme. The resource keys are cleared
@@ -78,6 +78,15 @@ internal static class MoonArt
             return brush;
         }
 
+        styles["MoonCardNight"] = night;
+        styles["MoonSectionBand"] = styles["V8HeaderBrush"];
+        styles["MoonFrameEnabled"] = Decorated;
+        styles["MoonEmptyPadding"] = new Thickness(0, Decorated ? 2 : 40, 0, 0);
+        styles["MoonNoticeAlignment"] = Decorated ? HorizontalAlignment.Center : HorizontalAlignment.Stretch;
+        styles["MoonPlainVisible"] = Decorated ? Visibility.Collapsed : Visibility.Visible;
+        styles["MoonHeaderRadius"] = Decorated ? new CornerRadius(20, 20, 0, 0) : new CornerRadius(0);
+        styles["MoonAsideWidth"] = new GridLength(Decorated ? .31 : 0, GridUnitType.Star);
+        styles["MoonHeaderInset"] = Decorated ? new Thickness(17, 0, 0, 0) : new Thickness(0);
         styles["MoonGold"] = Ink(night ? 0xefcb8cu : 0xc19962u);
         styles["MoonBlush"] = Ink(night ? 0xfeb3ceu : 0xd7739bu);
         styles["MoonVisible"] = moon ? Visibility.Visible : Visibility.Collapsed;
@@ -117,7 +126,10 @@ internal static class MoonArt
         styles["DesktopPanel"] = styles["OverviewAccountsCard"] = styles["OverviewActionsCard"] =
             styles["OverviewLogCard"] = styles["OverviewAutomationCard"] =
                 night ? Wash(0x292643, 0x23223b, 0x26213c, 32) : Wash(0xffffff, 0xfffdff, 0xf8f6fd, 32);
+        styles["MoonSectionBand"] = night ? Wash(0x302845, 0x392d51, 0x483457, 8)
+            : Wash(0xf8f4ff, 0xeee5ff, 0xffedf6, 8);
         if (Get("luna") is { } badge) styles["RailBadge"] = badge;
+        if (Get("girl1") is { } welcome) styles["V8Corner"] = welcome;
         if (Get("sleep") is { } sleeper) styles["V8RailArt"] = sleeper;
         if (Get("crescent") is { } corner)
         {

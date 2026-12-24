@@ -1,6 +1,7 @@
 <UserControl x:Class="SoulLink.Views.ExceptionFeedbackPage"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:moon="clr-namespace:SoulLink.Theme"
              Foreground="{DynamicResource TextPrimary}">
     <UserControl.Resources>
         <DataTemplate x:Key="LeaderRow">
@@ -16,7 +17,13 @@
     </UserControl.Resources>
     <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
         <StackPanel Margin="22,12,22,22">
-            <TextBlock Text="发生报错了你选择撅谁？" FontSize="34" FontWeight="SemiBold" TextWrapping="Wrap" />
+            <Grid>
+                <moon:MoonPageArt Scene="2" Portrait="girl2" Margin="0,0,0,0" />
+                <DockPanel Margin="{DynamicResource MoonHeaderInset}">
+                    <Image Style="{StaticResource MoonSectionIcon}" Width="34" Height="34" Source="{DynamicResource MoonArt.pendant}" />
+                    <TextBlock Text="发生报错了你选择撅谁？" FontSize="34" FontWeight="SemiBold" TextWrapping="Wrap" />
+                </DockPanel>
+            </Grid>
             <TextBlock Text="手动撅每天一次，最多勾选三位。自动撅按日志匹配，每小时汇总上报。" Margin="0,6,0,16"
                        Foreground="{DynamicResource TextSecondary}" FontSize="13" TextWrapping="Wrap" />
             <Border Style="{StaticResource GlassCardStrong}" Padding="20,16">

@@ -193,7 +193,8 @@ internal static class FlowEdits
         var current = result.Nodes.ToDictionary(n => n.Id, StringComparer.OrdinalIgnoreCase);
         var retained = live.Nodes.Where(node => current.TryGetValue(node.Id, out var next) &&
                 node.Type == next.Type && (node.ModuleAction is not { } binding ||
-                    next.ModuleAction == binding && node.Get("user") == next.Get("user")))
+                    next.ModuleAction == binding && node.Get("user") == next.Get("user") &&
+                    node.Get(FlowNodeCatalog.ModuleChoiceKey) == next.Get(FlowNodeCatalog.ModuleChoiceKey)))
             .Select(node => node.Id).ToHashSet(StringComparer.OrdinalIgnoreCase);
         if (!forceCopy && retained.Count == live.Nodes.Count) return;
 

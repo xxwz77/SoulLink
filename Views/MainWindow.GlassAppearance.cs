@@ -34,7 +34,7 @@ public partial class MainWindow
             if (FrostSource.Effect != _backdropFrost) FrostSource.Effect = _backdropFrost;
         }
         QueueGlassClip();
-        if (settings?.DesktopClickParticles != true || ThemeManager.AnimationsDisabled)
+        if (!ThemeManager.ClickParticlesEnabled)
             ClickEffects.Clear();
     }
 
@@ -154,9 +154,9 @@ public partial class MainWindow
             Backdrop.WakeMotion();
             GlassResponseLayer.Press(e.GetPosition(GlassResponseLayer));
         }
-        if (_chromeFullscreen || ConsoleView.ViewPage.IsVisible || ThemeManager.AnimationsDisabled ||
+        if (_chromeFullscreen || ConsoleView.ViewPage.IsVisible || !ThemeManager.ClickParticlesEnabled ||
             (ThemeManager.Palette.IsMoon && (!IsActive || Backdrop.PowerConstrained)) ||
-            App.Config?.Settings.DesktopClickParticles != true || !IsClickEffectTarget(e.OriginalSource as DependencyObject)) return;
+            !IsClickEffectTarget(e.OriginalSource as DependencyObject)) return;
         ClickEffects.Play(e.GetPosition(ClickEffects), ThemeManager.Palette);
     }
 

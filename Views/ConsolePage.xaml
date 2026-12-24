@@ -373,7 +373,8 @@
 
                         <Grid x:Name="NoSelectionHint" VerticalAlignment="Center" HorizontalAlignment="Center">
                             <StackPanel>
-                                <TextBlock Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="38"
+                                <Image Style="{StaticResource MoonEmptyArt}" Source="{DynamicResource MoonArt.girl0}" />
+                                <TextBlock Visibility="{DynamicResource MoonPlainVisible}" Text="&#xE7F4;" FontFamily="Segoe MDL2 Assets" FontSize="38"
                                            HorizontalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
                                 <TextBlock Text="从左侧选一个用户进行配置" FontSize="13"
                                            HorizontalAlignment="Center" Margin="0,12,0,0"
@@ -410,7 +411,8 @@
                                             <DockPanel Margin="0,0,0,11">
                                                 <TextBlock x:Name="CfgTitle" Text="用户" DockPanel.Dock="Right" Style="{StaticResource Caption}" VerticalAlignment="Center"
                                                            TextTrimming="CharacterEllipsis" />
-                                                <TextBlock Text="连接参数" Style="{StaticResource Title}" />
+                                                <Image Style="{StaticResource MoonSectionIcon}" Width="22" Height="22" Source="{DynamicResource MoonArt.compass}" />
+                                                <TextBlock Text="连接参数" VerticalAlignment="Center" Style="{StaticResource Title}" />
                                             </DockPanel>
                                             <UniformGrid Rows="1" Margin="-5,0">
                                                 <StackPanel x:Name="RdpClientConfigPanel" Visibility="Collapsed" Style="{StaticResource AccountConfigField}">
@@ -480,7 +482,10 @@
 
                                     <Border Style="{StaticResource AccountConfigCard}">
                                         <StackPanel>
-                                            <TextBlock Text="画面与连接行为" Style="{StaticResource Title}" Margin="0,0,0,11" />
+                                            <DockPanel Margin="0,0,0,11">
+                                                <Image Style="{StaticResource MoonSectionIcon}" Width="22" Height="22" Source="{DynamicResource MoonArt.luna}" />
+                                                <TextBlock Text="画面与连接行为" Style="{StaticResource Title}" VerticalAlignment="Center" />
+                                            </DockPanel>
                                             <UniformGrid Columns="4" Margin="-5,0">
                                                 <StackPanel Style="{StaticResource AccountConfigField}">
                                                     <TextBlock Text="宽度" Style="{StaticResource Label}" />
@@ -770,7 +775,8 @@
                 <Grid x:Name="IdleScreen" Grid.ColumnSpan="2" Background="{DynamicResource WindowBackground}" Visibility="Collapsed">
                     <TextBlock x:Name="IdleCaption" Foreground="{DynamicResource TextSecondary}" Margin="14,12" FontSize="12" TextTrimming="CharacterEllipsis" />
                     <StackPanel VerticalAlignment="Center" HorizontalAlignment="Center">
-                        <Path Data="M2,3 H22 V17 H2 Z M12,17 V21 M7,21 H17" Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.6"
+                        <Image Style="{StaticResource MoonEmptyArt}" Source="{DynamicResource MoonArt.girl3}" />
+                        <Path Visibility="{DynamicResource MoonPlainVisible}" Data="M2,3 H22 V17 H2 Z M12,17 V21 M7,21 H17" Stroke="{DynamicResource TextSecondary}" StrokeThickness="1.6"
                               StrokeLineJoin="Round" Width="35" Height="35" Stretch="Uniform" Margin="0,0,0,12" />
                         <TextBlock x:Name="IdleTitle" HorizontalAlignment="Center" FontSize="20" FontWeight="Bold" Foreground="{DynamicResource TextPrimary}" />
                         <TextBlock x:Name="IdleHint" HorizontalAlignment="Center" Margin="16,12" TextAlignment="Center" TextWrapping="Wrap" FontSize="13" Foreground="{DynamicResource TextSecondary}" />

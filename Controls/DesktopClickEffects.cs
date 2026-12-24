@@ -86,7 +86,7 @@ public sealed class DesktopClickEffects : FrameworkElement
             if (time.TotalSeconds >= .60 ||
                 (_shape == Shape.Moon && (!ThemeManager.Palette.IsMoon || !NativeRdpWindowVisibility.CanPresent(_owner))) ||
                 DesktopPageRefresh.For(Window.GetWindow(_owner)) != DesktopDisplay.Focused ||
-                ThemeManager.AnimationsDisabled || App.Config?.Settings.DesktopClickParticles != true)
+                !ThemeManager.ClickParticlesEnabled)
             {
                 Stop();
                 return;

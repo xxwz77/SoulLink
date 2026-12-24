@@ -17,6 +17,7 @@ public partial class FlowEditorWindow
             if (!IsLoaded) return;
             if (KindMenuCard.IsKeyboardFocusWithin) _libraryAnchor?.Focus();
             CloseLibraryMenu();
+            if (!StandalonePlanEditor) RebuildCategories();
             if (Canvas.SelectedNode is { Type: FlowNodeType.ActSendThirdPartyNotification or FlowNodeType.ActModuleAction } node)
                 ShowPropPanel(node);
         });

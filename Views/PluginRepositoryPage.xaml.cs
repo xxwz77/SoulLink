@@ -686,6 +686,9 @@ namespace SoulLink.Views
             var repositoryOrder = DesktopPlugins.ModuleEntrances().Where(entry => entry.Slot == ModuleUiSlots.Repository)
                 .ToDictionary(entry => entry.Id, entry => entry.Order, StringComparer.Ordinal);
             var plugins = DesktopPlugins.Snapshot()
+                // 已下架的旧集成仍允许本机用户停用、回退或卸载。
+                .Where(plugin => plugin.Id != DesktopPlugins.MojanId || plugin.Version != null ||
+                    plugin.InstalledVersion != null || plugin.Running || plugin.UpdatePending)
                 .Where(plugin => plugin.Id != DesktopPlugins.RouteUploadId && (searching
                     ? Matches(plugin.Name) || Matches(plugin.Author) || Matches(plugin.Description) || Matches(plugin.Id)
                     : CategoryFor(plugin) == _category))
@@ -781,7 +784,7 @@ namespace SoulLink.Views
             public bool CanNavigate { get; } = DesktopModuleEntries.CanNavigate(plugin);
             public bool OpensSettings => DesktopModuleEntries.OpensSettingsDirectly(plugin) && CanNavigate;
             public string CardHint => OpensSettings ? "点击打开设置" : "点击查看详情";
-            public string CardAccessibleName => Name + (AutoUpdatesEnabled ? "，自动更新" : "") + "，" + CardHint;
+            public string CardAccessibleName => Name + "，" + Versions + (AutoUpdatesEnabled ? "，自动更新" : "") + "，" + CardHint;
             public string DestinationText => DesktopModuleEntries.OpensSettingsDirectly(plugin) ? "打开设置" : "前往功能";
             public string AuthorLabel => string.IsNullOrEmpty(plugin.Author) ? "历史版本未提供作者署名" : "作者 · " + plugin.Author;
             public string AuthorActionName => Name + "，" + AuthorLabel + "，查看签名详情";
@@ -862,11 +865,16 @@ namespace SoulLink.Views
             {
                 get
                 {
+                    static string PackageSize(long? bytes) => bytes is > 0
+                        ? $"包大小 {DataMigration.FormatSize(bytes.Value)}" : "包大小未知";
+
                     var versions = new List<string>(3);
-                    if (plugin.InstalledVersion is { } installed) versions.Add($"已安装 {installed}");
+                    if (plugin.InstalledVersion is { } installed)
+                        versions.Add($"已安装 {installed}（{PackageSize(plugin.InstalledPackageSize)}）");
                     if (plugin.RunningVersion is { } running) versions.Add($"运行版本 {running}");
                     if (plugin.Version is { } latest && latest != plugin.InstalledVersion)
-                        versions.Add($"仓库版本 {latest}");
+                        versions.Add($"仓库版本 {latest}（{PackageSize(plugin.AvailablePackageSize)}）");
+                    if (versions.Count == 0) return "包大小未知";
                     return string.Join(" · ", versions);
                 }
             }

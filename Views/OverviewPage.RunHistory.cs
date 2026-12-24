@@ -175,7 +175,7 @@ public partial class OverviewPage
                 _overviewRuns = rows;
                 _historyLoaded = true;
                 RenderOverviewHistory(accounts);
-                if (day < DateTime.Today) UpdateAccountRows(accounts, DogfoodRecordReader.CurrentBusinessDay());
+                if (_cardsVisible || day < DateTime.Today) UpdateAccountRows(accounts, DogfoodRecordReader.CurrentBusinessDay());
             }
             if (readRollup)
             {

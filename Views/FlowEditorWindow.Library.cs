@@ -55,9 +55,23 @@ public partial class FlowEditorWindow
 
     private void BuildLibrary()
     {
+        RebuildCategories();
+        BindLibraryEvents();
+    }
+
+    private void RebuildCategories()
+    {
+        LibPanel.Children.Clear();
         AddLibraryCategory(FlowNodeKind.Condition, "条件", "满足时继续", ConditionGroups);
         AddLibraryCategory(FlowNodeKind.Action, "动作", "条件满足后执行", ActionGroups);
+        foreach (var category in EditorDefinitions(FlowNodeKind.Action).Select(d => d.ModuleCategory)
+            .OfType<string>().Distinct(StringComparer.Ordinal))
+            AddLibraryCategory(FlowNodeKind.Action, category, "选择要执行的动作", [], category);
         AddLibraryCategory(FlowNodeKind.Terminate, "当天完成", "到达后停止当天扫描", []);
+    }
+
+    private void BindLibraryEvents()
+    {
 
         PreviewMouseDown += CloseLibraryOnOutsideClick;
         PreviewKeyDown += (_, e) =>
@@ -93,9 +107,10 @@ public partial class FlowEditorWindow
         return definitions;
     }
 
-    private void AddLibraryCategory(FlowNodeKind kind, string title, string description, ModuleGroup[] groups)
+    private void AddLibraryCategory(FlowNodeKind kind, string title, string description, ModuleGroup[] groups, string? category = null)
     {
-        var definitions = LibraryDefinitions(kind);
+        List<FlowNodeDef> Read() => LibraryDefinitions(kind).Where(d => d.ModuleCategory == category).ToList();
+        var definitions = Read();
         if (definitions.Count == 0) return;
         string accent = FlowCanvas.AccentResource(kind);
         var card = LibraryButton(title, description, accent, isCategory: true);
@@ -109,7 +124,7 @@ public partial class FlowEditorWindow
 
         void Open()
         {
-            if (_libraryAnchor != card) OpenLibraryMenu(card, LibraryDefinitions(kind), groups, accent);
+            if (_libraryAnchor != card) OpenLibraryMenu(card, Read(), groups, accent);
         }
         card.MouseEnter += (_, _) => Open();
         card.MouseLeave += (_, _) => ScheduleLibraryClose();
@@ -187,7 +202,7 @@ public partial class FlowEditorWindow
             foreach (var type in group.Types)
                 if (remaining.Remove(type, out var definition)) AddEntry(group.Title, definition);
         foreach (var definition in remaining.Values.Concat(definitions.Where(d => d.ModuleAction != null)))
-            AddEntry("其他模块", definition);
+            AddEntry(definition.ModuleCategory ?? "其他模块", definition);
 
         _libraryAnchor = anchor;
         _libraryEntries = entries.ToArray();

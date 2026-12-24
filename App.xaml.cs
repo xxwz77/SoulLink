@@ -57,10 +57,15 @@ namespace SoulLink
         private IDisposable? _logMaintenance;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
 
+        internal static bool SkipAutomaticEngineSync =>
+            Environment.GetEnvironmentVariable("SOULLINK_DEV_SKIP_ENGINE_SYNC") == "1" &&
+            File.Exists(Path.Combine(AppContext.BaseDirectory, ".soullink-dev"));
+
         private static void ConfigureLoginStartup(bool uiOnly)
         {
             var boot = Config.Settings;
-            StartupRdp = new(boot.StartupRdpSpacingSeconds);
+            StartupRdp = StartupRdpQueue.ForLaunch(boot.StartupRdpSpacingSeconds, SkipAutomaticEngineSync,
+                AppIdentity.Name, Path.GetFileName(Environment.ProcessPath), StartArgs);
             LoginSequence = LoginStartup.Create(StartArgs, uiOnly && boot.CheckUpdatesBeforeAutoConnect,
                 boot.StartupUpdateTimeoutSeconds);
         }
@@ -397,6 +402,12 @@ namespace SoulLink
                               k.Equals("verbose-log", StringComparison.OrdinalIgnoreCase));
 
             ConfigureLoginStartup(uiOnly);
+            if (uiOnly && (parsed.Options.ContainsKey("autostart") || parsed.Options.ContainsKey("autostart-resume")))
+                ApplicationLog.Write("app", LoginSequence == null
+                    ? "startup_update stage=login result=skipped reason=not_enabled"
+                    : $"startup_update stage=login result=enabled resume={LoginSequence.Resumed} timeout_s={LoginSequence.Timeout.TotalSeconds:0}");
+            else if (Config.Settings.CheckUpdatesBeforeAutoConnect && parsed.Verb.Length == 0 && !RdpCommandHost)
+                ApplicationLog.Write("app", "startup_update stage=login result=skipped reason=no_login_marker");
             if (uiOnly)
                 StartupPage = parsed.Options.TryGetValue("page", out var pg) ? pg.ToLowerInvariant() : "";
 
@@ -443,6 +454,8 @@ namespace SoulLink
                 }
                 else
                 {
+                    if (LoginSequence != null)
+                        ApplicationLog.Write("app", "startup_update stage=login result=skipped reason=existing_instance");
                     // 用户又双击了一次图标：让对方把窗口显示出来，本进程安静退出
                     await Task.Run(() => Ipc.Send(new InvokeRequest { Show = true, UiPage = StartupPage }, 8000))
                         .ConfigureAwait(true);

@@ -26,7 +26,8 @@ internal sealed record DesktopPluginInfo(string Id, string Name, string? Version
     bool Enabled, bool Running, string? RunningVersion, bool UpdatePending, string? StatusDetail, string? Error = null,
     string? MinimumHostVersion = null, bool Compatible = true, bool CanEnable = true,
     string? Category = null, string? Description = null, string? RollbackVersion = null, bool AllowsOffline = false,
-    bool IsCommunity = false, string? Author = null, string? AuthorFingerprint = null);
+    bool IsCommunity = false, string? Author = null, string? AuthorFingerprint = null,
+    long? AvailablePackageSize = null, long? InstalledPackageSize = null);
 
 internal sealed record DesktopPluginImportResult(DesktopPluginInfo Plugin, string Version);
 
@@ -208,9 +209,9 @@ internal static partial class DesktopPlugins
             {
                 if (string.IsNullOrEmpty(id) || !InstalledModules.TryGetValue(id, out var child) ||
                     child.CurrentPlugin?.Bundle is not { Offer: var offer, Instance: var plugin } ||
-                    plugin is IDesktopSidebarGroup || offer.Category != owner.Category ||
+                    (plugin is IDesktopSidebarGroup && id != owner.Id) || offer.Category != owner.Category ||
                     offer.AuthorFingerprint != owner.AuthorFingerprint) continue;
-                pages.Add(new(id, offer.Name, plugin));
+                pages.Add(new(id, id == owner.Id ? offer.Name + "设置" : offer.Name, plugin));
             }
             yield return new(owner.Id, owner.Name, pages.ToArray());
         }
@@ -222,7 +223,8 @@ internal static partial class DesktopPlugins
     internal static DesktopModuleEntrance[] ModuleEntrances()
     {
         // 已更新的分组也能承载仍声明旧侧栏入口的子模块。
-        var grouped = SidebarGroups().SelectMany(group => group.Pages).Select(page => page.Id).ToHashSet();
+        var grouped = SidebarGroups().SelectMany(group => group.Pages.Where(page => page.Id != group.Id))
+            .Select(page => page.Id).ToHashSet(StringComparer.Ordinal);
         return OrderedInstalledModules.Select(slot => slot.CurrentPlugin?.Bundle)
             .Where(bundle => bundle?.Instance is IDesktopSidebarModule && !grouped.Contains(bundle.Offer.Id))
             .Select(bundle => Entrance(bundle!))
@@ -828,12 +830,13 @@ internal static partial class DesktopPlugins
                 status = status == null ? minimum : status + " " + minimum;
             }
             return new(Id, presentation?.Name ?? definition.Name, available?.Version,
-                (settings.Pending ?? settings.Installed)?.Version, settings.Enabled, running != null, running?.Offer.Version,
+                installed?.Version, settings.Enabled, running != null, running?.Offer.Version,
                 settings.Pending != null, status, runtimeFailure ?? error, available?.MinimumHostVersion, compatible, canEnable,
                 presentation?.Category, presentation?.Description, settings.Previous?.Version, settings.AllowsOffline,
                 (running?.Offer ?? settings.Installed ?? available)?.IsCommunity == true,
                 presentation?.Author ?? (presentation?.IsOfficial == true ? "SoulLink" : null),
-                presentation?.AuthorFingerprint ?? (presentation?.IsOfficial == true ? OfficialSigningFingerprint : null));
+                presentation?.AuthorFingerprint ?? (presentation?.IsOfficial == true ? OfficialSigningFingerprint : null),
+                available?.Size, installed?.Size);
         }
 
         internal string? ReadInstalledCommunityEntrance()

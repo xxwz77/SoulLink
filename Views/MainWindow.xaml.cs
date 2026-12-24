@@ -640,6 +640,13 @@ namespace SoulLink.Views
         {
             if (_windowServicesStarted) return;
             _windowServicesStarted = true;
+            if (App.StartupRdp.PausedForDevUpdate && App.Config.Settings.AutoConnectAccountIds is { Count: > 0 })
+            {
+                const string notice = "DEV 更新后，本次启动已暂停 RDP 自动连接。可手动连接，下次正常启动时恢复原设置。";
+                LogBus.Info(notice);
+                Title += " · 本次启动已暂停 RDP 自动连接";
+                IdentityBadge.ToolTip = notice;
+            }
             if (App.LoginSequence is { Waiting: true } login) _ = PrepareLoginAsync(login);
             else ConsoleView.QueueNativeStartupFromMainWindow();
             _ = System.Threading.Tasks.Task.Run(async () =>
@@ -715,6 +722,16 @@ namespace SoulLink.Views
             catch { /* 静默检查失败不提示 */ }
         }
 
+        private void ShowCheckedRelease(CloudUpdater.Manifest? release)
+        {
+            _updateChecked = true;
+            _checkedRelease = release;
+            string? available = release != null && CloudUpdater.IsNewer(release) ? release.Version : null;
+            ApplyUpdateBadge(available);
+            if (available != null && _notifiedUpdateVersions.Add(available) && Application.Current is App app)
+                app.NotifyWindowsUpdate(available);
+        }
+
         private async Task<CloudUpdater.Manifest?> CheckUpdateAsync()
         {
             var endpoint = CloudUpdater.ConfiguredUpdateEndpoint;
@@ -732,15 +749,7 @@ namespace SoulLink.Views
                 var release = await check.Result;
                 if (endpoint != CloudUpdater.ConfiguredUpdateEndpoint ||
                     includeExperimental != CloudUpdater.IncludesExperimentalUpdates) return null;
-                if (ReferenceEquals(_updateCheck, check))
-                {
-                    _updateChecked = true;
-                    _checkedRelease = release;
-                    string? available = release != null && CloudUpdater.IsNewer(release) ? release.Version : null;
-                    ApplyUpdateBadge(available);
-                    if (available != null && _notifiedUpdateVersions.Add(available) && Application.Current is App app)
-                        app.NotifyWindowsUpdate(available);
-                }
+                if (ReferenceEquals(_updateCheck, check)) ShowCheckedRelease(release);
                 return release;
             }
             finally
@@ -883,10 +892,6 @@ namespace SoulLink.Views
         private DateTime _engineRetryAfterUtc;
         private string _engineUpdateNote = "";
 
-        private static bool SkipAutomaticEngineSync =>
-            Environment.GetEnvironmentVariable("SOULLINK_DEV_SKIP_ENGINE_SYNC") == "1" &&
-            System.IO.File.Exists(System.IO.Path.Combine(AppContext.BaseDirectory, ".soullink-dev"));
-
         private void UpdateEngineRecheck(AgentDeliveryMode mode)
         {
             if (_engineRecheckMode == mode && _engineRecheckTimer != null) return;
@@ -929,7 +934,7 @@ namespace SoulLink.Views
                 {
                     bool needsUpdate = AgentSync.RequiresUpdate(status.State);
                     if (!needsUpdate && status.State != EngineState.NotRunning) _engineUpdateNote = "";
-                    else if (!SkipAutomaticEngineSync && SystemLauncher.IsElevated &&
+                    else if (!App.SkipAutomaticEngineSync && SystemLauncher.IsElevated &&
                         !AgentSync.InstallingComponents && DateTime.UtcNow >= _engineRetryAfterUtc)
                     {
                         bool ok = true;

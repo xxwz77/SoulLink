@@ -1,4 +1,6 @@
 using System;
+using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -27,11 +29,32 @@ internal sealed class LoginStartup
             ? new(resume, seconds) : null;
     }
 
-    // Return false when the installer owns the restart or the application is exiting.
+    // Retry only transport failures. Authentication, invalid manifests, hashes, and local
+    // installation failures must not be retried or routed through another update source.
+    internal sealed class CandidateChangedException : Exception { }
+
+    internal static bool Transient(Exception error) => error switch
+    {
+        HttpRequestException { StatusCode: { } code } => code is HttpStatusCode.RequestTimeout
+            or HttpStatusCode.TooManyRequests || (int)code is >= 500 and <= 599,
+        HttpRequestException transport => transport.HttpRequestError is HttpRequestError.NameResolutionError
+            or HttpRequestError.ConnectionError or HttpRequestError.ResponseEnded or HttpRequestError.Unknown,
+        HttpIOException stream => stream.HttpRequestError is HttpRequestError.ResponseEnded or HttpRequestError.ConnectionError,
+        OperationCanceledException or TimeoutException or CandidateChangedException => true,
+        _ => false
+    };
+
+    internal static bool RecheckCandidate(bool sameSource, bool sameChannel, bool stableUpgrade)
+        => !sameSource || (!sameChannel && !stableUpgrade);
+
     private sealed class DownloadProgress(CancellationTokenSource deadline, TimeSpan timeout) : IProgress<double>
     {
+        private double _highest;
         public void Report(double value)
         {
+            // A retried download repeating the same prefix must not keep login waiting forever.
+            if (!double.IsFinite(value) || value <= _highest || value > 1) return;
+            _highest = value;
             try { deadline.CancelAfter(timeout); }
             catch (ObjectDisposedException) { } // Late callback after cancellation.
         }
@@ -46,7 +69,23 @@ internal sealed class LoginStartup
             check.CancelAfter(Timeout);
             try
             {
-                if (await install(new DownloadProgress(check, Timeout), check.Token).WaitAsync(check.Token)) return false;
+                var progress = new DownloadProgress(check, Timeout);
+                int seconds = 1;
+                while (true)
+                {
+                    check.Token.ThrowIfCancellationRequested();
+                    try
+                    {
+                        if (await install(progress, check.Token).WaitAsync(check.Token)) return false;
+                        break;
+                    }
+                    catch (Exception error) when (!check.IsCancellationRequested && Transient(error))
+                    {
+                        log("desktop-retry", error);
+                        await Task.Delay(TimeSpan.FromSeconds(seconds), check.Token);
+                        seconds = Math.Min(seconds * 2, 5);
+                    }
+                }
             }
             catch (Exception ex) { log("desktop", ex); }
         }
@@ -65,6 +104,19 @@ internal sealed class LoginStartup
 // Native and legacy automatic submissions share it. Manual opens bypass it.
 internal sealed class StartupRdpQueue(int spacingSeconds)
 {
+    // Only the DEV deployment launch skips automatic RDP. Keep the saved account selection intact.
+    internal bool PausedForDevUpdate { get; private init; }
+
+    internal static StartupRdpQueue ForLaunch(int spacingSeconds, bool devDeployment, string identity,
+        string? executable, string[] args) => new(spacingSeconds)
+    {
+        PausedForDevUpdate = devDeployment &&
+            string.Equals(identity, "SoulLink", StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(executable, "SoulLink.exe", StringComparison.OrdinalIgnoreCase) &&
+            !Array.Exists(args, arg => string.Equals(arg, LoginStartup.Login, StringComparison.OrdinalIgnoreCase) ||
+                                       string.Equals(arg, LoginStartup.Resume, StringComparison.OrdinalIgnoreCase))
+    };
+
     private readonly SemaphoreSlim _submit = new(1, 1);
     private readonly int _spacing = Math.Clamp(spacingSeconds, 0, 60) * 1000;
     private long? _last;

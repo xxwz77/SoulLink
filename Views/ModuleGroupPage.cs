@@ -30,7 +30,7 @@ public sealed class ModuleGroupPage : DockPanel
         SetDock(manage, Dock.Right);
         header.Children.Add(manage);
         AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level1);
-        header.Children.Add(title);
+        header.Children.Add(Theme.MoonPageArt.Heading(title, 2, "luna"));
         SetDock(header, Dock.Top);
         Children.Add(header);
         SetDock(empty, Dock.Top);

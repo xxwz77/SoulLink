@@ -13,6 +13,8 @@ namespace SoulLink.Models
         public string Glyph { get; init; } = "\uE8B7";
         public List<FlowParamDef> Params { get; init; } = new();
         internal (string ModuleId, string ActionId)? ModuleAction { get; init; }
+        internal string? ModuleCategory { get; init; }
+        internal string? ModuleChoiceLabel { get; init; }
 
         internal bool Matches(FlowNode node) => Type == node.Type && ModuleAction == node.ModuleAction;
 
@@ -24,6 +26,7 @@ namespace SoulLink.Models
             node.Set(FlowNodeCatalog.ModuleIdKey, binding.ModuleId);
             node.Set(FlowNodeCatalog.ModuleActionIdKey, binding.ActionId);
             node.Set(FlowNodeCatalog.ModuleActionTitleKey, Title);
+            if (ModuleChoiceLabel != null) node.Set(FlowNodeCatalog.ModuleChoiceKey, "");
         }
     }
     public enum FlowParamKind
@@ -143,6 +146,7 @@ namespace SoulLink.Models
             return null;
         }
         internal const string ModuleIdKey = "moduleId";
+        internal const string ModuleChoiceKey = "moduleChoice";
         internal const string ModuleActionIdKey = "moduleActionId";
         internal const string ModuleActionTitleKey = "moduleActionTitle";
 

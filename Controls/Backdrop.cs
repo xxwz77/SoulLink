@@ -1,3 +1,4 @@
+using System;
 using System.Windows;
 using System.Windows.Media;
 
@@ -27,5 +28,14 @@ public sealed class AuroraBackdrop : FrameworkElement
         base.OnRender(drawing);
         if (GetValue(SurfaceBrushProperty) is Brush brush && RenderSize.Width > 0 && RenderSize.Height > 0)
             drawing.DrawRectangle(brush, null, new Rect(RenderSize));
+        if (!Theme.MoonArt.Decorated || ActualWidth < 260 || ActualHeight < 112) return;
+        // Restrict the ornament to the quiet end of the title strip.
+        if (Theme.MoonArt.Get("crescent") is { } moon)
+        {
+            double side = Math.Clamp(ActualWidth * .105, 32, 70);
+            drawing.PushOpacity(.18);
+            drawing.DrawImage(moon, new Rect(ActualWidth - side - 48, 8, side, side));
+            drawing.Pop();
+        }
     }
 }

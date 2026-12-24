@@ -84,6 +84,10 @@
                             </UniformGrid>
                         </Grid>
                         <ControlTemplate.Triggers>
+                            <DataTrigger Binding="{Binding Summary.Card.Complete}" Value="True">
+                                <Setter TargetName="Marker" Property="Source" Value="{DynamicResource MoonArt.win}"/>
+                                <Setter TargetName="Fill" Property="Background" Value="{DynamicResource MoonBlush}"/>
+                            </DataTrigger>
                             <DataTrigger Binding="{Binding Summary.Progress.AtEnd}" Value="True">
                                 <Setter TargetName="Marker" Property="Source" Value="{DynamicResource MoonArt.win}"/>
                             </DataTrigger>
@@ -321,6 +325,36 @@
                 </DataTrigger>
             </DataTemplate.Triggers>
         </DataTemplate>
+        <Style x:Key="AccountTileContainer" TargetType="ListBoxItem">
+            <Setter Property="HorizontalContentAlignment" Value="Stretch"/>
+            <Setter Property="AutomationProperties.Name" Value="{Binding Summary.AccessibleName}"/>
+            <Setter Property="Cursor" Value="Hand"/>
+            <Setter Property="AutomationProperties.HelpText" Value="按 Shift+F10 或右键打开日志和远控菜单。"/>
+            <Setter Property="Template">
+                <Setter.Value>
+                    <ControlTemplate TargetType="ListBoxItem">
+                        <Grid Background="Transparent" Margin="7,8,7,6">
+                            <ContentPresenter HorizontalAlignment="Stretch"/>
+                            <Border x:Name="Edge" CornerRadius="18" IsHitTestVisible="False"
+                                    BorderBrush="{DynamicResource DesktopGlassEdge}" BorderThickness="1"/>
+                        </Grid>
+                        <ControlTemplate.Triggers>
+                            <Trigger Property="IsMouseOver" Value="True">
+                                <Setter TargetName="Edge" Property="BorderBrush" Value="{DynamicResource DesktopAccent}"/>
+                            </Trigger>
+                            <Trigger Property="IsSelected" Value="True">
+                                <Setter TargetName="Edge" Property="BorderBrush" Value="{DynamicResource DesktopAccent}"/>
+                                <Setter TargetName="Edge" Property="BorderThickness" Value="2"/>
+                            </Trigger>
+                            <Trigger Property="IsKeyboardFocusWithin" Value="True">
+                                <Setter TargetName="Edge" Property="BorderBrush" Value="{DynamicResource TextPrimary}"/>
+                                <Setter TargetName="Edge" Property="BorderThickness" Value="2"/>
+                            </Trigger>
+                        </ControlTemplate.Triggers>
+                    </ControlTemplate>
+                </Setter.Value>
+            </Setter>
+        </Style>
         <Style x:Key="OverviewAccountRow" TargetType="ListBoxItem" BasedOn="{StaticResource OverviewRow}">
             <Setter Property="AutomationProperties.Name" Value="{Binding Summary.AccessibleName}" />
             <Style.Triggers>
@@ -820,6 +854,17 @@
                                 <RadioButton x:Name="IncomeRecorded" Content="仅有记录" Style="{StaticResource OverviewChoice}" GroupName="IncomeFilter" Padding="12,6" Checked="Filter_Checked" />
                             </StackPanel>
                             </Grid></Border>
+                            <Button x:Name="CardActionsManager" Content="管理" Visibility="Collapsed" Margin="6,0,0,0"
+                                    Style="{StaticResource OverviewHeaderLink}" Click="ManageActions_Click"
+                                    ToolTip="管理快捷动作" AutomationProperties.Name="管理快捷动作"/>
+                            <Border x:Name="AccountViewChoice" Style="{StaticResource OverviewPill}" Margin="8,0,0,0">
+                                <StackPanel Orientation="Horizontal">
+                                    <RadioButton x:Name="ListModeButton" GroupName="AccountView" Content="列表" Padding="11,6"
+                                                 Style="{StaticResource OverviewChoice}" Checked="AccountView_Checked" ToolTip="账号列表"/>
+                                    <RadioButton x:Name="CardModeButton" GroupName="AccountView" Content="卡片" Padding="11,6"
+                                                 Style="{StaticResource OverviewChoice}" Checked="AccountView_Checked" ToolTip="个性化账号卡片"/>
+                                </StackPanel>
+                            </Border>
                             <Button x:Name="DensityButton" FontFamily="Segoe MDL2 Assets" Content="&#xE700;" AutomationProperties.Name="调整行距" ToolTip="调整账号表行距" Style="{StaticResource OverviewHeaderLink}" Click="Density_Click" Margin="6,0,0,0" />
                         </StackPanel>
                         <Button x:Name="AccountDataButton" Content="查看账号数据" DockPanel.Dock="Right"
@@ -840,7 +885,7 @@
                                    Foreground="{DynamicResource TextSecondary}" FontSize="12" />
                     </DockPanel>
                     </Border>
-                    <Border Grid.Row="1" Padding="17,0" Height="35" Background="{DynamicResource DesktopRow}">
+                    <Border x:Name="AccountTableHeader" Grid.Row="1" Padding="17,0" Height="35" Background="{DynamicResource DesktopRow}">
                         <Grid>
                         <Grid x:Name="MonitorColumns" ClipToBounds="True" Margin="{Binding Margin, ElementName=AccountColumns}">
                             <Grid.ColumnDefinitions>
@@ -902,7 +947,186 @@
                                  AutomationProperties.Name="账号运行状态"
                                  AutomationProperties.HelpText="使用方向键选择账号，查看所选账号的快捷动作、自动化和运行日志。">
                             <ListBox.Resources>
-                                <DataTemplate x:Key="MonitorAccountRow">
+                                <DataTemplate x:Key="AccountShortcuts">
+                                <DockPanel VerticalAlignment="Center" Margin="4,0,0,0">
+                                            <Button DockPanel.Dock="Right" Content="＋" Style="{StaticResource OverviewActionButton}" MinWidth="30" Margin="4,0,0,0" VerticalAlignment="Center"
+                                                    Click="NewRowAction_Click" ToolTip="为此账号新建快捷动作"
+                                                    AutomationProperties.Name="为此账号新建快捷动作" />
+                                            <ScrollViewer Focusable="False" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
+                                                          PanningMode="HorizontalOnly" ScrollChanged="ShortcutViewport_Changed" PreviewMouseWheel="RowActions_PreviewMouseWheel"
+                                                          PreviewKeyDown="RowActions_PreviewKeyDown" AutomationProperties.Name="账号快捷动作"
+                                                          AutomationProperties.HelpText="滚轮横向滚动，左右方向键切换快捷动作。">
+                                                <ItemsControl ItemsSource="{Binding Shortcuts}">
+                                                    <ItemsControl.ItemsPanel>
+                                                        <ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate>
+                                                    </ItemsControl.ItemsPanel>
+                                                    <ItemsControl.ItemTemplate>
+                                                        <DataTemplate>
+                                                            <Button Tag="{Binding Model}" Style="{StaticResource OverviewActionButton}"
+                                                                    Click="RunAction_Click" Margin="0,2,4,2" Width="{DynamicResource OverviewShortcutWidth}" MinWidth="{DynamicResource OverviewShortcutMin}" MaxWidth="{DynamicResource OverviewShortcutMax}"
+                                                                    ToolTip="{Binding Name}" AutomationProperties.Name="{Binding AccessibleName}">
+                                                                <Button.ContextMenu><ContextMenu Opened="QuickActionMenu_Opened" /></Button.ContextMenu>
+                                                                <TextBlock Text="{Binding Name, StringFormat='▷  {0}'}" TextTrimming="CharacterEllipsis" />
+                                                            </Button>
+                                                        </DataTemplate>
+                                                    </ItemsControl.ItemTemplate>
+                                                </ItemsControl>
+                                            </ScrollViewer>
+                                        </DockPanel>
+                            </DataTemplate>
+                            <ItemsPanelTemplate x:Key="AccountTiles">
+                                <UniformGrid Columns="{DynamicResource OverviewCardColumns}"/>
+                            </ItemsPanelTemplate>
+                            <DataTemplate x:Key="MonitorAccountCard">
+                                <Grid Height="220" TextElement.Foreground="{DynamicResource TextPrimary}">
+                                    <Border CornerRadius="18" Background="{DynamicResource DesktopPanel}"/>
+                                    <views:AccountIllustration Variant="{Binding Summary.Card.Variant, FallbackValue=0}"
+                                        Visibility="{DynamicResource MoonCardsVisible}" Night="{DynamicResource MoonCardNight}"
+                                        IsHitTestVisible="False"/>
+                                    <views:MoonOverviewFrame Style="{StaticResource MoonFrame}"/>
+                                    <Grid Margin="22,0,12,7">
+                                        <Grid.ColumnDefinitions>
+                                            <ColumnDefinition Width="1.6*"/>
+                                            <ColumnDefinition x:Name="ArtSpace" Width="*"/>
+                                        </Grid.ColumnDefinitions>
+                                        <Grid.RowDefinitions>
+                                            <RowDefinition Height="51"/>
+                                            <RowDefinition Height="25"/>
+                                            <RowDefinition Height="35"/>
+                                            <RowDefinition Height="28"/>
+                                            <RowDefinition Height="22"/>
+                                            <RowDefinition Height="52"/>
+                                        </Grid.RowDefinitions>
+                                        <DockPanel ToolTip="{Binding Summary.AccountLabel}">
+                                            <Grid Width="55" Height="52" VerticalAlignment="Top" Margin="0,0,11,0">
+                                                <Path x:Name="Banner" Data="M0,0 L54,0 54,39 27,51 0,39 Z" Stretch="Fill"
+                                                      Stroke="{DynamicResource MoonGold}" StrokeThickness="1.3" Fill="#8758BE"/>
+                                                <Path Data="M3,0 V37 L27,48 51,37 V0" Stroke="#76FFFFFF" StrokeThickness=".9"/>
+                                                <TextBlock Text="{Binding Summary.UserName}" FontWeight="Bold" Foreground="White"
+                                                           TextAlignment="Center" FontSize="14" VerticalAlignment="Center"
+                                                           Margin="5,0,5,10" TextTrimming="CharacterEllipsis"/>
+                                                <Path Data="M27,36 L28,39 31,40 28,41 27,44 26,41 23,40 26,39 Z" Fill="#FFFFD687"/>
+                                            </Grid>
+                                            <Border x:Name="StatusPlate" DockPanel.Dock="Right" Background="{DynamicResource GlassControlFill}"
+                                                    Padding="9,3" CornerRadius="13" Margin="6,3,2,0" VerticalAlignment="Center">
+                                                <TextBlock x:Name="CardStatus" Text="{Binding Summary.Card.Status}" FontWeight="SemiBold"
+                                                           FontSize="12" Foreground="{DynamicResource TextSecondary}"/>
+                                            </Border>
+                                            <TextBlock Text="{Binding Summary.Caption}" VerticalAlignment="Center"
+                                                FontSize="20" Margin="0,3,0,0" FontWeight="Bold" TextTrimming="CharacterEllipsis"/>
+                                        </DockPanel>
+                                        <DockPanel Grid.Row="1" ToolTip="{Binding Summary.Card.AltText}" VerticalAlignment="Center">
+                                            <TextBlock x:Name="Elapsed" Text="{Binding Summary.Card.Duration}" DockPanel.Dock="Right"
+                                                Margin="6,0,0,0" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                                            <TextBlock x:Name="Clock" DockPanel.Dock="Right" FontFamily="Segoe MDL2 Assets"
+                                                Text="&#xE823;" Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center"/>
+                                            <TextBlock x:Name="QuestSign" FontFamily="Segoe MDL2 Assets" Text="&#xE707;"
+                                                FontSize="15" Margin="0,0,6,0" VerticalAlignment="Center" Foreground="{DynamicResource DesktopAccent}"/>
+                                            <Button Style="{StaticResource DesktopLink}" Margin="0" Padding="0" Tag="{Binding Id}"
+                                                HorizontalContentAlignment="Left" HorizontalAlignment="Stretch"
+                                                Click="CardLog_Click" AutomationProperties.Name="{Binding Summary.Card.AltText}"
+                                                ToolTip="{Binding Summary.Card.AltText, StringFormat='点击查看日志 · {0}'}">
+                                                <TextBlock FontWeight="SemiBold" FontSize="14" Foreground="{DynamicResource TextPrimary}"
+                                                    TextTrimming="CharacterEllipsis" Text="{Binding Summary.Card.Task}"/>
+                                            </Button>
+                                        </DockPanel>
+                                        <DockPanel Grid.Row="2" x:Name="CardMeter" ToolTip="{Binding Summary.Card.AltText}">
+                                            <TextBlock DockPanel.Dock="Right" Text="{Binding Summary.Progress.Count}"
+                                                FontSize="13" FontWeight="Bold" Margin="7,0,0,0" VerticalAlignment="Bottom"/>
+                                            <ProgressBar Style="{StaticResource OverviewProgress}" Margin="4,0,16,0"
+                                                ValueChanged="Progress_ValueChanged" IsVisibleChanged="Progress_IsVisibleChanged"
+                                                Maximum="{Binding Summary.Progress.Total, Mode=OneWay, FallbackValue=1}"
+                                                Value="{Binding Summary.Progress.Current, Mode=OneWay, FallbackValue=0}"
+                                                AutomationProperties.Name="{Binding Summary.GroupDescription}"/>
+                                        </DockPanel>
+                                        <DockPanel Grid.Row="2" x:Name="CardFinished" Visibility="Collapsed">
+                                            <TextBlock DockPanel.Dock="Right" Text="100%" Margin="8,0,0,0" FontSize="13" FontWeight="Bold" VerticalAlignment="Bottom"/>
+                                            <ProgressBar Style="{StaticResource OverviewProgress}" Margin="4,0,16,0" Maximum="1" Value="1" AutomationProperties.Name="已完成"/>
+                                        </DockPanel>
+                                        <DockPanel Grid.Row="2" x:Name="CardWaiting" Visibility="Collapsed" VerticalAlignment="Center">
+                                            <TextBlock Text="✦" Foreground="{DynamicResource MoonGold}" Margin="0,0,7,0"/>
+                                            <TextBlock Text="{Binding Summary.Card.Waiting}" Foreground="{DynamicResource TextSecondary}"/>
+                                            <Border Height="1" Background="{DynamicResource MoonGold}" Margin="10,0,0,0" Opacity=".6"/>
+                                        </DockPanel>
+                                        <Grid Grid.Row="3" Margin="0,4,0,0">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width=".83*"/><ColumnDefinition Width="1.17*"/>
+                                            </Grid.ColumnDefinitions>
+                                            <DockPanel ToolTip="{Binding Summary.Primogems, StringFormat='今日原石 · {0}'}" VerticalAlignment="Center">
+                                                <Grid Width="19" Height="19" Margin="0,0,6,0">
+                                                    <Path Data="M9.5,0 L13,6 19,9.5 13,13 9.5,19 6,13 0,9.5 6,6Z" Fill="#75CDEB" Stroke="#DEA76C"/>
+                                                    <Path Data="M9.5,3 L11,8 16,9.5 11,11 9.5,16 8,11 3,9.5 8,8Z" Fill="#FFFFF6"/>
+                                                </Grid>
+                                                <TextBlock Text="{Binding Summary.Primogems}" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"
+                                                    Margin="0,0,5,0" TextTrimming="CharacterEllipsis"/>
+                                            </DockPanel>
+                                            <Label Grid.Column="1" x:Name="MoraCompositionAnchor" VerticalAlignment="Center"
+                                                Style="{StaticResource MoraCompositionHoverTarget}" Padding="0" HorizontalContentAlignment="Stretch"
+                                                MouseEnter="MoraCompositionAnchor_MouseEnter" PreviewMouseDown="MoraCompositionAnchor_PreviewMouseDown"
+                                                GotKeyboardFocus="MoraCompositionAnchor_GotKeyboardFocus" PreviewKeyDown="MoraCompositionAnchor_PreviewKeyDown"
+                                                AutomationProperties.Name="{Binding Summary.MoraAccessibleName}">
+                                                <DockPanel>
+                                                    <Grid Width="20" Height="20" Margin="0,0,6,0">
+                                                        <Ellipse Margin="2" Fill="#EAB664" Stroke="#A86E3A"/>
+                                                        <Image Source="{DynamicResource MoonArt.mora7}" Visibility="{DynamicResource MoonCardsVisible}"/>
+                                                    </Grid>
+                                                    <TextBlock Text="{Binding Summary.MoraIncome}" FontSize="13" FontWeight="SemiBold" VerticalAlignment="Center"
+                                                        TextTrimming="CharacterEllipsis" Foreground="{DynamicResource TextPrimary}"/>
+                                                </DockPanel>
+                                            </Label>
+                                        </Grid>
+                                        <TextBlock Grid.Row="4" TextTrimming="CharacterEllipsis" VerticalAlignment="Center"
+                                                   ToolTip="{Binding Summary.MonitorName}" Foreground="{DynamicResource TextSecondary}" FontSize="11">
+                                            <Run Text="{Binding Summary.Session, Mode=OneWay}"/><Run Text="  ·  "/><Run Text="{Binding Summary.DeliveryText, Mode=OneWay}"/><Run Text="  ·  BGI "/><Run Text="{Binding Summary.Bgi, Mode=OneWay}"/>
+                                        </TextBlock>
+                                        <ContentPresenter Grid.Row="5" Grid.ColumnSpan="2" x:Name="TileButtons" Content="{Binding}"
+                                                          ContentTemplate="{StaticResource AccountShortcuts}" VerticalAlignment="Center"/>
+                                    </Grid>
+                                </Grid>
+                                <DataTemplate.Triggers>
+                                    <DataTrigger Binding="{Binding MoonCards, RelativeSource={RelativeSource AncestorType=views:OverviewPage}}" Value="Visible">
+                                        <Setter TargetName="TileButtons" Property="Grid.ColumnSpan" Value="1"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding MoonCards, RelativeSource={RelativeSource AncestorType=views:OverviewPage}}" Value="Collapsed">
+                                        <Setter TargetName="ArtSpace" Property="Width" Value="0"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Card.Variant}" Value="1">
+                                        <Setter TargetName="Banner" Property="Fill" Value="#357BAE"/>
+                                        <Setter TargetName="QuestSign" Property="Text" Value="&#xEB51;"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Card.Variant}" Value="2">
+                                        <Setter TargetName="Banner" Property="Fill" Value="#B04B78"/>
+                                        <Setter TargetName="QuestSign" Property="Text" Value="&#xE73E;"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Card.Variant}" Value="3">
+                                        <Setter TargetName="Banner" Property="Fill" Value="#AD662B"/>
+                                        <Setter TargetName="QuestSign" Property="Text" Value="&#xE708;"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Card.Duration}" Value="">
+                                        <Setter TargetName="Clock" Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Progress}" Value="{x:Null}">
+                                        <Setter TargetName="CardMeter" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="CardWaiting" Property="Visibility" Value="Visible"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Card.Running}" Value="True">
+                                        <Setter TargetName="StatusPlate" Property="Background" Value="#2234CC9B"/>
+                                        <Setter TargetName="CardStatus" Property="Foreground" Value="{DynamicResource MintBrush}"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Card.Complete}" Value="True">
+                                        <Setter TargetName="CardMeter" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="CardWaiting" Property="Visibility" Value="Collapsed"/>
+                                        <Setter TargetName="CardFinished" Property="Visibility" Value="Visible"/>
+                                        <Setter TargetName="StatusPlate" Property="Background" Value="#24D96499"/>
+                                        <Setter TargetName="CardStatus" Property="Foreground" Value="{DynamicResource MoonBlush}"/>
+                                    </DataTrigger>
+                                    <DataTrigger Binding="{Binding Summary.Card.Warning}" Value="True">
+                                        <Setter TargetName="StatusPlate" Property="Background" Value="#24DF8F45"/>
+                                        <Setter TargetName="CardStatus" Property="Foreground" Value="{DynamicResource AmberBrush}"/>
+                                    </DataTrigger>
+                                </DataTemplate.Triggers>
+                            </DataTemplate>
+                            <DataTemplate x:Key="MonitorAccountRow">
                                     <Grid Margin="17,0" SizeChanged="AccountContent_SizeChanged" ClipToBounds="True">
                                         <Grid.Style>
                                             <Style TargetType="Grid">
@@ -1018,31 +1242,7 @@
                                             </Grid>
                                             </StackPanel>
                                         </Button>
-                                        <DockPanel Grid.Column="4" VerticalAlignment="Center" Margin="4,0,0,0">
-                                            <Button DockPanel.Dock="Right" Content="＋" Style="{StaticResource OverviewActionButton}" MinWidth="30" Margin="4,0,0,0" VerticalAlignment="Center"
-                                                    Click="NewRowAction_Click" ToolTip="为此账号新建快捷动作"
-                                                    AutomationProperties.Name="为此账号新建快捷动作" />
-                                            <ScrollViewer Focusable="False" HorizontalScrollBarVisibility="Auto" VerticalScrollBarVisibility="Disabled"
-                                                          PanningMode="HorizontalOnly" PreviewMouseWheel="RowActions_PreviewMouseWheel"
-                                                          PreviewKeyDown="RowActions_PreviewKeyDown" AutomationProperties.Name="账号快捷动作"
-                                                          AutomationProperties.HelpText="滚轮横向滚动，左右方向键切换快捷动作。">
-                                                <ItemsControl ItemsSource="{Binding Shortcuts}">
-                                                    <ItemsControl.ItemsPanel>
-                                                        <ItemsPanelTemplate><StackPanel Orientation="Horizontal" /></ItemsPanelTemplate>
-                                                    </ItemsControl.ItemsPanel>
-                                                    <ItemsControl.ItemTemplate>
-                                                        <DataTemplate>
-                                                            <Button Tag="{Binding Model}" Style="{StaticResource OverviewActionButton}"
-                                                                    Click="RunAction_Click" Margin="0,2,4,2" MinWidth="142" MaxWidth="240"
-                                                                    ToolTip="{Binding Name}" AutomationProperties.Name="{Binding AccessibleName}">
-                                                                <Button.ContextMenu><ContextMenu Opened="QuickActionMenu_Opened" /></Button.ContextMenu>
-                                                                <TextBlock Text="{Binding Name, StringFormat='▷  {0}'}" TextTrimming="CharacterEllipsis" />
-                                                            </Button>
-                                                        </DataTemplate>
-                                                    </ItemsControl.ItemTemplate>
-                                                </ItemsControl>
-                                            </ScrollViewer>
-                                        </DockPanel>
+                                        <ContentPresenter Grid.Column="4" Content="{Binding}" ContentTemplate="{StaticResource AccountShortcuts}"/>
                                     </Grid>
                                 </DataTemplate>
                                 <DataTemplate x:Key="IncomeAccountRow">
@@ -1186,7 +1386,17 @@
                             </ItemsControl>
                         </ScrollViewer>
                     </DockPanel>
-                    <views:MoonOverviewFrame Grid.RowSpan="4" Style="{StaticResource MoonFrame}"/>
+                    <views:MoonOverviewFrame Grid.RowSpan="4">
+                        <views:MoonOverviewFrame.Style>
+                            <Style TargetType="views:MoonOverviewFrame" BasedOn="{StaticResource MoonFrame}">
+                                <Style.Triggers>
+                                    <DataTrigger Binding="{Binding Visibility, ElementName=CardActionsManager}" Value="Visible">
+                                        <Setter Property="Visibility" Value="Collapsed"/>
+                                    </DataTrigger>
+                                </Style.Triggers>
+                            </Style>
+                        </views:MoonOverviewFrame.Style>
+                    </views:MoonOverviewFrame>
                 </Grid>
             </Border>
 

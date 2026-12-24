@@ -585,7 +585,8 @@ namespace SoulLink.Views
 
             var kind = node.IsContact ? FlowNodeKind.Condition : node.Kind;
             var definitions = StandalonePlanEditor ? FlowNodeCatalog.ByKind(kind) : EditorDefinitions(kind);
-            var activeDefinition = definitions.FirstOrDefault(item => item.Matches(node));
+            var activeDefinition = StandalonePlanEditor ? definitions.FirstOrDefault(item => item.Matches(node))
+                : FlowModuleActions.EditorDefinition(node, definitions);
             var def = activeDefinition ?? FlowNodeCatalog.Get(node.Type);
 
             var typeCombo = new ComboBox
@@ -621,7 +622,7 @@ namespace SoulLink.Views
 
             typeCombo.SelectionChanged += (_, __) =>
             {
-                if (typeCombo.SelectedItem is not ComboBoxItem { Tag: FlowNodeDef next } || next.Matches(node)) return;
+                if (typeCombo.SelectedItem is not ComboBoxItem { Tag: FlowNodeDef next } || next == activeDefinition || next.Matches(node)) return;
 
                 if (StandalonePlanEditor)
                 {
@@ -671,6 +672,8 @@ namespace SoulLink.Views
                         && ShouldShowScheduleParameter(node, p.Key))
                     .OrderBy(p => p.Key == "user" ? 0 : p.Kind == FlowParamKind.BgiQueueMode ? 1 : 2))
                     AddParamEditor(node, p);
+                if (activeDefinition?.ModuleChoiceLabel is { } label)
+                    AddModuleSelector(node, label);
             }
 
             // ★ BGI 相关节点：显示将使用的 BGI 路径，让用户能确认/修改

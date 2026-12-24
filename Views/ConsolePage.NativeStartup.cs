@@ -58,6 +58,8 @@ public partial class ConsolePage
 #if NATIVE_A3_TAB_GFX_DIAGNOSTIC
         if(A3TabGraphicsDiagnostic.IsRenderedCpuTest)return;
 #endif
+        // Leave the queue unarmed so late module activation cannot resume a deployment launch.
+        if (App.StartupRdp.PausedForDevUpdate) return;
         if(_nativeStartupQueued || _closedForNativeStartup || Dispatcher.HasShutdownStarted)return;
         _nativeStartupQueued=true;
         _=Dispatcher.BeginInvoke(DispatcherPriority.Background,new Action(() => _ = RunNativeStartupFromWindowAsync()));

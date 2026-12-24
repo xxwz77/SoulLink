@@ -23,7 +23,7 @@ public partial class OverviewPage : UserControl
         string Ending = "—", string DogfoodExp = "—", string DogfoodMora = "—", string MoraIncome = "—",
         string Primogems = "—", string Rdp = "未连接", string SignIn = "—", bool CanOpenGroup = false, string UserName = "",
         bool Online = false, bool Executing = false, bool NeedsAttention = false, bool HasIncome = false,
-        GroupProgress? Progress = null, bool Alternate = false)
+        GroupProgress? Progress = null, bool Alternate = false, CardInfo? Card = null)
     {
         public string DeliveryText => Delivery switch
         {
@@ -33,6 +33,7 @@ public partial class OverviewPage : UserControl
             AgentDelivery.Local => "本机直控",
             _ => "正在检测代理"
         };
+        public Visibility RemoteVisibility => Delivery == AgentDelivery.Local ? Visibility.Collapsed : Visibility.Visible;
         public string SessionDisplay => Session == "已登录" ? Rdp : Session;
         public string SessionDescription => Delivery == AgentDelivery.Local ? "Windows 主会话 · 本机直控"
             : $"Windows 会话{Session} · {DeliveryText} · 画面 {Rdp}";
@@ -103,6 +104,7 @@ public partial class OverviewPage : UserControl
         UpdateRowDensity();
         var state = ConfigStore.LoadState();
         RestoreLogLevels(state);
+        RestoreAccountView(state.OverviewAccountCards);
         RestoreSplitterPosition(LogRow, AccountsRow, state.OverviewLogHeightFraction);
         InitializeAccountColumns(state.OverviewAccountColumnWeights);
         _ready = true;
@@ -132,9 +134,7 @@ public partial class OverviewPage : UserControl
         }
         AccountSectionTitle.Text = income ? "账号收益" : "账号状态";
         AccountColumns.Visibility = income ? Visibility.Visible : Visibility.Collapsed;
-        MonitorColumns.Visibility = income ? Visibility.Collapsed : Visibility.Visible;
-        AccountsList.ItemTemplate = (DataTemplate)AccountsList.FindResource(income ? "IncomeAccountRow" : "MonitorAccountRow");
-        UpdateAccountHeightLimit();
+        ApplyAccountView();
     }
 
     internal void OnPageActivated()
@@ -336,6 +336,10 @@ public partial class OverviewPage : UserControl
         var primary = QuickActionPlan.ConfiguredPrimaryAccount(App.Config);
         var income = IncomeMode.IsChecked == true ? new IncomeTotals() : null;
         var focusedIncome = income != null && _selectedAccountId != null ? new IncomeTotals() : null;
+        var selectedDay = (_followToday ? DateTime.Today : OverviewDay.SelectedDate ?? DateTime.Today).Date;
+        bool historical = selectedDay < DateTime.Today;
+        var latest = (_cardsVisible || historical) && _historyDay == selectedDay
+            ? _overviewRuns.DistinctBy(run => run.AccountId).ToDictionary(run => run.AccountId) : null;
         for (int index = 0; index < accounts.Length; index++)
         {
             var account = accounts[index];
@@ -347,7 +351,8 @@ public partial class OverviewPage : UserControl
             var mora = diary?.Total;
             income?.Add(key, diary, dogfood.Exp);
             if (account.Id == _selectedAccountId) focusedIncome?.Add(key, diary, dogfood.Exp);
-            rows[index].Update(SummarizeAccount(account, state, primary == account) with
+            var last = latest?.GetValueOrDefault(account.Id);
+            var summary = SummarizeAccount(account, state, primary == account, historical, last) with
             {
                 Alternate = (index & 1) != 0,
                 HasIncome = dogfood.Exp.HasValue || dogfood.Mora.HasValue || mora != null || diary?.Primogems != null,
@@ -357,7 +362,8 @@ public partial class OverviewPage : UserControl
                 MoraIncome = mora == null ? "暂无数据" : mora.Amount.ToString("N0") + (mora.IsPartial ? "（部分）" : ""),
                 Primogems = diary?.Primogems?.ToString("N0") ?? "暂无数据",
                 SignIn = SignInText(account)
-            });
+            };
+            rows[index].Update(_cardsVisible ? summary with { Card = DescribeCard(summary, state, index, last, historical) } : summary);
         }
 
         _accountSnapshot = rows;
@@ -384,7 +390,7 @@ public partial class OverviewPage : UserControl
     }
 
 
-    private AccountSummary SummarizeAccount(Account account, AccountState? state, bool primary)
+    private AccountSummary SummarizeAccount(Account account, AccountState? state, bool primary, bool historical, DesktopRunHistory.Entry? latest)
     {
         bool running = state?.BgiRunning == true;
         bool disconnected = state?.HasSession == true && (state.SessionState.Equals("Disc", StringComparison.OrdinalIgnoreCase)
@@ -397,8 +403,6 @@ public partial class OverviewPage : UserControl
             : delivered ? AgentDelivery.Disconnected : AgentDelivery.NotDelivered;
         var runtime = BgiRuntimeStatus.ForDisplay(state);
         var currentGroup = BgiLogCenter.CurrentGroupForDisplay(state);
-        bool historical = (OverviewDay.SelectedDate ?? DateTime.Today).Date < DateTime.Today;
-        var latest = historical ? _overviewRuns.FirstOrDefault(row => row.AccountId == account.Id) : null;
         string group = historical ? latest?.Group ?? "—" : currentGroup?.Name
             ?? (runtime is { IsOneDragon: true, ExecutionName.Length: > 0 } ? "一条龙 " + runtime.ExecutionName : "—");
         // A confirmed current group remains visible while the runtime connection is being re-established.
@@ -415,7 +419,7 @@ public partial class OverviewPage : UserControl
         bool online = primary || (state?.HasSession == true && !disconnected);
         return new(account.Caption, session, delivery, bgi, running, group,
             Online: online, Executing: executing,
-            Progress: MoonArt.Decorated && !historical &&
+            Progress: (MoonArt.Decorated || _cardsVisible) && !historical &&
                 BgiLogCenter.OverviewProgressFor(state, runtime, currentGroup?.Name ?? "") is { } p
                     ? new GroupProgress(p.Current, p.Total, p.Detail) : null,
             NeedsAttention: !primary && (disconnected || (online && delivery is AgentDelivery.Disconnected or AgentDelivery.NotDelivered)),
@@ -533,10 +537,24 @@ public partial class OverviewPage : UserControl
     private void ManageActions_Click(object sender, RoutedEventArgs e)
         => Host?.NavigateToAccountActions(FindSelectedAccount()?.Id);
 
+    // Fit whole shortcut buttons in the card gutter. The list keeps its original variable widths.
+    private void ShortcutViewport_Changed(object sender, ScrollChangedEventArgs e)
+    {
+        if (!_cardsVisible || sender is not ScrollViewer strip || e.OriginalSource != strip ||
+            e.ViewportWidthChange == 0 || e.ViewportWidth <= 4) return;
+        double slots = Math.Max(1, Math.Floor(e.ViewportWidth / 92));
+        double width = Math.Floor(e.ViewportWidth / slots) - 4;
+        strip.Resources["OverviewShortcutMin"] = 0d;
+        strip.Resources["OverviewShortcutMax"] = double.PositiveInfinity;
+        strip.Resources["OverviewShortcutWidth"] = width;
+    }
+
     private void RowActions_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if (sender is not ScrollViewer scroll || e.Delta == 0) return;
-        double next = Math.Clamp(scroll.HorizontalOffset - e.Delta, 0, scroll.ScrollableWidth);
+        double delta = _cardsVisible && scroll.Resources["OverviewShortcutWidth"] is double width
+            ? Math.Sign(e.Delta) * (width + 4) : e.Delta;
+        double next = Math.Clamp(scroll.HorizontalOffset - delta, 0, scroll.ScrollableWidth);
         e.Handled = true;
         if (next != scroll.HorizontalOffset) scroll.ScrollToHorizontalOffset(next);
         else if (scroll.Parent is UIElement parent) parent.RaiseEvent(new MouseWheelEventArgs(e.MouseDevice, e.Timestamp, e.Delta)
@@ -640,11 +658,18 @@ public partial class OverviewPage : UserControl
 
     private void AccountContent_SizeChanged(object sender, SizeChangedEventArgs e)
     {
-        if (e.HeightChanged) UpdateAccountHeightLimit();
+        if (e.HeightChanged || (_cardsVisible && e.WidthChanged)) UpdateAccountHeightLimit();
     }
 
     private void UpdateAccountHeightLimit()
     {
+        if (_cardsVisible)
+        {
+            UpdateCardSize();
+            int lines = (AccountsList.Items.Count + _cardColumns - 1) / _cardColumns;
+            AccountsRow.MaxHeight = Math.Max(AccountsRow.MinHeight, lines * CardPitch + 80);
+            return;
+        }
         // Keep the saved star ratio for long lists. Short lists only need room for
         // the measured rows (including action scrollbars), headers and batch bar.
         if (!LogRow.Height.IsStar || AccountsList.ActualHeight <= 0)

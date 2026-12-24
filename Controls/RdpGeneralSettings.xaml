@@ -49,7 +49,10 @@
      <DockPanel Margin="0,0,0,10">
       <TextBlock DockPanel.Dock="Right" Text="适用于所有用户" Style="{StaticResource Caption}"
                  VerticalAlignment="Center" />
-      <TextBlock Text="RDP 通用设置" Style="{StaticResource Title}" />
+      <DockPanel>
+          <Image Style="{StaticResource MoonSectionIcon}" Width="29" Height="29" Source="{DynamicResource MoonArt.compass}" />
+          <TextBlock Text="RDP 通用设置" Style="{StaticResource Title}" />
+      </DockPanel>
      </DockPanel>
      <WrapPanel Margin="0,0,0,6">
       <CheckBox x:Name="CaptureClickCheck" Content="点击画面才捕获键鼠，移出立即释放"
@@ -109,7 +112,10 @@
      <DockPanel Margin="0,0,0,8">
       <TextBlock DockPanel.Dock="Right" Text="按账号独立设置" Style="{StaticResource Caption}"
                  VerticalAlignment="Center" />
-      <TextBlock Text="屏幕录制与网页远控" Style="{StaticResource Title}" />
+      <DockPanel>
+          <Image Style="{StaticResource MoonSectionIcon}" Width="29" Height="29" Source="{DynamicResource MoonArt.luna}" />
+          <TextBlock Text="屏幕录制与网页远控" Style="{StaticResource Title}" />
+      </DockPanel>
      </DockPanel>
      <UniformGrid x:Name="CaptureAccountPanel" Columns="2" Margin="-4,0" />
      <TextBlock x:Name="CaptureAccountsEmpty" Text="没有可配置的账号" Style="{StaticResource Caption}"

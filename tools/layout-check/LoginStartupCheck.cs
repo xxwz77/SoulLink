@@ -3,6 +3,8 @@ using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using SoulLink;
@@ -20,6 +22,12 @@ internal static class LoginStartupCheck
         Require(LoginStartup.Create([], true, 15) == null &&
             LoginStartup.Create(["--autostart"], false, 15) == null &&
             LoginStartup.Create(["--page=autostart"], true, 15) == null);
+        static bool Paused(bool deployment, string[] args, string identity = "SoulLink", string exe = "SoulLink.exe") =>
+            StartupRdpQueue.ForLaunch(0, deployment, identity, exe, args).PausedForDevUpdate;
+        Require(Paused(true, []) && !Paused(false, []) && !Paused(true, ["--AUTOSTART"]) &&
+            !Paused(true, ["--autostart-resume"]) && !Paused(true, [], "SoulLink-Stable") &&
+            !Paused(true, [], exe: "SoulLink-Stable.exe") && !new StartupRdpQueue(0).PausedForDevUpdate);
+        Console.WriteLine("PASS DEV update pauses startup RDP only for the marked desktop launch");
         var queue = new StartupRdpQueue(1);
         var watch = Stopwatch.StartNew();
         await Task.WhenAll(queue.WaitForTurnAsync(default), queue.WaitForTurnAsync(default));
@@ -67,6 +75,51 @@ internal static class LoginStartupCheck
         var exit = LoginStartup.Create(["--autostart"], true, 15)!;
         Require(!await exit.PrepareAsync(Install, Updates, Log, new CancellationToken(true)) && desktop == 1);
         Console.WriteLine("PASS opt-in, one restart, module order, timeout, offline fallback and cancellation");
+
+        // Use the real login driver with synthetic network responses, never the live update service.
+        Require(LoginStartup.Transient(new HttpRequestException(HttpRequestError.ConnectionError)) &&
+            LoginStartup.Transient(new HttpRequestException("unavailable", null, HttpStatusCode.ServiceUnavailable)) &&
+            LoginStartup.Transient(new TaskCanceledException()) &&
+            !LoginStartup.Transient(new HttpRequestException("denied", null, HttpStatusCode.Forbidden)) &&
+            !LoginStartup.Transient(new HttpRequestException(HttpRequestError.SecureConnectionError)) &&
+            !LoginStartup.Transient(new InvalidDataException()) && !LoginStartup.Transient(new UnauthorizedAccessException()));
+        Require(!LoginStartup.RecheckCandidate(true, false, true) &&
+            LoginStartup.RecheckCandidate(true, false, false) &&
+            LoginStartup.RecheckCandidate(false, true, true) &&
+            !LoginStartup.RecheckCandidate(true, true, false));
+        Console.WriteLine("PASS channel change keeps eligible stable update, changed source and ineligible preview recheck");
+        int tries = 0, retries = 0, resumedModules = 0;
+        var recovery = LoginStartup.Create(["--autostart"], true, 60)!;
+        Require(!await recovery.PrepareAsync((progress, token) =>
+        {
+            if (++tries == 1) throw new HttpRequestException(HttpRequestError.NameResolutionError);
+            if (tries == 2) throw new LoginStartup.CandidateChangedException();
+            progress.Report(.6);
+            return Task.FromResult(true);
+        }, _ => { resumedModules++; return Task.CompletedTask; },
+            (stage, _) => { if (stage == "desktop-retry") retries++; }, default).WaitAsync(TimeSpan.FromSeconds(9)));
+        Require(tries == 3 && retries == 2 && resumedModules == 0);
+        Console.WriteLine("PASS offline on login, channel change, then one installer and no early module launch");
+        int invalidTries = 0;
+        Require(await recovery.PrepareAsync((_, _) => { ++invalidTries; throw new InvalidDataException(); },
+            _ => Task.CompletedTask, (_, _) => { }, default) && invalidTries == 1);
+        Console.WriteLine("PASS integrity failures never retry");
+        using var cancelRetry = new CancellationTokenSource();
+        int cancelledTries = 0;
+        Require(!await recovery.PrepareAsync((_, _) => { cancelledTries++; throw new TimeoutException(); },
+            _ => throw new Exception("Modules after exit"), (stage, _) => { if (stage == "desktop-retry") cancelRetry.Cancel(); },
+            cancelRetry.Token) && cancelledTries == 1);
+        Console.WriteLine("PASS exit interrupts login backoff");
+        int repeated = 0;
+        var bounded = LoginStartup.Create(["--autostart"], true, 3)!;
+        Require(await bounded.PrepareAsync((progress, _) =>
+        {
+            ++repeated;
+            progress.Report(.1);
+            throw new HttpRequestException(HttpRequestError.ResponseEnded);
+        }, _ => Task.CompletedTask, (_, _) => { }, default).WaitAsync(TimeSpan.FromSeconds(5)));
+        Require(repeated is >= 2 and <= 3 && !bounded.Waiting);
+        Console.WriteLine("PASS repeated download prefix cannot extend login deadline indefinitely");
 
         string app = Directory.CreateDirectory(Path.Combine(root, "installed")).FullName;
         string exe = Path.Combine(app, "SoulLink.exe"), helper = Path.Combine(app, "component.dll");

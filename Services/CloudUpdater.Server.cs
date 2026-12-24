@@ -82,10 +82,28 @@ public static partial class CloudUpdater
         }
     }
 
-    private static async Task<Manifest?> FetchServerReleaseAsync(Uri endpoint, bool experimental, CancellationToken ct)
+    // The caller's login deadline also cancels the HTTP body read. Interactive checks retain
+    // their short timeout. An unavailable configured feed must surface to the login retry loop.
+    internal static async Task<Manifest?> FetchLoginReleaseAsync(Uri? endpoint, bool experimental, CancellationToken ct)
+    {
+        if (endpoint == null) return await FetchLatestReleaseAsync(null, experimental, ct).ConfigureAwait(false);
+        var stable = await FetchServerReleaseAsync(endpoint, false, ct, login: true).ConfigureAwait(false);
+        if (!experimental) return SelectLatest(stable, null, false);
+        Manifest? preview;
+        try { preview = await FetchServerReleaseAsync(endpoint, true, ct).ConfigureAwait(false); }
+        catch (Exception error) when (!ct.IsCancellationRequested &&
+            (error is HttpRequestException { StatusCode: HttpStatusCode.NotFound } or InvalidDataException ||
+             (stable != null && IsNewer(stable) && LoginStartup.Transient(error))))
+        {
+            preview = null;
+        }
+        return SelectLatest(stable, preview, true);
+    }
+
+    private static async Task<Manifest?> FetchServerReleaseAsync(Uri endpoint, bool experimental, CancellationToken ct, bool login = false)
     {
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
-        timeout.CancelAfter(TimeSpan.FromSeconds(12));
+        if (!login) timeout.CancelAfter(TimeSpan.FromSeconds(12));
         using var request = new HttpRequestMessage(HttpMethod.Get, new Uri(endpoint, ServerFeedPath(experimental) + "/update.json"));
         request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
         using var response = await UpdateServer.SendAsync(request,

@@ -51,11 +51,15 @@ namespace SoulLink.Views
                 try
                 {
                     foreach (var pair in provider.LobbyTabs.Take(12))
-                        if (!string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value))
+                        if (!string.IsNullOrWhiteSpace(pair.Key) && !string.IsNullOrWhiteSpace(pair.Value) &&
+                            DesktopPlugins.Successor(provider.Id, pair.Key) == null)
                             entries.Add(new(provider.Id, pair.Key, pair.Value));
                 }
                 catch (Exception ex) { App.AppendErrorLog("LobbyPage.Tabs", ex); }
             }
+            if (_selectedEntry is { } previous && !entries.Contains(previous) &&
+                DesktopPlugins.Successor(previous.Module, previous.Key) is { } successor)
+                _selectedEntry = entries.FirstOrDefault(e => e.Module == successor.Id && e.Key == previous.Key);
             foreach (var old in _extraTabs.Keys.Except(entries).ToArray())
             {
                 var button = _extraTabs[old];
@@ -167,6 +171,14 @@ namespace SoulLink.Views
                     FontSize = 11.5, TextWrapping = TextWrapping.Wrap,
                     Foreground = UiBrush.Get("TextMuted")
                 });
+        }
+
+        private static Image EmptyArt(string name, double height)
+        {
+            var image = new Image { Height = height, Width = height * 1.18 };
+            image.SetResourceReference(StyleProperty, "MoonEmptyArt");
+            image.SetResourceReference(Image.SourceProperty, "MoonArt." + name);
+            return image;
         }
 
         /// <summary>
@@ -385,7 +397,9 @@ namespace SoulLink.Views
             catch (Exception ex)
             {
                 DetachCoopLobby();
-                CoopWaitRoomView.Content = CreateMojanStatus("无法打开 SoulLink-联机狗粮模块。");
+                CoopWaitRoomView.Content = CreateMojanStatus(ex.GetBaseException() is TypeLoadException or MissingMemberException
+                    ? "联机模块与当前主程序接口不兼容。请检查主程序和模块更新后重试。"
+                    : "无法打开 SoulLink-联机狗粮模块。");
                 App.AppendErrorLog("LobbyPage.ActivateCoopDogfood", ex);
             }
         }
@@ -686,9 +700,9 @@ namespace SoulLink.Views
             SubText.ToolTip = null;
             if (list.Count == 0)
             {
-                RoomList.Children.Add(new Border
+                RoomList.Children.Add(EmptyArt("girl0", 114));
+                var emptyNotice = new Border
                 {
-                    Padding = new Thickness(0, 40, 0, 0),
                     Child = new TextBlock
                     {
                         Text = "还没有房间。\n\n"
@@ -701,7 +715,9 @@ namespace SoulLink.Views
                         TextAlignment = TextAlignment.Center,
                         LineHeight = 22
                     }
-                });
+                };
+                emptyNotice.SetResourceReference(Border.PaddingProperty, "MoonEmptyPadding");
+                RoomList.Children.Add(emptyNotice);
 
                 // 列表变空时，右侧详情也要跟着更新（房间可能被删了）
                 RefreshDetailFromList();
@@ -861,7 +877,10 @@ namespace SoulLink.Views
         {
             _selected = null;
             DetailPanel.Children.Clear();
-            DetailPanel.Children.Add(LabelText("选择房间查看详情。", "TextSecondary", 14));
+            DetailPanel.Children.Add(EmptyArt("girl3", 164));
+            var notice = LabelText("选择房间查看详情。", "TextSecondary", 14);
+            notice.SetResourceReference(FrameworkElement.HorizontalAlignmentProperty, "MoonNoticeAlignment");
+            DetailPanel.Children.Add(notice);
             DetailStatus.Text = "";
             ActionPanel.Visibility = Visibility.Collapsed;
         }

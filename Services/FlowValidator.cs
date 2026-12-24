@@ -78,6 +78,9 @@ namespace SoulLink.Services
                     !FlowNodeCatalog.ValidModuleActionId(binding.ModuleId) ||
                     !FlowNodeCatalog.ValidModuleActionId(binding.ActionId)))
                     Error(n, "桌面模块动作绑定无效，请从动作列表重新添加。");
+                if (n.ModuleAction != null && n.Params.ContainsKey(FlowNodeCatalog.ModuleChoiceKey) &&
+                    !FlowNodeCatalog.ValidModuleActionId(n.Get(FlowNodeCatalog.ModuleChoiceKey)))
+                    Error(n, "请先为「" + n.Title + "」选择要运行的项目。");
                 foreach (var p in def.Params)
                 {
                     if (p.Kind == FlowParamKind.NotificationChannels)

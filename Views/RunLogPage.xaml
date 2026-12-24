@@ -76,6 +76,7 @@
                         </StackPanel>
                     </Border>
                     <StackPanel Orientation="Horizontal">
+                        <Image Style="{StaticResource MoonSectionIcon}" Width="23" Height="23" Source="{DynamicResource MoonArt.book}" />
                         <TextBlock x:Name="Heading" Text="日志事件" FontSize="16" FontWeight="SemiBold" VerticalAlignment="Center" />
                         <Border Background="{DynamicResource DesktopRow}" CornerRadius="6" Padding="8,2" Margin="9,0" VerticalAlignment="Center">
                             <TextBlock x:Name="Count" FontSize="12" Foreground="{DynamicResource TextSecondary}" />

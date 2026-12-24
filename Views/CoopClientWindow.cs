@@ -75,7 +75,7 @@ internal sealed class CoopClientWindow : Window
     private bool _closingForExit;
     private bool _exitReady;
 
-    internal const string BuildVersion = "1.6.0";
+    internal const string BuildVersion = "1.7.0";
 
     internal CoopClientWindow(CoopClientWindowSettings settings, bool showOnLoginFailure)
     {

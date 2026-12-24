@@ -24,7 +24,10 @@
                         <ColumnDefinition Width="Auto" />
                     </Grid.ColumnDefinitions>
                     <StackPanel>
-                        <TextBlock Text="在线会话" Style="{StaticResource Title}" />
+                        <DockPanel>
+                            <Image Style="{StaticResource MoonSectionIcon}" Width="29" Height="29" Source="{DynamicResource MoonArt.home}" />
+                            <TextBlock Text="在线会话" Style="{StaticResource Title}" />
+                        </DockPanel>
                         <TextBlock x:Name="CountText" Text="正在读取 query user…" Style="{StaticResource Caption}"
                                    TextWrapping="Wrap" Margin="0,3,0,0" />
                     </StackPanel>

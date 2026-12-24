@@ -19,7 +19,8 @@ public sealed class MoreToolsPage : UserControl
         var body = new StackPanel();
         var heading = new TextBlock { Text = "更多工具", VerticalAlignment = VerticalAlignment.Center };
         heading.SetResourceReference(StyleProperty, "PageHeading");
-        body.Children.Add(new Grid { Height = 76, Children = { heading } });
+        heading.SetResourceReference(MarginProperty, "MoonHeaderInset");
+        body.Children.Add(new Grid { Height = 76, Children = { new Theme.MoonPageArt { Scene = 2, Portrait = "girl2", Margin = new Thickness(0, 5, 0, 9) }, heading } });
         body.Children.Add(_tiles);
         _tiles.SizeChanged += (_, _) => _tiles.Columns = Math.Clamp((int)(_tiles.ActualWidth / 278), 1, 4);
         var links = new StackPanel();

@@ -22,7 +22,7 @@ public partial class MainWindow
         {
             bool ready = await login.PrepareAsync(InstallAsync, DesktopPlugins.UpdateSelectedAtStartupAsync,
                 (stage, error) => ApplicationLog.Write("app",
-                    $"startup_update stage={stage} result=skipped error={error.GetType().Name}"), lifetime.Token);
+                    $"startup_update stage={stage} result={(stage == "desktop-retry" ? "retry" : "skipped")} error={error.GetType().Name}"), lifetime.Token);
             if (ready && !lifetime.IsCancellationRequested && !Dispatcher.HasShutdownStarted)
                 ConsoleView.QueueNativeStartupFromMainWindow();
         }
@@ -33,30 +33,58 @@ public partial class MainWindow
             Closed -= CloseStartup;
         }
 
-        bool Unattended() => !interrupted && !lifetime.IsCancellationRequested &&
-            App.Config.Settings.CheckUpdatesBeforeAutoConnect && _updateWindow == null &&
-            !ConsoleView.HasOpenOrConnectingRdp;
+        string? BlockReason() =>
+            interrupted ? "user_interaction" :
+            lifetime.IsCancellationRequested ? "exiting" :
+            !App.Config.Settings.CheckUpdatesBeforeAutoConnect ? "disabled" :
+            _updateWindow != null ? "manual_update" :
+            ConsoleView.HasOpenOrConnectingRdp ? "rdp_active" : null;
+
+        static bool Skip(string reason)
+        {
+            ApplicationLog.Write("app", $"startup_update stage=desktop result=skipped reason={reason}");
+            return false;
+        }
 
         async Task<bool> InstallAsync(IProgress<double> progress, CancellationToken token)
         {
-            if (CloudUpdater.IsDevelopmentBuild || !Unattended()) return false;
+            if (CloudUpdater.IsDevelopmentBuild) return Skip("dev");
+            if (BlockReason() is { } blocked) return Skip(blocked);
             var endpoint = CloudUpdater.ConfiguredUpdateEndpoint;
             var experimental = CloudUpdater.IncludesExperimentalUpdates;
-            bool Current() => !token.IsCancellationRequested && Unattended() &&
-                endpoint == CloudUpdater.ConfiguredUpdateEndpoint && experimental == CloudUpdater.IncludesExperimentalUpdates;
-            var release = await CheckUpdateAsync().WaitAsync(token);
-            if (release == null || !Current() || !CloudUpdater.CanInstall(release)) return false;
+            ApplicationLog.Write("app", $"startup_update stage=manifest result=checking configured={endpoint != null} experimental={experimental}");
+            var release = await CloudUpdater.FetchLoginReleaseAsync(endpoint, experimental, token);
+            token.ThrowIfCancellationRequested();
+            bool NeedsRecheck() => LoginStartup.RecheckCandidate(endpoint == CloudUpdater.ConfiguredUpdateEndpoint,
+                experimental == CloudUpdater.IncludesExperimentalUpdates,
+                release is { IsExperimental: false } && CloudUpdater.IsNewer(release));
+
+            if (NeedsRecheck()) throw new LoginStartup.CandidateChangedException();
+            ShowCheckedRelease(release);
+            if (BlockReason() is { } reason) return Skip(reason);
+            if (release == null) return Skip("no_release");
+            if (!CloudUpdater.CanInstall(release)) return Skip("no_eligible_upgrade");
             string? package = null;
             try
             {
-                package = await CloudUpdater.DownloadAsync(release, progress, token);
-                if (!Current() || Application.Current is not App app) return false;
-                if (CloudUpdater.StartInstaller(package, release, loginUpdate: true) != null)
+                ApplicationLog.Write("app", $"startup_update stage=download result=starting version={release.Version}");
+                try { package = await CloudUpdater.DownloadAsync(release, progress, token); }
+                catch (InvalidOperationException) when (NeedsRecheck())
                 {
-                    ApplicationLog.Write("app", "startup_update stage=installer result=skipped");
+                    throw new LoginStartup.CandidateChangedException();
+                }
+                token.ThrowIfCancellationRequested();
+                if (BlockReason() is { } changed) return Skip(changed);
+                if (NeedsRecheck()) throw new LoginStartup.CandidateChangedException();
+                if (Application.Current is not App app) return Skip("exiting");
+                if (CloudUpdater.StartInstaller(package, release, loginUpdate: true) is { } failure)
+                {
+                    // StartInstaller returns fixed, user-facing reasons, never paths or endpoint details.
+                    ApplicationLog.Write("app", $"startup_update stage=installer result=skipped reason={failure}");
                     return false;
                 }
                 package = null;
+                ApplicationLog.Write("app", $"startup_update stage=installer result=started version={release.Version}");
                 app.ExitApp();
                 return true;
             }

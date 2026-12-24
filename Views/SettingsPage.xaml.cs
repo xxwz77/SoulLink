@@ -856,7 +856,7 @@ namespace SoulLink.Views
             {
                 0 => "分层动态 · 各层画面独立运动",
                 1 => "轻量动态 · 减少动画和刷新次数",
-                _ => "静态 · 关闭主题动画"
+                _ => "静态背景 · 点击粒子单独设置"
             };
         }
 
@@ -1266,13 +1266,19 @@ namespace SoulLink.Views
                     return;
                 }
 
+                ++_autoStartRead;
                 StartupUpdateStatus.Text = "正在核对登录计划任务…";
                 var marker = await AutoStart.EnsureLoginTaskMarkerAsync(Environment.ProcessPath ?? "");
                 if (!ReferenceEquals(config, App.Config)) return;
+                ++_autoStartRead;
+                ShowAutoStart(marker);
                 StartupUpdateStatus.Text = marker switch
                 {
-                    AutoStart.MarkerStatus.Current or AutoStart.MarkerStatus.Updated => "已保存。下次开机自启时生效。",
-                    AutoStart.MarkerStatus.Disabled => "已保存。启用开机自启后生效。",
+                    AutoStart.MarkerStatus.Current when CloudUpdater.IsDevelopmentBuild =>
+                        "已保存。DEV 主程序由开发构建更新，登录时仅检查已选模块。",
+                    AutoStart.MarkerStatus.Current => "已保存并核实登录任务。下次主用户登录时将优先检查更新。",
+                    AutoStart.MarkerStatus.NeedsMarker => "已保存，但登录任务仍缺少自启标记。请重新保存自启设置。",
+                    AutoStart.MarkerStatus.Disabled => "已保存。计划任务未开启，启用开机自启后才能在登录时检查更新。",
                     AutoStart.MarkerStatus.WrongUser => "已保存。旧任务未绑定主用户，请在上方改为主用户启动。",
                     _ => "已保存。未能核实现有登录任务，请重新检查开机自启。",
                 };
@@ -1304,12 +1310,15 @@ namespace SoulLink.Views
 
         private void ShowAutoStart(AutoStart.MarkerStatus status)
         {
+            if (_shownAutoStart != status) StartupUpdateStatus.Text = "";
             _shownAutoStart = status;
             (AutoStartButtonText.Text, AutoStartStatus.Text) = status switch
             {
                 AutoStart.MarkerStatus.Disabled => ("启用开机自启", "计划任务未开启，登录时不会自动启动。"),
                 AutoStart.MarkerStatus.WrongUser => ("改为主用户启动", "旧任务的登录触发者或运行账户与主用户不符，请更新为主用户。"),
-                AutoStart.MarkerStatus.Current or AutoStart.MarkerStatus.Updated =>
+                AutoStart.MarkerStatus.NeedsMarker =>
+                    ("关闭开机自启", "旧任务可启动程序，但缺少登录标记。勾选下方选项并保存自启设置可修复。"),
+                AutoStart.MarkerStatus.Current =>
                     ("关闭开机自启", "计划任务已开启，主用户登录时启动。"),
                 _ => ("重新检查", "未能核实登录计划任务，请检查任务计划程序及当前权限。")
             };

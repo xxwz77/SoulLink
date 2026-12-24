@@ -31,7 +31,7 @@ namespace SoulLink.Services
         private const int TaskNotFound = unchecked((int)0x80070002);
         private static readonly XNamespace TaskNamespace = "http://schemas.microsoft.com/windows/2004/02/mit/task";
 
-        internal enum MarkerStatus { Disabled, Current, Updated, WrongUser, Unverified }
+        internal enum MarkerStatus { Disabled, Current, NeedsMarker, WrongUser, Unverified }
 
         /// <summary>任务名按身份区分，两个版本各自独立。</summary>
         public static string TaskName => AppIdentity.Name + "AutoStart";
@@ -126,7 +126,7 @@ namespace SoulLink.Services
 
         private static Task<MarkerStatus> CheckLoginTaskAsync(string exePath, bool applyMarker) => Task.Run(() =>
         {
-            object? scheduler = null, folder = null, task = null, updated = null;
+            object? scheduler = null, folder = null, task = null, updated = null, readback = null;
             try
             {
                 var type = Type.GetTypeFromProgID("Schedule.Service");
@@ -142,17 +142,25 @@ namespace SoulLink.Services
 
                 string xml = existing.Xml;
                 var (status, replacement, account) = UpgradeLoginTaskXml(xml, exePath);
-                if (status != MarkerStatus.Updated || !applyMarker) return status;
+                if (status != MarkerStatus.NeedsMarker || !applyMarker) return status;
                 if (!(bool)existing.Enabled || !string.Equals(xml, (string)existing.Xml, StringComparison.Ordinal))
                     return MarkerStatus.Unverified;
                 // Update only the existing task, preserving its principal and access control.
                 updated = root.RegisterTask(TaskName, replacement, TaskUpdate | TaskDontAddPrincipalAce | TaskIgnoreRegistrationTriggers,
                     account, null, InteractiveToken, null);
-                return updated != null ? MarkerStatus.Updated : MarkerStatus.Unverified;
+                if (updated == null) return MarkerStatus.Unverified;
+
+                // Registration only confirms submission. Verify what the scheduler actually retained.
+                try { readback = root.GetTask(TaskName); }
+                catch (Exception error) when (error.HResult == TaskNotFound) { return MarkerStatus.Disabled; }
+                dynamic persisted = readback!;
+                if (!(bool)persisted.Enabled) return MarkerStatus.Disabled;
+                return UpgradeLoginTaskXml((string)persisted.Xml, exePath).Status;
             }
             catch (Exception) { return MarkerStatus.Unverified; }
             finally
             {
+                ReleaseCom(readback);
                 ReleaseCom(updated);
                 ReleaseCom(task);
                 ReleaseCom(folder);
@@ -192,12 +200,13 @@ namespace SoulLink.Services
 
             var arguments = exec.Element(ns + "Arguments");
             string current = arguments?.Value ?? "";
-            if (HasStartupArgument(current)) return (MarkerStatus.Current, null, null);
+            var marker = InspectStartupArguments(current);
+            if (marker != MarkerStatus.NeedsMarker) return (marker, null, null);
             string replacement = current.Length == 0 ? StartupArgument : current + " " + StartupArgument;
-            if (!HasStartupArgument(replacement)) return (MarkerStatus.Unverified, null, null);
+            if (InspectStartupArguments(replacement) != MarkerStatus.Current) return (MarkerStatus.Unverified, null, null);
             if (arguments == null) exec.Element(ns + "Command")!.AddAfterSelf(new XElement(ns + "Arguments", replacement));
             else arguments.Value = replacement;
-            return (MarkerStatus.Updated, document.ToString(SaveOptions.DisableFormatting), account);
+            return (MarkerStatus.NeedsMarker, document.ToString(SaveOptions.DisableFormatting), account);
         }
 
         private static bool Enabled(XElement? element) => element?.Value.Trim() is null or "true" or "1";
@@ -210,16 +219,22 @@ namespace SoulLink.Services
                 string.Equals(Path.GetFullPath(path), Path.GetFullPath(exePath), StringComparison.OrdinalIgnoreCase);
         }
 
-        private static bool HasStartupArgument(string arguments)
+        private static MarkerStatus InspectStartupArguments(string arguments)
         {
             IntPtr argv = CommandLineToArgvW("SoulLink.exe " + arguments, out int count);
-            if (argv == IntPtr.Zero) return false;
+            if (argv == IntPtr.Zero) return MarkerStatus.Unverified;
             try
             {
+                bool marked = false;
                 for (int i = 1; i < count; i++)
-                    if (string.Equals(Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)), StartupArgument,
-                        StringComparison.OrdinalIgnoreCase)) return true;
-                return false;
+                {
+                    string arg = Marshal.PtrToStringUni(Marshal.ReadIntPtr(argv, i * IntPtr.Size)) ?? "";
+                    if (string.Equals(arg, StartupArgument, StringComparison.OrdinalIgnoreCase)) marked = true;
+                    // A permanent resume flag would skip the desktop update on every login.
+                    if (string.Equals(arg, "--autostart-resume", StringComparison.OrdinalIgnoreCase))
+                        return MarkerStatus.Unverified;
+                }
+                return marked ? MarkerStatus.Current : MarkerStatus.NeedsMarker;
             }
             finally { _ = LocalFree(argv); }
         }

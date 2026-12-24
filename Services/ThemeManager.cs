@@ -15,10 +15,16 @@ namespace SoulLink.Services
         public static bool IsDark { get; private set; } = true;
         internal static DesktopPalette Palette { get; private set; } = DesktopPalette.DarkThemes[0];
         internal static event Action? AppearanceChanged;
-        internal static bool AnimationsDisabled =>
+        // The performance tier controls scene animation. Pointer feedback has its own opt-in.
+        private static bool MotionSuppressed =>
             App.Config?.Settings.DesktopLightweight == true ||
-            App.Config?.Settings.EffectTier >= Models.AppSettings.EffectTierLevel.Low ||
             Environment.GetEnvironmentVariable("SOULLINK_NOANIM") == "1" || !SystemParameters.ClientAreaAnimation;
+
+        internal static bool ClickParticlesEnabled =>
+            App.Config?.Settings.DesktopClickParticles == true && !MotionSuppressed;
+
+        internal static bool AnimationsDisabled => MotionSuppressed ||
+            App.Config?.Settings.EffectTier >= Models.AppSettings.EffectTierLevel.Low;
 
         /// <summary>档位切换后让所有背景元素重新计算动画开关（无需重启程序）。</summary>
         public static void RefreshEffects()
@@ -239,6 +245,7 @@ namespace SoulLink.Services
             DesktopDecoration.Apply(styles, palette, settings?.DesktopCompact == true,
                 settings?.DesktopLightweight == true || (cards ?? settings?.DesktopThemeCards) == false);
             MoonArt.Apply(styles, palette, (cards ?? settings?.DesktopThemeCards) != false);
+            MoonDialogArt.Apply(styles, palette);
             if (Application.Current?.MainWindow is SoulLink.Views.MainWindow mainWindow)
             {
                 mainWindow.ApplyMainPageCardTheme();
@@ -254,6 +261,7 @@ namespace SoulLink.Services
         {
             if (DependencyPropertyHelper.GetValueSource(window, Window.BackgroundProperty).BaseValueSource == BaseValueSource.Default)
                 window.SetResourceReference(Window.BackgroundProperty, "WindowBackground");
+            MoonDialogArt.Attach(window);
         }
 
         public static bool SystemUsesLightTheme()

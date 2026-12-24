@@ -38,7 +38,10 @@
                                                FontSize="12" VerticalAlignment="Center" />
                                 </StackPanel>
                             </Button>
-                            <TextBlock Text="更新源" VerticalAlignment="Center" />
+                            <DockPanel>
+                                <Image Style="{StaticResource MoonSectionIcon}" Width="29" Height="29" Source="{DynamicResource MoonArt.compass}" />
+                                <TextBlock Text="更新源" VerticalAlignment="Center" />
+                            </DockPanel>
                         </DockPanel>
                     </Border>
                     <StackPanel Margin="18,15">
@@ -132,8 +135,10 @@
                                 <ColumnDefinition Width="Auto" />
                             </Grid.ColumnDefinitions>
 
-                            <TextBlock Grid.Column="0" Text="选择要更新的账号"
-                                       VerticalAlignment="Center" />
+                            <DockPanel>
+                                <Image Style="{StaticResource MoonSectionIcon}" Width="29" Height="29" Source="{DynamicResource MoonArt.home}" />
+                                <TextBlock Text="选择要更新的账号" VerticalAlignment="Center" />
+                            </DockPanel>
 
                             <StackPanel Grid.Column="1" Orientation="Horizontal">
                                 <Button Style="{StaticResource DesktopLink}" Padding="10,5"
@@ -204,7 +209,10 @@
                                     <TextBlock Text="停止" FontSize="11.5" />
                                 </Button>
                             </StackPanel>
-                            <TextBlock Text="更新进度" VerticalAlignment="Center" />
+                            <DockPanel>
+                                <Image Style="{StaticResource MoonSectionIcon}" Width="29" Height="29" Source="{DynamicResource MoonArt.calendar}" />
+                                <TextBlock Text="更新进度" VerticalAlignment="Center" />
+                            </DockPanel>
                         </DockPanel>
                     </Border>
                     <StackPanel Margin="18,14">

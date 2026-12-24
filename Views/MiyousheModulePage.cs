@@ -39,8 +39,9 @@ public sealed class MiyousheModulePage : UserControl
             FontWeight = FontWeights.SemiBold,
             Margin = new Thickness(0, 0, 0, 12)
         };
-        DockPanel.SetDock(heading, Dock.Top);
-        root.Children.Add(heading);
+        var banner = Theme.MoonPageArt.Heading(heading, 3, "pendant");
+        DockPanel.SetDock(banner, Dock.Top);
+        root.Children.Add(banner);
         _domestic = AddTab(ModuleTabs[0].Label, ModuleTabs[0].Region);
         _overseas = AddTab(ModuleTabs[1].Label, ModuleTabs[1].Region);
         DockPanel.SetDock(_tabs, Dock.Top);

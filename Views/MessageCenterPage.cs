@@ -69,7 +69,7 @@ public sealed class MessageCenterPage : UserControl
         header.Children.Add(back);
         DockPanel.SetDock(_changelog, Dock.Right);
         header.Children.Add(_changelog);
-        header.Children.Add(heading);
+        header.Children.Add(Theme.MoonPageArt.Heading(heading, 1, "book"));
         DockPanel.SetDock(header, Dock.Top);
         layout.Children.Add(header);
         layout.Children.Add(_tabs);

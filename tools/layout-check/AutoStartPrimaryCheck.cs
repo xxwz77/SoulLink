@@ -28,8 +28,26 @@ User(legacy, "LogonTrigger").Value = primary.Name;
 Check(AutoStart.UpgradeLoginTaskXml(legacy.ToString(), exe).Status == Status.Current, "Qualified primary name");
 Element(legacy, "Arguments").Remove();
 var upgrade = AutoStart.UpgradeLoginTaskXml(legacy.ToString(), exe);
-Check(upgrade.Status == Status.Updated && upgrade.Account == primary.User.Value &&
+Check(upgrade.Status == Status.NeedsMarker && upgrade.Account == primary.User.Value &&
     AutoStart.UpgradeLoginTaskXml(upgrade.Xml!, exe).Status == Status.Current, "Legacy marker kept the primary identity");
+Check(AutoStart.UpgradeLoginTaskXml(legacy.ToString(), exe).Status == Status.NeedsMarker,
+    "Read-only inspection and unchanged readback still require a marker");
+var withOptions = XDocument.Parse(original);
+Element(withOptions, "Arguments").Value = "--quiet --page=console";
+var repaired = AutoStart.UpgradeLoginTaskXml(withOptions.ToString(), exe);
+Check(repaired.Status == Status.NeedsMarker &&
+    Element(XDocument.Parse(repaired.Xml!), "Arguments").Value == "--quiet --page=console --autostart" &&
+    AutoStart.UpgradeLoginTaskXml(repaired.Xml!, exe).Status == Status.Current, "Repair preserves existing options");
+foreach (string arguments in new[] { "--autostart-resume", "--AUTOSTART --autostart-resume" })
+{
+    Element(withOptions, "Arguments").Value = arguments;
+    Check(AutoStart.UpgradeLoginTaskXml(withOptions.ToString(), exe) == (Status.Unverified, null, null),
+        "Resume cannot be treated as a login check");
+}
+var disabled = XDocument.Parse(upgrade.Xml!);
+Element(disabled, "LogonTrigger").Element(ns + "Enabled")!.Value = "false";
+Check(AutoStart.UpgradeLoginTaskXml(disabled.ToString(), exe) == (Status.Disabled, null, null),
+    "Disabled trigger on readback must not report success");
 foreach (var node in new[] { "LogonTrigger", "Principal", "both" })
 foreach (bool hasMarker in new[] { true, false })
 {

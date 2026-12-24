@@ -576,6 +576,7 @@ namespace SoulLink.Views
                 Padding = new Thickness(14, 12, 14, 12),
                 Margin = new Thickness(0, 0, 0, 8)
             };
+            card.SetResourceReference(Theme.MoonFrame.EnabledProperty, "MoonFrameEnabled");
             card.SetResourceReference(Border.BackgroundProperty, "DesktopPanel");
             card.SetResourceReference(Border.BorderBrushProperty, "DesktopGlassEdge");
             card.SetResourceReference(Border.CornerRadiusProperty, "DesktopCardRadius");

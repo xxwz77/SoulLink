@@ -1,6 +1,7 @@
 <UserControl x:Class="SoulLink.Views.DataCenterPage"
              xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:moon="clr-namespace:SoulLink.Theme"
              FontFamily="{StaticResource UiFont}">
 
     <UserControl.Resources>
@@ -49,7 +50,13 @@
                 <Button Content="全部账号" Style="{StaticResource DesktopButton}" VerticalAlignment="Center"
                         Margin="10,0" Click="ShowAllAccounts_Click" />
             </StackPanel>
-            <TextBlock Text="数据中心" Style="{StaticResource PageHeading}" FontSize="26" VerticalAlignment="Center" />
+            <Grid>
+                <moon:MoonPageArt Scene="0" Portrait="girl0" Margin="0,0,10,0" />
+                <DockPanel Margin="{DynamicResource MoonHeaderInset}">
+                    <Image Style="{StaticResource MoonSectionIcon}" Width="34" Height="34" Source="{DynamicResource MoonArt.book}" />
+                    <TextBlock Text="数据中心" Style="{StaticResource PageHeading}" FontSize="26" VerticalAlignment="Center" />
+                </DockPanel>
+            </Grid>
         </DockPanel>
 
         <DockPanel Grid.Row="1" Grid.RowSpan="2" VerticalAlignment="Top" Height="38" Panel.ZIndex="1"
@@ -335,6 +342,7 @@
                                     <TextBlock x:Name="AnalysisPickKindCount" DockPanel.Dock="Right" Text="—"
                                                FontSize="12" FontWeight="SemiBold" VerticalAlignment="Center"
                                                Foreground="{DynamicResource TextSecondary}" />
+                                    <Image Style="{StaticResource MoonSectionIcon}" Width="21" Height="21" Source="{DynamicResource MoonArt.mora2}" />
                                     <TextBlock Text="拾取明细" FontSize="15" FontWeight="Bold" VerticalAlignment="Center"
                                                Foreground="{DynamicResource TextPrimary}" />
                                 </DockPanel>
@@ -515,6 +523,7 @@
                         <Border Style="{StaticResource DesktopCard}" Padding="12">
                             <DockPanel>
                                 <DockPanel DockPanel.Dock="Top" Margin="2,0,2,9">
+                                    <Image Style="{StaticResource MoonSectionIcon}" Width="21" Height="21" Source="{DynamicResource MoonArt.mora5}" />
                                     <TextBlock Text="历史拾取" Style="{StaticResource CollectionTitle}" DockPanel.Dock="Left" />
                                     <TextBlock x:Name="CollectionTotals" Style="{StaticResource CollectionNote}" HorizontalAlignment="Right" />
                                 </DockPanel>
@@ -544,14 +553,20 @@
                                             </DataTemplate>
                                         </ListView.ItemTemplate>
                                     </ListView>
-                                    <TextBlock x:Name="EmptyCollectionPicks" Text="暂无匹配的拾取记录" HorizontalAlignment="Center"
-                                               Visibility="Collapsed" Style="{StaticResource CollectionNote}" />
+                                    <StackPanel VerticalAlignment="Center" IsHitTestVisible="False">
+                                        <Grid Visibility="{Binding Visibility, ElementName=EmptyCollectionPicks}">
+                                            <Image Style="{StaticResource MoonEmptyArt}" Source="{DynamicResource MoonArt.girl2}" Width="100" Height="88"/>
+                                        </Grid>
+                                        <TextBlock x:Name="EmptyCollectionPicks" Text="暂无匹配的拾取记录" HorizontalAlignment="Center"
+                                                   Visibility="Collapsed" Style="{StaticResource CollectionNote}" />
+                                    </StackPanel>
                                 </Grid>
                             </DockPanel>
                         </Border>
                         <Border Grid.Column="2" Style="{StaticResource DesktopCard}" Padding="12">
                             <DockPanel>
                                 <DockPanel DockPanel.Dock="Top" Margin="2,0,2,9">
+                                    <Image Style="{StaticResource MoonSectionIcon}" Width="21" Height="21" Source="{DynamicResource MoonArt.compass}" />
                                     <TextBlock Text="路线记录" Style="{StaticResource CollectionTitle}" />
                                     <TextBlock x:Name="CollectionCounts" Style="{StaticResource CollectionNote}" Margin="10,0,0,0" />
                                     <TextBlock Text="单击展开或收起" Style="{StaticResource CollectionNote}" HorizontalAlignment="Right" />
@@ -658,8 +673,13 @@
                                             </DataTemplate>
                                         </ListView.ItemTemplate>
                                     </ListView>
-                                    <TextBlock x:Name="EmptyCollectionRoutes" Text="暂无匹配的路线" HorizontalAlignment="Center"
-                                               Visibility="Collapsed" Style="{StaticResource CollectionNote}" />
+                                    <StackPanel VerticalAlignment="Center" IsHitTestVisible="False">
+                                        <Grid Visibility="{Binding Visibility, ElementName=EmptyCollectionRoutes}">
+                                            <Image Style="{StaticResource MoonEmptyArt}" Source="{DynamicResource MoonArt.girl0}" Width="100" Height="88"/>
+                                        </Grid>
+                                        <TextBlock x:Name="EmptyCollectionRoutes" Text="暂无匹配的路线" HorizontalAlignment="Center"
+                                                   Visibility="Collapsed" Style="{StaticResource CollectionNote}" />
+                                    </StackPanel>
                                 </Grid>
                             </DockPanel>
                         </Border>
