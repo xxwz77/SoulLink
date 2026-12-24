@@ -11,6 +11,7 @@ internal sealed record DesktopPalette(string Id, string Name, bool Dark, Color B
 {
     internal string StyleName => Id switch
     {
+        "moon-light" or "moon-dark" => "月栖",
         "sea" or "D8" => "山水",
         "berry" or "D2" => "甜美",
         "L3" or "D6" => "科技",
@@ -19,6 +20,7 @@ internal sealed record DesktopPalette(string Id, string Name, bool Dark, Color B
     };
     // The panoramic editions have no light/dark pairs and no animation layers.
     internal bool IsEdition { get; init; }
+    internal bool IsMoon => Id is "moon-light" or "moon-dark";
     internal bool IsDefault => Id is "default-light" or "default-dark";
     internal bool IsBanner => IsDefault || IsEdition && Id != "alpine";
     internal string? Trim => Id switch
@@ -46,6 +48,10 @@ internal sealed record DesktopPalette(string Id, string Name, bool Dark, Color B
         Create("D6", "霓虹雨巷", true, 0x07142a, 0xeef8ff, 0xb3cde3, 0x68dfff, 0xf078d7, 12, 0x102547, 0x1e203e, 235, 215),
         Create("L5", "珠光琉璃", false, 0xfbf4f4, 0x34253f, 0x735771, 0x73438d, 0xc899dc, 22, 0xfffaf6, 0xe4d6f2, 235, 218),
         Create("space", "深空星环", true, 0x0b1028, 0xf4f4ff, 0xbabfe1, 0xb1b5ff, 0x8cb3ff, 22, 0x161e46, 0x29234e, 232, 204),
+        Create("moon-light", "月栖晨雾", false, 0xf6f3fd, 0x2c2241, 0x544c6b, 0x724bc3, 0xd7739b, 21, 0xffffff, 0xf8f6fd, 248, 241)
+            with { Surface = Rgb(0xfffdff), Tint = Rgb(0xfcfbff) },
+        Create("moon-dark", "月栖星夜", true, 0x151428, 0xf7f3ff, 0xd7cfea, 0xc4a5ff, 0xfeb3ce, 21, 0x2a2743, 0x23223b, 246, 238)
+            with { Surface = Rgb(0x23223b), Tint = Rgb(0x1c1b32) },
     };
 
     internal static readonly DesktopPalette[] Editions =

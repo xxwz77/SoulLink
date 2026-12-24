@@ -123,6 +123,7 @@ namespace SoulLink.Services
                     (DesktopPalette.WithAlpha(Colors.White, IsDark ? (byte)36 : (byte)102), .83), (Accent(52), 1));
             var motif = Geometry.Parse(palette.Id switch
             {
+                "moon-light" or "moon-dark" => "M15,2 A10,10 0 1 0 22,15 A9,9 0 0 1 15,2 Z M19,3 L20,6 23,7 20,8 19,11 18,8 15,7 18,6 Z",
                 "P1" => "M12,2 V4 M5,16 C8,11 4,5 12,5 C20,5 16,11 19,16 Q12,19 5,16 Z M10,19 Q12,23 14,19 M7,13 H17",
                 "D3" or "L4" => "M2,22 L15,9 M5,19 L5,11 L13,3 A6,6 0 0 1 21,11 L17,15 L12,15 M16,16 L13,19 Z",
                 "sea" or "P3" or "D4" or "L5" => "M1,7 Q4,3 8,7 T16,7 Q20,3 23,7 M1,13 Q4,9 8,13 T16,13 Q20,9 23,13 M1,19 Q4,15 8,19 T16,19 Q20,15 23,19",
@@ -237,7 +238,8 @@ namespace SoulLink.Services
                 (palette.Accent, 0), (palette.Accent, .68), (palette.Motif, 1));
             DesktopDecoration.Apply(styles, palette, settings?.DesktopCompact == true,
                 settings?.DesktopLightweight == true || (cards ?? settings?.DesktopThemeCards) == false);
-            if (Application.Current.MainWindow is SoulLink.Views.MainWindow mainWindow)
+            MoonArt.Apply(styles, palette, (cards ?? settings?.DesktopThemeCards) != false);
+            if (Application.Current?.MainWindow is SoulLink.Views.MainWindow mainWindow)
             {
                 mainWindow.ApplyMainPageCardTheme();
                 mainWindow.RefreshGlassAppearance();

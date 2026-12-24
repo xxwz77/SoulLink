@@ -13,6 +13,8 @@ internal sealed class ClientSettings
 
     public string Route { get; set; } = "lan";
     public bool MenuOpen { get; set; } = true;
+    public string Theme { get; set; } = "classic";
+    public bool Lightweight { get; set; }
     public bool GameMode { get; set; }
     public double? ToolbarRight { get; set; }
     public double? ToolbarTop { get; set; }

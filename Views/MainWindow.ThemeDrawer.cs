@@ -33,7 +33,9 @@ public partial class MainWindow
     private void ShowPaletteArt(object sender, RoutedEventArgs e)
     {
         if (_drawer == null) return;
-        OriginalThemeImage.Source = DesktopThemeArt.Still(_drawer.Selection.Id);
+        OriginalThemeImage.Source = _drawer.Selection.IsMoon
+            ? MoonArt.Get("moon")
+            : DesktopThemeArt.Still(_drawer.Selection.Id);
         if (OriginalThemeImage.Source != null) OriginalArtwork.Visibility = Visibility.Visible;
     }
 
@@ -49,10 +51,10 @@ public partial class MainWindow
     {
         if (_drawer == null) return;
         SelectedThemeName.Text = _drawer.Selection.Name;
-        ViewThemeArt.IsEnabled = !_drawer.Selection.IsPlain;
+        ViewThemeArt.IsEnabled = _drawer.Selection.IsMoon || !_drawer.Selection.IsPlain;
         PreviewCards.Opacity = _previewCards ? 1 : .62;
         PreviewCards.Content = _previewCards ? "主题卡片" : "简洁卡片";
-        PreviewCards.IsEnabled = !App.Config.Settings.DesktopLightweight && !_drawer.Selection.IsPlain;
+        PreviewCards.IsEnabled = _drawer.Selection.IsMoon || (!App.Config.Settings.DesktopLightweight && !_drawer.Selection.IsPlain);
         PreviewCards.Visibility = _drawer.Selection.IsDefault ? Visibility.Collapsed : Visibility.Visible;
         ThemeScreen.SelectedValue = _activePage;
         PreviewTools.Visibility = Visibility.Visible;

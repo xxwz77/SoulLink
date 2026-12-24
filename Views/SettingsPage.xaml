@@ -223,7 +223,7 @@
                                       ToolTip="使用主题轮廓和角花，关闭后保留主图。" />
                             <CheckBox x:Name="LightweightCheck" Content="轻量模式" Click="DesktopLayout_Click"
                                       Style="{StaticResource GlassCheckBox}" Margin="0,0,18,4"
-                                      ToolTip="暂停主图、透明卡片和动态效果，关闭后恢复之前的设置。" />
+                                      ToolTip="暂停动态效果和卡片透明度，月栖保留静态插画。关闭后恢复之前的设置。" />
                             <CheckBox x:Name="CompactCheck" Content="紧凑布局" Click="DesktopLayout_Click"
                                       Style="{StaticResource GlassCheckBox}" Margin="0,0,0,4"
                                       ToolTip="收紧导航、账号行和卡片间距。" />
@@ -235,8 +235,8 @@
                             <TextBlock Text="切换浅色和深色时，自动使用同组插画。" FontSize="12"
                                        VerticalAlignment="Center" Foreground="{DynamicResource TextSecondary}" />
                         </WrapPanel>
-                        <UniformGrid Columns="4" x:Name="ThemeFeaturedHeaders" Margin="-4,0,-4,6" />
-                        <UniformGrid Columns="4" x:Name="ThemeFeaturedChoices" Margin="-4,0,-4,0" />
+                        <UniformGrid Columns="5" x:Name="ThemeFeaturedHeaders" Margin="-4,0,-4,6" />
+                        <UniformGrid Columns="5" x:Name="ThemeFeaturedChoices" Margin="-4,0,-4,0" />
                         <TextBlock Text="纯色" FontSize="15" FontWeight="SemiBold" Margin="0,8,0,8" />
                         <UniformGrid Columns="6" x:Name="ThemePlainChoices" Margin="-4,0,-4,0" />
                         <TextBlock Text="原图主题" FontSize="15" FontWeight="SemiBold" Margin="0,8,0,8" />

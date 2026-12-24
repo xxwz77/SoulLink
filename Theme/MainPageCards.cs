@@ -28,10 +28,10 @@ internal sealed class MainPageCards : DependencyObject
                 // The opacity binding is the sole transparency control. Preserve the theme's
                 // pigments without multiplying its alpha into the user's slider a second time.
                 var tint = palette.Dark ? Color.FromRgb(12,15,34) : Colors.White;
-                Color Opaque(Color color) => palette.IsDefault || palette.IsEdition || palette.CornerArt != null
+                Color Opaque(Color color) => palette.IsDefault || palette.IsEdition || palette.IsMoon || palette.CornerArt != null
                     ? Color.FromRgb(color.R, color.G, color.B)
                     : DesktopPalette.Mix(tint, color, .12);
-                if (background is SolidColorBrush solid) solid.Color = palette.IsDefault || palette.IsEdition || palette.CornerArt != null ? Opaque(solid.Color) : tint;
+                if (background is SolidColorBrush solid) solid.Color = palette.IsDefault || palette.IsEdition || palette.IsMoon || palette.CornerArt != null ? Opaque(solid.Color) : tint;
                 else if (background is GradientBrush gradient)
                     foreach (GradientStop stop in gradient.GradientStops)
                         stop.Color = Opaque(stop.Color);

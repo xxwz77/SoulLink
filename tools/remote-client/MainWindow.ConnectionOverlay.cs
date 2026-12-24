@@ -30,6 +30,7 @@ public partial class MainWindow
 
         double menuLeft = position.X + toolbar.ActualWidth - MenuPanel.Width;
         Canvas.SetLeft(MenuPanel, ClampOverlayAxis(menuLeft, area.ActualWidth, MenuPanel.Width));
+        ArrangeMoonStage(area, position);
         double below = position.Y + toolbar.ActualHeight + OverlayGap;
         double belowSpace = area.ActualHeight - below - OverlayInset;
         double aboveSpace = position.Y - OverlayGap - OverlayInset;

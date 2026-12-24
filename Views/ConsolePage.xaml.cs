@@ -286,7 +286,7 @@ namespace SoulLink.Views
             EnsureFullScreenMenuWatch(false);
             _busyOverlayWindow?.HideForOwnerState();
             SetShieldReleased(false);
-            _viewing?.Console?.ReleasePointerForRearm();
+            _viewing?.Console?.ReleasePointerForRearm("主窗口失去焦点");
             UpdateShield();
         }
 
@@ -687,7 +687,17 @@ namespace SoulLink.Views
 
                     // 鼠标离开画布 / 窗口失活 → 重新上锁（全屏时不锁）。
                     var owner = Window.GetWindow(this);
-                    if (!_isFullScreen && App.Config.Settings.RdpCaptureOnClick && _shieldReleased && ShouldRelockByPointer(owner))
+                    // WPF can still report IsActive after a game takes the foreground.
+                    // Revoke the old native capture even for fullscreen and direct input.
+                    if (!console.UsesFreeRdp && !_changingFullScreenLayout &&
+                        (console.IsLooking || _shieldReleased || _inputShownTaken) &&
+                        (owner?.IsActive != true || !console.OwnsForegroundWindow))
+                    {
+                        CancelRdpEscape();
+                        console.ReleasePointerForRearm("前台已切换，撤销远控接管");
+                        RearmShield(force: true);
+                    }
+                    else if (!_isFullScreen && App.Config.Settings.RdpCaptureOnClick && _shieldReleased && ShouldRelockByPointer(owner))
                     {
                         Debug("鼠标离开画布或窗口失活 → 重新上锁");
                         RearmShield(force: true);
@@ -799,9 +809,16 @@ namespace SoulLink.Views
                 bool locked = pageVisible && IsShieldLockedNow();
                 bool armed = locked && !_shieldReleased;
 
-                bool inputFocused = console is not { UsesFreeRdp: true }
-                    || console.IsCurrentHotkeySurface && console.RdpSurfaceHasFocus;
-                UpdateInputIndicator(connected && pageVisible && !armed && inputFocused, armed);
+                bool taken = connected && pageVisible && !armed && console?.HasLiveInput == true;
+                if (_inputShownTaken != taken)
+                {
+                    _inputShownTaken = taken;
+                    string reason = taken ? "远程画面已取得焦点" : !connected ? "连接已断开" :
+                        !pageVisible ? "画面已隐藏" : armed ? "保护层已锁定" :
+                        win?.IsActive != true || console?.OwnsForegroundWindow != true ? "前台已切换" : "画面失去键鼠焦点";
+                    ApplicationLog.Write("rdp-debug", $"键鼠{(taken ? "已接管" : "已释放")} · 会话 {console?.CurrentSessionId} · {reason}");
+                }
+                UpdateInputIndicator(taken, armed);
             }
             catch { }
         }
@@ -822,6 +839,7 @@ namespace SoulLink.Views
 
         /// <summary>保护层是否已被用户点掉（离开视口或切页后重置）。</summary>
         private bool _shieldReleased;
+        private bool _inputShownTaken;
 
         private bool ShouldLockVisibleTiles(Window? owner)
             => !_isFullScreen
@@ -3469,11 +3487,7 @@ namespace SoulLink.Views
                     ModeIndicator.Background = UiBrush.Get("DesktopAccent", 0x2E);
                     ModeIndicator.BorderBrush = UiBrush.Get("DesktopAccent", 0x77);
                 }
-                if(!RefreshNativeManualIndicator())
-                {
-                    if (_viewing?.Console is { UsesFreeRdp: true }) RefreshInputIndicator();
-                    else UpdateInputIndicator(true);
-                }
+                RefreshInputIndicator();
             }
             else
             {
@@ -3484,7 +3498,7 @@ namespace SoulLink.Views
                     ModeIndicator.Background = UiBrush.Get("TextPrimary", 0x14);
                     ModeIndicator.BorderBrush = UiBrush.Get("TextPrimary", 0x28);
                 }
-                if(!RefreshNativeManualIndicator())UpdateInputIndicator(false);
+                RefreshInputIndicator();
             }
         }
 

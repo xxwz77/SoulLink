@@ -13,13 +13,15 @@ namespace SoulLink.Controls;
 public sealed class DesktopArtwork : FrameworkElement
 {
     private DesktopMotionLayer? _motion;
+    private FrameworkElement? _moonSpark;
     private long _lastInput;
     private bool _paused;
     private Window? _window;
 
-    internal void AttachMotion(DesktopMotionLayer layer)
+    internal void AttachMotion(DesktopMotionLayer layer, FrameworkElement moonSpark)
     {
         _motion = layer;
+        _moonSpark = moonSpark;
         layer.Source = this;
     }
 
@@ -31,7 +33,7 @@ public sealed class DesktopArtwork : FrameworkElement
 
     private IDisposable? _renderClock;
     private int _framesPerSecond;
-    private const int FullMotionFps = 60, LightMotionFps = 30;
+    private const int FullMotionFps = 60, LightMotionFps = 30, MoonMotionFps = 8;
     private DesktopPalette? _palette;
     private BitmapSource? _sceneStill;
     private int _stillWidth;
@@ -41,6 +43,7 @@ public sealed class DesktopArtwork : FrameworkElement
     private bool _pageActive = true;
     private bool _remoteViewVisible;
     private bool _onBatteryOrSaver;
+    internal bool PowerConstrained => _onBatteryOrSaver;
 
     public DesktopArtwork()
     {
@@ -179,25 +182,33 @@ public sealed class DesktopArtwork : FrameworkElement
             DesktopPageRefresh.For(_window) == DesktopDisplay.Focused &&
             !_onBatteryOrSaver && !ThemeManager.AnimationsDisabled)
         {
-            frames = App.Config?.Settings.EffectTier == AppSettings.EffectTierLevel.High ? FullMotionFps : LightMotionFps;
+            frames = Palette.IsMoon ? MoonMotionFps :
+                App.Config?.Settings.EffectTier == AppSettings.EffectTierLevel.High ? FullMotionFps : LightMotionFps;
         }
         if (frames == _framesPerSecond && (frames == 0 || _renderClock != null)) return;
         _renderClock?.Dispose();
+        if (_framesPerSecond == MoonMotionFps) MoonArt.ResetMotion(_moonSpark);
         _framesPerSecond = frames;
         _motion?.InvalidateVisual();
         _renderClock = frames == 0 ? null : TickHub.RegisterVisualFrames(frames, elapsed =>
         {
-            // Keep the last composition while idle. No polling is needed to resume.
-            if (Environment.TickCount64 - _lastInput > (frames == FullMotionFps ? 4200 : 2300))
+            bool idle = Environment.TickCount64 - _lastInput > (frames == FullMotionFps ? 4200 : 2300);
+            // The Moon brand keeps one tiny glint. Full-size illustrations still rest when idle.
+            if (idle && frames != MoonMotionFps)
             {
                 _renderClock?.Dispose();
                 _renderClock = null;
                 _paused = true;
                 return;
             }
-            if (!NativeRdpWindowVisibility.CanPresent(this)) return;
+            if (!NativeRdpWindowVisibility.CanPresent(this))
+            {
+                if (frames == MoonMotionFps && MoonArt.MotionActive) MoonArt.ResetMotion(_moonSpark);
+                return;
+            }
             _seconds += Math.Clamp(elapsed.TotalSeconds, 0, .19);
-            _motion?.DrawFrame();
+            if (frames == MoonMotionFps) MoonArt.Advance(_seconds, _moonSpark, idle);
+            else _motion?.DrawFrame();
         });
     }
 
@@ -212,6 +223,12 @@ public sealed class DesktopArtwork : FrameworkElement
 
         if (Region == "Preview")
         {
+            if (palette.IsMoon)
+            {
+                MoonArt.DrawPreview(drawing, palette, bounds);
+                drawing.Pop();
+                return;
+            }
             BitmapSource? preview = DesktopThemeArt.Preview(palette);
             if (preview != null && palette.IsPoster)
                 DrawPoster(drawing, bounds, preview, palette.Id);
@@ -227,7 +244,7 @@ public sealed class DesktopArtwork : FrameworkElement
                 if (_portrait != null) DrawPoster(drawing, bounds, _portrait, palette.Id);
             }
             else if (palette.IsPortrait) DrawPortrait(drawing, palette, bounds);
-            else if (!palette.IsBanner) DrawStill(drawing, palette, bounds);
+            else if (!palette.IsBanner && !palette.IsMoon) DrawStill(drawing, palette, bounds);
         }
         drawing.Pop();
     }

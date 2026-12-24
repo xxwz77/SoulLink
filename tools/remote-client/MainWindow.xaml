@@ -8,55 +8,87 @@
     <Grid Background="#10101A" ClipToBounds="True">
         <wv:WebView2CompositionControl x:Name="Viewer" AutomationProperties.Name="远程画面" AllowExternalDrop="False"/>
         <Border x:Name="DisconnectedSurface" Background="#10101A" IsHitTestVisible="False" Panel.ZIndex="1">
-            <TextBlock Text="等待连接" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            <Grid x:Name="Waiting">
+                <TextBlock Text="等待连接" HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Grid>
         </Border>
         <Canvas x:Name="ConnectionOverlay" ClipToBounds="True" Panel.ZIndex="3" SizeChanged="ConnectionOverlay_SizeChanged">
-            <Border x:Name="MenuPanel" Width="322" Background="{StaticResource Surface}" BorderBrush="{StaticResource Border}"
+            <Border x:Name="MenuPanel" Width="322" Background="{DynamicResource Surface}" BorderBrush="{DynamicResource Border}"
                     BorderThickness="1" CornerRadius="12" SizeChanged="ConnectionOverlay_SizeChanged">
-                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
-                    <StackPanel Margin="16,14">
-                        <TextBlock Text="远控连接" FontSize="18" FontWeight="SemiBold" Margin="0,0,0,5"/>
-                        <Label Target="{Binding ElementName=Routes}" Foreground="{StaticResource Muted}">连接方式</Label>
-                        <ComboBox x:Name="Routes" AutomationProperties.Name="连接方式" SelectedIndex="0">
-                            <ComboBoxItem Tag="lan" Content="局域网"/>
-                            <ComboBoxItem Tag="tunnel" Content="穿透地址"/>
-                            <ComboBoxItem Tag="account" Content="SoulLink 账号"/>
-                        </ComboBox>
-                        <Label x:Name="AddressLabel" Target="{Binding ElementName=Address}" Foreground="{StaticResource Muted}">电脑地址</Label>
-                        <TextBox x:Name="Address" AutomationProperties.Name="连接地址" AutomationProperties.HelpText="输入主机和端口，或完整地址" MaxLength="512"/>
-                        <StackPanel x:Name="AccountFields" Visibility="Collapsed">
-                            <Label Target="{Binding ElementName=Username}" Foreground="{StaticResource Muted}">账号</Label>
-                            <TextBox x:Name="Username" AutomationProperties.Name="账号" MaxLength="128"/>
+                <Grid x:Name="PanelLayers">
+                    <Grid.RowDefinitions>
+                        <RowDefinition Height="*"/>
+                        <RowDefinition Height="Auto"/>
+                    </Grid.RowDefinitions>
+                    <ScrollViewer x:Name="FieldScroll" VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled">
+                        <StackPanel x:Name="ConnectionFields" Margin="16,14">
+                            <StackPanel Orientation="Horizontal" Margin="0,0,0,6">
+                                <Image x:Name="Seal" Width="34" Height="34" Margin="0,0,9,0" Visibility="Collapsed" IsHitTestVisible="False"/>
+                                <TextBlock Text="远控连接" VerticalAlignment="Center" FontSize="19" FontWeight="SemiBold"/>
+                            </StackPanel>
+                            <DockPanel Margin="0,0,0,4">
+                                <CheckBox x:Name="Lightweight" DockPanel.Dock="Right" Content="轻量模式" Margin="8,0,0,0"
+                                          VerticalAlignment="Center" ToolTip="保留静态插画，关闭装饰动效"/>
+                                <ComboBox x:Name="Appearance" AutomationProperties.Name="外观主题">
+                                    <ComboBoxItem Tag="classic" Content="经典外观"/>
+                                    <ComboBoxItem Tag="moon-light" Content="月栖晨雾"/>
+                                    <ComboBoxItem Tag="moon-dark" Content="月栖星夜"/>
+                                </ComboBox>
+                            </DockPanel>
+                            <Label Target="{Binding ElementName=Routes}" Foreground="{DynamicResource Muted}">连接方式</Label>
+                            <ComboBox x:Name="Routes" AutomationProperties.Name="连接方式" SelectedIndex="0">
+                                <ComboBoxItem Tag="lan" Content="局域网"/>
+                                <ComboBoxItem Tag="tunnel" Content="穿透地址"/>
+                                <ComboBoxItem Tag="account" Content="SoulLink 账号"/>
+                            </ComboBox>
+                            <Label x:Name="AddressLabel" Target="{Binding ElementName=Address}" Foreground="{DynamicResource Muted}">电脑地址</Label>
+                            <TextBox x:Name="Address" AutomationProperties.Name="连接地址" AutomationProperties.HelpText="输入主机和端口，或完整地址" MaxLength="512"/>
+                            <StackPanel x:Name="AccountFields" Visibility="Collapsed">
+                                <Label Target="{Binding ElementName=Username}" Foreground="{DynamicResource Muted}">账号</Label>
+                                <TextBox x:Name="Username" AutomationProperties.Name="账号" MaxLength="128"/>
+                            </StackPanel>
+                            <Label x:Name="PasswordLabel" Target="{Binding ElementName=Password}" Foreground="{DynamicResource Ink}"
+                                   FontWeight="SemiBold">网页远控口令</Label>
+                            <PasswordBox x:Name="Password" AutomationProperties.Name="网页远控口令" MaxLength="256"/>
+                            <TextBlock x:Name="PasswordHelp" Foreground="{DynamicResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
+                            <CheckBox x:Name="RememberPassword" Content="记住口令或密码" Margin="0,9,0,1"
+                                      Unchecked="RememberPassword_Unchecked"/>
+                            <UniformGrid x:Name="DestinationRow" Columns="1">
+                                <StackPanel x:Name="DeviceField">
+                                    <Label Target="{Binding ElementName=Devices}" Foreground="{DynamicResource Muted}">电脑</Label>
+                                    <ComboBox x:Name="Devices" AutomationProperties.Name="电脑" SelectionChanged="Devices_SelectionChanged"
+                                              ToolTip="{Binding SelectedItem.Name, RelativeSource={RelativeSource Self}}">
+                                        <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/></DataTemplate></ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                </StackPanel>
+                                <StackPanel x:Name="SessionField">
+                                    <Label Target="{Binding ElementName=Sessions}" Foreground="{DynamicResource Muted}">会话</Label>
+                                    <ComboBox x:Name="Sessions" AutomationProperties.Name="会话" SelectionChanged="Sessions_SelectionChanged"
+                                              ToolTip="{Binding SelectedItem.Label, RelativeSource={RelativeSource Self}}">
+                                        <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"/></DataTemplate></ComboBox.ItemTemplate>
+                                    </ComboBox>
+                                </StackPanel>
+                            </UniformGrid>
+                            <Label Target="{Binding ElementName=InputMode}" Foreground="{DynamicResource Muted}">操控模式</Label>
+                            <ComboBox x:Name="InputMode" AutomationProperties.Name="操控模式" SelectedIndex="0">
+                                <ComboBoxItem Content="桌面模式"/>
+                                <ComboBoxItem Content="游戏模式"/>
+                            </ComboBox>
+                            <TextBlock x:Name="ModeHelp" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource Muted}" Margin="0,12,0,0"/>
+                            <TextBlock Text="连续 60 秒空闲、最小化或失去焦点时断开。" TextWrapping="Wrap"
+                                       Foreground="{DynamicResource Muted}" Margin="0,6,0,0"/>
                         </StackPanel>
-                        <Label x:Name="PasswordLabel" Target="{Binding ElementName=Password}" Foreground="{StaticResource Ink}"
-                               FontWeight="SemiBold">网页远控口令</Label>
-                        <PasswordBox x:Name="Password" AutomationProperties.Name="网页远控口令" MaxLength="256"/>
-                        <TextBlock x:Name="PasswordHelp" Foreground="{StaticResource Muted}" Margin="0,4,0,0" TextWrapping="Wrap"/>
-                        <CheckBox x:Name="RememberPassword" Content="记住口令或密码" Margin="0,9,0,1"
-                                  Unchecked="RememberPassword_Unchecked"/>
-                        <Label Target="{Binding ElementName=Devices}" Foreground="{StaticResource Muted}">电脑</Label>
-                        <ComboBox x:Name="Devices" AutomationProperties.Name="电脑" SelectionChanged="Devices_SelectionChanged">
-                            <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Name}" TextTrimming="CharacterEllipsis"/></DataTemplate></ComboBox.ItemTemplate>
-                        </ComboBox>
-                        <Label Target="{Binding ElementName=Sessions}" Foreground="{StaticResource Muted}">会话</Label>
-                        <ComboBox x:Name="Sessions" AutomationProperties.Name="会话" SelectionChanged="Sessions_SelectionChanged">
-                            <ComboBox.ItemTemplate><DataTemplate><TextBlock Text="{Binding Label}" TextTrimming="CharacterEllipsis"/></DataTemplate></ComboBox.ItemTemplate>
-                        </ComboBox>
-                        <Label Target="{Binding ElementName=InputMode}" Foreground="{StaticResource Muted}">操控模式</Label>
-                        <ComboBox x:Name="InputMode" AutomationProperties.Name="操控模式" SelectedIndex="0">
-                            <ComboBoxItem Content="桌面模式"/>
-                            <ComboBoxItem Content="游戏模式"/>
-                        </ComboBox>
-                        <UniformGrid Columns="2" Margin="0,12,0,3">
-                            <Button x:Name="Connect" Content="连接" Click="Connect_Click" Margin="0,0,4,0" IsEnabled="False"/>
-                            <Button x:Name="Disconnect" Content="断开" Click="Disconnect_Click" Margin="4,0,0,0" IsEnabled="False"/>
-                        </UniformGrid>
-                        <TextBlock x:Name="ModeHelp" TextWrapping="Wrap"
-                                   Foreground="{StaticResource Muted}" Margin="0,12,0,0"/>
-                        <TextBlock Text="连续 60 秒空闲、最小化或失去焦点时断开。" TextWrapping="Wrap"
-                                   Foreground="{StaticResource Muted}" Margin="0,6,0,0"/>
-                    </StackPanel>
-                </ScrollViewer>
+                    </ScrollViewer>
+                    <UniformGrid Grid.Row="1" Columns="2" x:Name="Actions" Margin="16,8,16,14">
+                        <Button x:Name="Connect" Click="Connect_Click" Margin="0,0,4,0" IsEnabled="False" AutomationProperties.Name="连接">
+                            <TextBlock Text="连接" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                        <Button x:Name="Disconnect" Click="Disconnect_Click" Margin="4,0,0,0" IsEnabled="False" AutomationProperties.Name="断开">
+                            <TextBlock Text="断开" Foreground="{Binding Foreground, RelativeSource={RelativeSource AncestorType=Button}}"/>
+                        </Button>
+                    </UniformGrid>
+                </Grid>
             </Border>
             <StackPanel x:Name="ConnectionToolbar" Orientation="Horizontal" Background="Transparent" Panel.ZIndex="1"
                         SizeChanged="ConnectionOverlay_SizeChanged"
@@ -69,8 +101,11 @@
             </StackPanel>
         </Canvas>
         <Border x:Name="StatusBadge" HorizontalAlignment="Left" VerticalAlignment="Top" Margin="12,12,260,0"
-                Padding="11,8" Background="{StaticResource Surface}" CornerRadius="8" IsHitTestVisible="False" Panel.ZIndex="2">
-            <TextBlock x:Name="Status" Text="读取播放器…" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+                Padding="11,8" Background="{DynamicResource Surface}" CornerRadius="8" IsHitTestVisible="False" Panel.ZIndex="2">
+            <DockPanel>
+                <Image x:Name="Brand" Width="25" Height="30" Margin="0,0,8,0" Visibility="Collapsed" IsHitTestVisible="False"/>
+                <TextBlock x:Name="Status" Text="读取播放器…" VerticalAlignment="Center" TextWrapping="Wrap" AutomationProperties.LiveSetting="Polite"/>
+            </DockPanel>
         </Border>
     </Grid>
 </Window>

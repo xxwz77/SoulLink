@@ -837,7 +837,7 @@ namespace SoulLink.Views
             DesktopClickParticles.IsChecked = settings.DesktopClickParticles;
             DesktopGlassMotion.IsChecked = settings.DesktopGlassMotion;
             ThemeCardCheck.IsChecked = settings.DesktopThemeCards;
-            ThemeCardCheck.IsEnabled = !settings.DesktopLightweight;
+            ThemeCardCheck.IsEnabled = !settings.DesktopLightweight || ThemeManager.Palette.IsMoon;
             LightweightCheck.IsChecked = settings.DesktopLightweight;
             CompactCheck.IsChecked = settings.DesktopCompact;
             foreach (var control in new Control[] { CardTransparencySlider, GlassFrostSlider, DesktopGlassMotion, DesktopClickParticles })

@@ -319,8 +319,33 @@ namespace SoulLink.Controls
         [return: System.Runtime.InteropServices.MarshalAs(System.Runtime.InteropServices.UnmanagedType.Bool)]
         private static extern bool GetCursorPos(out ScreenPoint point);
 
+        [System.Runtime.InteropServices.DllImport("user32.dll")]
+        private static extern IntPtr GetCapture();
+
+        [System.Runtime.InteropServices.DllImport("user32.dll", EntryPoint = "ReleaseCapture")]
+        private static extern bool ReleaseNativeMouseCapture();
+
         private sealed record HotkeyWindows(IntPtr Owner, IntPtr Surface)
         {
+            // Query the foreground input queue, never the saved focus of an inactive thread.
+            public string? WindowsInputLoss()
+            {
+                if (!IsForeground()) return "前台已切换";
+                var gui = new GUITHREADINFO { cbSize = System.Runtime.InteropServices.Marshal.SizeOf<GUITHREADINFO>() };
+                if (!GetGUIThreadInfo(0, ref gui)) return "无法确认前台输入";
+                if (!Contains(gui.hwndFocus)) return "键盘焦点已离开远程画面";
+                if (gui.hwndCapture != IntPtr.Zero && !Contains(gui.hwndCapture))
+                    return "鼠标捕获已转移";
+                return null;
+            }
+
+            public void ReleaseLocalMouse()
+            {
+                // GetCapture only returns a window on the calling thread. Do not
+                // touch another process, a different tile or an unrelated WPF drag.
+                if (Surface != IntPtr.Zero && Contains(GetCapture())) ReleaseNativeMouseCapture();
+            }
+
             public bool HasFocus(bool requireKeyboardFocus = false)
             {
                 if (!IsForeground()) return false;
@@ -437,6 +462,7 @@ namespace SoulLink.Controls
                 if (_disposed || _ax == null || !_ax.IsHandleCreated) return;
                 if (_hostDisabled) return;   // 还锁着就不抢焦点
                 UpdateHotkeyWindows();
+                if (!OwnsForegroundWindow) return;
 
                 _host.Focusable = false;
                 var form = System.Windows.Forms.Control.FromChildHandle(_ax.Handle);
@@ -588,8 +614,17 @@ namespace SoulLink.Controls
         private bool _captureReleasePending;
         private int _captureRequestId;
         internal int FreeLookCaptureId => Volatile.Read(ref _captureRequestId);
-        private bool HasFreeLookForeground => _ownerWindow?.IsActive == true ||
-            UsesFreeRdp && Volatile.Read(ref _hotkeyWindows)?.IsForeground() == true;
+        internal bool OwnsForegroundWindow => Volatile.Read(ref _hotkeyWindows)?.IsForeground() == true;
+
+        private bool HasFreeLookForeground => UsesFreeRdp
+            ? _ownerWindow?.IsActive == true || OwnsForegroundWindow
+            : _ownerWindow?.IsActive == true && OwnsForegroundWindow;
+
+        // Neither an unlocked shield nor a live RDP connection implies keyboard ownership.
+        internal bool HasLiveInput => IsCurrentHotkeySurface && !_captureReleasePending &&
+            Volatile.Read(ref _releasePosted) == null && (UsesFreeRdp ? RdpSurfaceHasFocus :
+                IsHotkeySurfaceReady && _ownerWindow?.IsActive == true &&
+                Volatile.Read(ref _hotkeyWindows) is { } surface && surface.WindowsInputLoss() == null);
         internal bool OwnsForegroundFreeLook => _captured && !_disposed && IsVisible &&
             _captureConnectionGeneration == ConnectionGeneration && HasFreeLookForeground;
         private long _movementWithoutRawInputSince;
@@ -1500,6 +1535,21 @@ namespace SoulLink.Controls
 
         private void RefreshInputGrant()
         {
+            // The OS can change input ownership while WPF still considers the
+            // window active. Check even if no further mouse or keyboard events arrive.
+            if (_captured && !_captureReleasePending && !UsesFreeRdp)
+            {
+                string? failure = Volatile.Read(ref _hotkeyWindows) is { } windows
+                    ? windows.WindowsInputLoss() : "远程画面句柄丢失";
+                if (failure == null && !_nativeRelativeMouse &&
+                    (_clipOwner is not { } owner || !CursorClip.Clip.StillOwns(owner)))
+                    failure = "系统光标限制已改变";
+                if (failure != null)
+                {
+                    DeferCaptureRelease(failure);
+                    return;
+                }
+            }
             // A delayed callback must not silently re-arm a timed-out capture.
             if (_captured && _captureConnectionGeneration != ConnectionGeneration)
             {
@@ -1726,6 +1776,7 @@ namespace SoulLink.Controls
             if (_captured) return true;
 
             var window = _ownerWindow;
+            UpdateHotkeyWindows();
             var rect = ViewportScreenRect();
             if (_disposed || _activeState != 0 || window == null ||
                 !HasFreeLookForeground || rect == null || ShieldLocked || FreeRdpDisplayStalled)
@@ -1787,13 +1838,23 @@ namespace SoulLink.Controls
                     ReleaseCapture(message);
                     return false;
                 }
-                UpdateCaptureClip(rect);
+                if (!UpdateCaptureClip(rect))
+                {
+                    message = "无法确认远程画面的鼠标范围，已退出自由视角";
+                    ReleaseCapture(message);
+                    return false;
+                }
             }
             try { ShieldVisibleRequested?.Invoke(this, false); } catch { }
             InputModeChanged?.Invoke(this, InputMode);
 
             GiveKeyboardFocus();
-            Dispatcher.InvokeAsync(() => { if (_captured) GiveKeyboardFocus(); },
+            int request = FreeLookCaptureId;
+            Dispatcher.InvokeAsync(() =>
+            {
+                if (_captured && request == FreeLookCaptureId && !_captureReleasePending &&
+                    Volatile.Read(ref _releasePosted) == null && HasFreeLookForeground) GiveKeyboardFocus();
+            },
                 System.Windows.Threading.DispatcherPriority.Input);
 
             Debug("进入自由视角（" + reason + "）焦点=" + (_ax?.ContainsFocus == true));
@@ -1888,6 +1949,8 @@ namespace SoulLink.Controls
             ReleaseCursorClip();
             StopRawInput();
             StopLookInput();
+            if (wasCaptured && !UsesFreeRdp)
+                Volatile.Read(ref _hotkeyWindows)?.ReleaseLocalMouse();
             ReleasePointerCapture();
             PublishHookState();
 
@@ -1899,12 +1962,11 @@ namespace SoulLink.Controls
                 try { ShieldVisibleRequested?.Invoke(this, true); } catch { }
             }
             _keyboardFocusRetry = 20;
-            Debug("退出自由视角（" + reason + "）");
+            ApplicationLog.Write("rdp-debug", $"退出自由视角 · 会话 {CurrentSessionId} · {reason}");
         }
 
         private void ReleaseCursorClip()
         {
-            if (_captureClip == null) return;
             _clipWatch?.Dispose();
             _clipWatch = null;
             _captureClip = null;
@@ -1919,38 +1981,43 @@ namespace SoulLink.Controls
             Dispatcher.InvokeAsync(() =>
             {
                 _captureClipRefreshPending = false;
-                if (_captured && !_nativeRelativeMouse && !_captureReleasePending)
-                    UpdateCaptureClip(ViewportScreenRect());
+                if (_captured && !_nativeRelativeMouse && !_captureReleasePending &&
+                    !UpdateCaptureClip(ViewportScreenRect()))
+                    DeferCaptureRelease("远程画面鼠标范围失效");
             }, System.Windows.Threading.DispatcherPriority.Loaded);
         }
 
-        private void UpdateCaptureClip((int left, int top, int width, int height)? viewport)
+        private bool UpdateCaptureClip((int left, int top, int width, int height)? viewport)
         {
             if (viewport is { } r)
             {
                 var clip = new System.Drawing.Rectangle(r.left, r.top, r.width, r.height);
-                if (_captureClip == clip) return;
-                if (_captureReleasePending || Volatile.Read(ref _releasePosted) != null) return;
+                if (_captureReleasePending || Volatile.Read(ref _releasePosted) != null) return false;
                 // No new clip without a live grant and a watchdog for this exact capture.
-                if (_hookState.Read() is not { Looking: true } capture || !CurrentGrant(capture)) return;
+                if (_hookState.Read() is not { Looking: true } capture || !CurrentGrant(capture) ||
+                    !capture.Windows.IsForeground()) return false;
                 var owner = _clipOwner ??= new object();
-                if (CursorClip.Clip.Apply(clip, owner))
+                if (_captureClip.HasValue && !CursorClip.Clip.StillOwns(owner)) return false;
+                if (CursorClip.Clip.Ensure(_captureClip, clip, false, out var applied, owner))
                 {
-                    _captureClip = clip;
+                    _captureClip = applied;
                     _clipWatch ??= TickHub.RegisterBackground("RdpConsole.Pointer", 1, () =>
                     {
                         if (!ReferenceEquals(_clipOwner, owner)) return;
                         var failure = CheckCapture(out var grant);
+                        if (failure == null && !CursorClip.Clip.StillOwns(owner))
+                            failure = "系统光标限制已改变";
                         if (failure == null && grant is { Looking: true } &&
                             grant.Capture == capture.Capture && grant.Generation == capture.Generation) return;
                         if (!ReferenceEquals(_clipOwner, owner)) return;
                         CursorClip.Clip.ReleaseOwned(owner);
                         PostCaptureRelease(capture, $"前台输入授权失效 · 后台检查 · {failure ?? "接管已变化"}");
                     });
-                    return;
+                    return true;
                 }
             }
             ReleaseCursorClip();
+            return false;
         }
 
         private void StopRawInput()
@@ -1964,6 +2031,7 @@ namespace SoulLink.Controls
         {
             if (!_captured || _captureReleasePending) return;
             _captureReleasePending = true;
+            _hookState.Publish(null);
             var currentQueue = _lookQueue;
             currentQueue?.Dispose();
             ReleaseCursorClip();
@@ -2015,12 +2083,15 @@ namespace SoulLink.Controls
         }
 
         /// <summary>失焦/原生画面变化时完整撤销输入权限，必须重新点击才能恢复。</summary>
-        public void ReleasePointerForRearm()
+        public void ReleasePointerForRearm() => ReleasePointerForRearm("重新保护画面");
+
+        internal void ReleasePointerForRearm(string reason)
         {
             Interlocked.Increment(ref _hotkeyContext);
             _pointerCaptured = false;
             PointerCaptureEnabled = false;
-            ReleaseCapture("重新保护画面", restoreShield: false);
+            if (!UsesFreeRdp) Volatile.Read(ref _hotkeyWindows)?.ReleaseLocalMouse();
+            ReleaseCapture(reason, restoreShield: false);
             try { System.Windows.Input.Keyboard.ClearFocus(); } catch { }
         }
 
@@ -2264,6 +2335,7 @@ namespace SoulLink.Controls
                 if (CaptureOnClick && !_pointerCaptured && !_captured) return;
                 if (!IsVisible || _ax == null || !_ax.IsHandleCreated) return;
                 UpdateHotkeyWindows();
+                if (!OwnsForegroundWindow) return;
 
                 _host.Focusable = false;
 

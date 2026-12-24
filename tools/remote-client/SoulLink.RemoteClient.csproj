@@ -6,7 +6,7 @@
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
-    <Version>1.0.6</Version>
+    <Version>1.1.0</Version>
     <ApplicationIcon>RemoteClient.ico</ApplicationIcon>
     <!-- .NET 11 WPF's mixed-mode assemblies must load from physical files in a single-file build. -->
     <IncludeAllContentForSelfExtract Condition="'$(PublishSingleFile)' == 'true'">true</IncludeAllContentForSelfExtract>
@@ -16,5 +16,8 @@
     <PackageReference Include="Microsoft.Web.WebView2" Version="1.0.3650.58" />
     <EmbeddedResource Include="viewer.html" LogicalName="SoulLink.RemoteClient.viewer.html" />
     <Resource Include="RemoteClient.ico" />
+    <Compile Include="..\..\Views\StandaloneMoonStage.cs" Link="StandaloneMoonStage.cs" />
+    <Resource Include="..\..\Assets\Moon\girl0.png;..\..\Assets\Moon\scene0.png;..\..\Assets\Moon\pendant.png;..\..\Assets\Moon\compass.png;..\..\Assets\Moon\knot.png"
+              Link="Assets\Moon\%(Filename)%(Extension)" />
   </ItemGroup>
 </Project>

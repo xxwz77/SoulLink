@@ -74,6 +74,25 @@ namespace SoulLink.Services
                     if (ReferenceEquals(_owner, owner)) Release();
             }
 
+            // A locally remembered rectangle is not proof of the current OS clip. Never
+            // overwrite another window's restriction, even when the viewport hasn't moved.
+            internal bool StillOwns(object owner)
+            {
+                lock (_gate)
+                {
+                    if (_owned is not { } expected || !ReferenceEquals(owner, _owner)) return false;
+                    try
+                    {
+                        if (read() is not { } actual) return false;
+                        if (actual == expected) return true;
+                        _owner = null;
+                        _owned = null;
+                    }
+                    catch (Exception) { /* Let ReleaseOwned retry the read. */ }
+                    return false;
+                }
+            }
+
             internal bool IsClipped
             {
                 get { lock (_gate) return _owned.HasValue; }

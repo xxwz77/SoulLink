@@ -24,8 +24,9 @@ public partial class ThemeDrawer : UserControl
     internal ThemeDrawer()
     {
         InitializeComponent();
+        AddGroup("月栖", DesktopPalette.Featured.Where(p => p.IsMoon));
         AddGroup("全新设计", DesktopPalette.Editions);
-        AddGroup("经典插画", DesktopPalette.Featured);
+        AddGroup("经典插画", DesktopPalette.Featured.Where(p => !p.IsMoon));
         AddGroup("纯色", DesktopPalette.Light.Concat(DesktopPalette.DarkThemes));
         AddGroup("人物", DesktopPalette.Portraits.Where(p => !p.IsPoster));
         AddGroup("海报", DesktopPalette.Portraits.Where(p => p.IsPoster));
@@ -91,7 +92,7 @@ public partial class ThemeDrawer : UserControl
     private static StackPanel Thumbnail(DesktopPalette palette, string caption)
     {
         var panel = new StackPanel();
-        var sample = new DesktopArtwork { ThemeId = palette.Id, Region = "Preview", Height = palette.IsPlain ? 26 : 53 };
+        var sample = new DesktopArtwork { ThemeId = palette.Id, Region = "Preview", Height = palette.IsPlain && !palette.IsMoon ? 26 : 53 };
         sample.SizeChanged += (_, _) => sample.Clip = new RectangleGeometry(new Rect(sample.RenderSize), 5, 5);
         panel.Children.Add(sample);
         panel.Children.Add(new TextBlock

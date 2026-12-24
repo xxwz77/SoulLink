@@ -57,6 +57,7 @@ public partial class MainWindow : Window
     {
         _keyboard = new RemoteKeyboardCapture(ForwardKey);
         InitializeComponent();
+        InitializeAppearance();
         _fieldRoute = _settings.Route is "tunnel" or "account" ? _settings.Route : "lan";
         Routes.SelectedIndex = _fieldRoute == "tunnel" ? 1 : _fieldRoute == "account" ? 2 : 0;
         LoadSettingsFields(_fieldRoute);

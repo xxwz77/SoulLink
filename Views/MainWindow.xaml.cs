@@ -78,7 +78,8 @@ namespace SoulLink.Views
             // The first ICO frame is the small taskbar glyph. Use the full artwork on high-DPI screens.
             if (DesktopAppMark.Source is System.Windows.Media.Imaging.BitmapFrame { Decoder: { Frames.Count: > 0 } icons })
                 DesktopAppMark.Source = icons.Frames.MaxBy(frame => frame.PixelWidth);
-            Backdrop.AttachMotion(BackdropMotion);
+            MoonArt.Float(SidebarFoot);
+            Backdrop.AttachMotion(BackdropMotion, MoonSpark);
             SidebarViewport.SizeChanged += (_, _) => UpdateSidebarFoot();
             RailIcons.SizeChanged += (_, _) => UpdateSidebarFoot();
             PageHost.SizeChanged += (_, _) => QueueGlassClip();

@@ -31,22 +31,29 @@
                 <Setter.Value>
                     <ControlTemplate TargetType="Button">
                         <Grid>
-                            <Border x:Name="Plate" CornerRadius="16,6,16,6" Background="{TemplateBinding Background}" />
-                            <Border x:Name="SelectionEdge" CornerRadius="16,6,16,6" BorderBrush="{DynamicResource V8Accent}"
+                            <Border x:Name="Plate" CornerRadius="{DynamicResource RailRadius}" Background="{TemplateBinding Background}" />
+                            <Border x:Name="SelectionEdge" CornerRadius="{DynamicResource RailRadius}" BorderBrush="{DynamicResource RailSelectionEdge}"
                                     Opacity="0" BorderThickness="1" />
-                            <Border x:Name="Stitch" Margin="3" CornerRadius="13,4,13,4" BorderBrush="{DynamicResource WindowBackground}"
+                            <Border x:Name="Stitch" Margin="3" CornerRadius="{DynamicResource RailInnerRadius}" BorderBrush="{DynamicResource WindowBackground}"
                                     Opacity="0" BorderThickness="1" />
-                            <Border x:Name="IconPlate" Margin="11,0,0,0" Width="25" Height="25" HorizontalAlignment="Left"
+                            <Border x:Name="IconPlate" Visibility="{DynamicResource MoonHidden}" Margin="11,0,0,0" Width="25" Height="25" HorizontalAlignment="Left"
                                     Background="{DynamicResource V8Accent}" Opacity=".09" CornerRadius="16,6,16,6" />
                             <ContentPresenter Margin="5,0" HorizontalAlignment="{TemplateBinding HorizontalContentAlignment}"
                                               VerticalAlignment="Center" />
-                            <Grid Margin="50,0,12,0" ClipToBounds="True" IsHitTestVisible="False">
-                                <Image x:Name="Badge" Width="19" Height="19" Source="{DynamicResource V8Badge}"
+                            <Border x:Name="MoonMarker" Width="3" Height="19" CornerRadius="1.5" Opacity="0"
+                                    Visibility="{DynamicResource MoonVisible}" IsHitTestVisible="False"
+                                    HorizontalAlignment="Left" Margin="2,0" Background="{DynamicResource V8Accent}" />
+                            <Grid x:Name="BadgeHost" Margin="50,0,12,0" ClipToBounds="True" IsHitTestVisible="False">
+                                <Image x:Name="Badge" Width="{DynamicResource RailBadgeSize}" Height="{DynamicResource RailBadgeSize}" Source="{DynamicResource RailBadge}"
                                        HorizontalAlignment="Right" Visibility="Collapsed" RenderOptions.BitmapScalingMode="HighQuality" />
                             </Grid>
                         </Grid>
                         <ControlTemplate.Triggers>
+                            <Trigger Property="Tag" Value="tools">
+                                <Setter TargetName="BadgeHost" Property="Visibility" Value="{DynamicResource MoonHidden}" />
+                            </Trigger>
                             <Trigger Property="Tag" Value="lite">
+                                <Setter TargetName="BadgeHost" Property="Visibility" Value="{DynamicResource MoonHidden}" />
                                 <Setter TargetName="IconPlate" Property="Visibility" Value="Collapsed" />
                                 <Setter TargetName="Plate" Property="Background" Value="{DynamicResource WindowBackground}" />
                                 <Setter TargetName="Plate" Property="Opacity" Value=".68" />
@@ -59,6 +66,7 @@
                             <Trigger Property="Selector.IsSelected" Value="True">
                                 <Setter TargetName="Plate" Property="Background" Value="{DynamicResource DesktopMenuSelection}" />
                                 <Setter TargetName="IconPlate" Property="Opacity" Value="1" />
+                                <Setter TargetName="MoonMarker" Property="Opacity" Value="1" />
                                 <Setter TargetName="Badge" Property="Visibility" Value="Visible" />
                                 <Setter TargetName="Stitch" Property="Opacity" Value=".7" />
                                 <Setter Property="FontWeight" Value="SemiBold" />
@@ -125,7 +133,7 @@
             <Setter Property="Stroke" Value="{DynamicResource V8Accent}" />
             <Style.Triggers>
                 <DataTrigger Binding="{Binding Path=(Selector.IsSelected), RelativeSource={RelativeSource AncestorType=Button}}" Value="True">
-                    <Setter Property="Stroke" Value="{DynamicResource WindowBackground}" />
+                    <Setter Property="Stroke" Value="{DynamicResource RailSelectedIcon}" />
                 </DataTrigger>
             </Style.Triggers>
         </Style>
@@ -319,7 +327,7 @@
                                         ToolTip="预览与选择主题" AutomationProperties.Name="外观与主题">
                                     <StackPanel Orientation="Horizontal">
                                         <Path Style="{StaticResource ShellNavIcon}" Data="M12 3a9 9 0 1 0 0 18q3 0 2-3t2-3h1q4 0 4-4a9 9 0 0 0-9-8zM6.5 12h.1M9 8h.1M14 7h.1M17 10h.1" />
-                                        <TextBlock Text="主题" Margin="7,0,0,0" VerticalAlignment="Center" />
+                                        <TextBlock Text="{DynamicResource ShellThemeLabel}" Margin="7,0,0,0" VerticalAlignment="Center" />
                                     </StackPanel>
                                 </Button>
                                 <Button x:Name="ToneShortcut" Style="{StaticResource ShellWindowButton}"
@@ -372,12 +380,18 @@
                                 </Grid.RowDefinitions>
                                 <Border Grid.RowSpan="3" Width="1" HorizontalAlignment="Right" Background="{DynamicResource V8Accent}" Opacity=".45" />
                                 <StackPanel Orientation="Horizontal" Margin="18,0,0,0">
-                                    <Image x:Name="DesktopAppMark" Width="34" Height="34" Source="/SoulLink;component/Assets/soullink.ico"
+                                    <Grid x:Name="MoonBrand" Visibility="{DynamicResource MoonVisible}" Width="38" Height="46" IsHitTestVisible="False">
+                                        <Image Source="{DynamicResource MoonArt.knot}" RenderOptions.BitmapScalingMode="HighQuality" />
+                                        <Path x:Name="MoonSpark" HorizontalAlignment="Right" VerticalAlignment="Top" Margin="0,1,0,0"
+                                              Fill="{DynamicResource MoonGold}" Opacity=".75"
+                                              Data="M5,0 Q5.6,5.8 10,6.5 Q5.6,7.2 5,13 Q4.4,7.2 0,6.5 Q4.4,5.8 5,0Z M9,11 L11,13 9,15 7,13Z" />
+                                    </Grid>
+                                    <Image x:Name="DesktopAppMark" Visibility="{DynamicResource MoonHidden}" Width="34" Height="34" Source="/SoulLink;component/Assets/soullink.ico"
                                            RenderOptions.BitmapScalingMode="HighQuality" Stretch="Uniform" />
                                     <TextBlock x:Name="NavBrandName" Text="SoulLink" FontSize="22" FontWeight="Bold"
                                                Foreground="{DynamicResource TextPrimary}" VerticalAlignment="Center" Margin="10,0,0,0" />
                                 </StackPanel>
-                                <Rectangle Height="2" Margin="15,0" VerticalAlignment="Bottom" Stroke="{DynamicResource V8Accent}"
+                                <Rectangle Visibility="{DynamicResource MoonHidden}" Height="2" Margin="15,0" VerticalAlignment="Bottom" Stroke="{DynamicResource V8Accent}"
                                            StrokeThickness="2" StrokeDashArray="2.5,2" Opacity=".6" />
                                 <Image Grid.Row="1" Source="{DynamicResource V8RailArt}" MaxHeight="84" Margin="19,0,19,10"
                                        VerticalAlignment="Bottom" Stretch="Uniform" IsHitTestVisible="False" RenderOptions.BitmapScalingMode="HighQuality"
@@ -607,6 +621,33 @@
                                             <ColumnDefinition Width="*" />
                                         </Grid.ColumnDefinitions>
                                         <Path Style="{StaticResource RailIcon}" Data="M4 17C0 3 14 7 20 2q4 19-13 17M3 22l12-12" />
+                                        <Grid Grid.Column="1" IsHitTestVisible="False" HorizontalAlignment="Right" Margin="0,0,8,0"
+                                              Visibility="{Binding Visibility, ElementName=NavTextLite}">
+                                            <Border Width="26" Height="16" CornerRadius="8" Visibility="{DynamicResource MoonVisible}">
+                                                <Border.Style>
+                                                    <Style TargetType="Border">
+                                                        <Setter Property="Background" Value="{DynamicResource DisabledStroke}"/>
+                                                        <Style.Triggers>
+                                                            <DataTrigger Binding="{Binding Path=(Selector.IsSelected), ElementName=NavLite}" Value="True">
+                                                                <Setter Property="Background" Value="{DynamicResource V8Accent}"/>
+                                                            </DataTrigger>
+                                                        </Style.Triggers>
+                                                    </Style>
+                                                </Border.Style>
+                                                <Ellipse Fill="White" Width="12" Height="12" Margin="2">
+                                                    <Ellipse.Style>
+                                                        <Style TargetType="Ellipse">
+                                                            <Setter Property="HorizontalAlignment" Value="Left"/>
+                                                            <Style.Triggers>
+                                                                <DataTrigger Binding="{Binding Path=(Selector.IsSelected), ElementName=NavLite}" Value="True">
+                                                                    <Setter Property="HorizontalAlignment" Value="Right"/>
+                                                                </DataTrigger>
+                                                            </Style.Triggers>
+                                                        </Style>
+                                                    </Ellipse.Style>
+                                                </Ellipse>
+                                            </Border>
+                                        </Grid>
                                         <TextBlock x:Name="NavTextLite" Grid.Column="1" Text="轻量模式"
                                                    VerticalAlignment="Center" FontSize="14" />
                                     </Grid>

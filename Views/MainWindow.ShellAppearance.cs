@@ -25,8 +25,9 @@ public partial class MainWindow
     private void UpdateSidebarFoot()
     {
         // The menu keeps all available space when the module list grows or the window shrinks.
-        SidebarFoot.Visibility = !_navCollapsed
-            && SidebarViewport.ActualHeight - RailIcons.ActualHeight >= 94
+        double available = SidebarViewport.ActualHeight - RailIcons.ActualHeight;
+        SidebarFoot.MaxHeight = ThemeManager.Palette.IsMoon ? System.Math.Clamp(available - 12, 0, 134) : 84;
+        SidebarFoot.Visibility = !_navCollapsed && available >= 94
             ? Visibility.Visible : Visibility.Collapsed;
     }
 

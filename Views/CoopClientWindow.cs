@@ -14,6 +14,7 @@ using SoulLink.CoopDogfood.Native;
 using SoulLink.Models;
 using SoulLink.Plugins;
 using SoulLink.Services;
+using SoulLink.Theme;
 
 namespace SoulLink.Views;
 
@@ -36,6 +37,10 @@ internal sealed class CoopClientWindow : Window
         PanningMode = PanningMode.VerticalOnly,
         IsTabStop = false
     };
+    private readonly Grid _loginHost = new();
+    private readonly StandaloneMoonStage _stage;
+    private readonly Grid _frame = StandaloneMoonStage.GoldFrame();
+    private readonly Border _loginCard = new();
     private readonly Grid _workspace = new();
     private readonly ContentControl _room = new()
     {
@@ -70,7 +75,7 @@ internal sealed class CoopClientWindow : Window
     private bool _closingForExit;
     private bool _exitReady;
 
-    internal const string BuildVersion = "1.5.0";
+    internal const string BuildVersion = "1.6.0";
 
     internal CoopClientWindow(CoopClientWindowSettings settings, bool showOnLoginFailure)
     {
@@ -91,17 +96,23 @@ internal sealed class CoopClientWindow : Window
         BuildToolbar();
         DockPanel.SetDock(_toolbar, Dock.Top);
         _layout.Children.Add(_toolbar);
-        DockPanel.SetDock(_status, Dock.Top);
+        _stage = new StandaloneMoonStage(this, false, BuildVersion, MoonArt.Get);
         _status.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         AutomationProperties.SetLiveSetting(_status, AutomationLiveSetting.Polite);
-        _layout.Children.Add(_status);
+        var appearance = BuildAppearance();
+        DockPanel.SetDock(appearance, Dock.Top);
+        _layout.Children.Add(appearance);
 
         BuildLogin();
         _workspace.Children.Add(_room);
         _moduleStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         _workspace.Children.Add(_moduleStatus);
         var body = new Grid();
-        body.Children.Add(_loginScroll);
+        _loginHost.Children.Add(_stage);
+        _loginHost.Children.Add(_loginScroll);
+        _loginHost.SizeChanged += (_, _) => ArrangeLogin();
+        body.Children.Add(_loginHost);
+        ApplyAppearance();
         body.Children.Add(_workspace);
         _layout.Children.Add(body);
         ShowLogin();
@@ -196,7 +207,13 @@ internal sealed class CoopClientWindow : Window
     {
         var heading = new TextBlock { Text = "登录 SoulLink", FontSize = 22, FontWeight = FontWeights.SemiBold, Margin = new(0, 0, 0, 14) };
         heading.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
-        _login.Children.Add(heading);
+        var title = new StackPanel { Orientation = Orientation.Horizontal };
+        var seal = new Image { Height = 36, Width = 36, Margin = new Thickness(0, 0, 10, 14), IsHitTestVisible = false };
+        seal.SetResourceReference(Image.SourceProperty, "MoonArt.book");
+        seal.SetResourceReference(VisibilityProperty, "MoonVisible");
+        title.Children.Add(seal);
+        title.Children.Add(heading);
+        _login.Children.Add(title);
         _lobby.SetResourceReference(StyleProperty, "GlassTextBox");
         _relay.SetResourceReference(StyleProperty, "GlassTextBox");
         _username.SetResourceReference(StyleProperty, "GlassTextBox");
@@ -209,19 +226,110 @@ internal sealed class CoopClientWindow : Window
         _lobby.Text = ServerEndpoints.Base;
         _relay.Text = RemoteLink.State.Endpoint;
         _username.Text = RemoteLink.State.Username;
-        var card = new Border
+        var layers = new Grid();
+        layers.Children.Add(_frame);
+        layers.Children.Add(_login);
+        _loginCard.Child = layers;
+        _loginCard.MaxWidth = 440;
+        _loginCard.Margin = new Thickness(4, 3, 4, 8);
+        _loginCard.BorderThickness = new Thickness(1);
+        _loginCard.SetResourceReference(Border.BackgroundProperty, "DialogSurface");
+        _loginScroll.Content = _loginCard;
+    }
+
+    private DockPanel BuildAppearance()
+    {
+        var row = new DockPanel { Margin = new Thickness(0, 0, 0, 8) };
+        var mark = new Image { Width = 32, Height = 36, Margin = new Thickness(3, 0, 10, 0), IsHitTestVisible = false };
+        mark.SetResourceReference(Image.SourceProperty, "MoonArt.knot");
+        mark.SetResourceReference(VisibilityProperty, "MoonVisible");
+        row.Children.Add(mark);
+        var brand = new TextBlock
         {
-            Child = _login,
-            MaxWidth = 440,
-            Padding = new Thickness(18),
-            Margin = new Thickness(4, 3, 4, 8),
-            BorderThickness = new Thickness(1),
-            CornerRadius = new CornerRadius(12),
-            VerticalAlignment = VerticalAlignment.Top
+            Text = "SoulLink  ·  联机狗粮", FontWeight = FontWeights.SemiBold, FontSize = 15,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(0, 0, 16, 0)
         };
-        card.SetResourceReference(Border.BackgroundProperty, "DialogSurface");
-        card.SetResourceReference(Border.BorderBrushProperty, "StrokeSoft");
-        _loginScroll.Content = card;
+        brand.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        brand.SetResourceReference(VisibilityProperty, "MoonVisible");
+        row.Children.Add(brand);
+        var settings = App.Config.Settings;
+        var lite = new CheckBox
+        {
+            Content = "轻量模式", IsChecked = settings.DesktopLightweight,
+            VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(14, 0, 4, 0)
+        };
+        lite.SetResourceReference(ForegroundProperty, "TextPrimary");
+        DockPanel.SetDock(lite, Dock.Right);
+        row.Children.Add(lite);
+        var choices = new ComboBox { Width = 154, VerticalAlignment = VerticalAlignment.Center, MaxDropDownHeight = 340 };
+        AutomationProperties.SetName(choices, "外观主题");
+        choices.Items.Add(new ComboBoxItem { Content = "跟随系统" });
+        choices.SelectedIndex = 0;
+        var palettes = new[] { DesktopPalette.Default(false), DesktopPalette.Default(true) }
+            .Concat(DesktopPalette.Featured).Concat(DesktopPalette.Editions)
+            .Concat(DesktopPalette.Light).Concat(DesktopPalette.DarkThemes).Concat(DesktopPalette.Portraits);
+        foreach (var palette in palettes)
+        {
+            var label = palette.IsDefault ? (palette.Dark ? "默认深色" : "默认浅色") : palette.Name;
+            var item = new ComboBoxItem { Content = label, Tag = palette };
+            choices.Items.Add(item);
+            if (settings.ThemeMode != 0 && palette.Id == ThemeManager.Palette.Id) choices.SelectedItem = item;
+        }
+        DockPanel.SetDock(choices, Dock.Right);
+        row.Children.Add(choices);
+        _status.VerticalAlignment = VerticalAlignment.Center;
+        row.Children.Add(_status);
+
+        void SaveAppearance()
+        {
+            ConfigStore.Save(App.Config);
+            ThemeManager.Apply();
+            ApplyAppearance();
+        }
+        choices.SelectionChanged += (_, _) =>
+        {
+            if (choices.SelectedItem is ComboBoxItem { Tag: DesktopPalette palette })
+            {
+                if (palette.Dark) settings.DarkThemeId = palette.Id;
+                else settings.LightThemeId = palette.Id;
+                settings.ThemeMode = palette.Dark ? 2 : 1;
+            }
+            else settings.ThemeMode = 0;
+            SaveAppearance();
+        };
+        lite.Click += (_, _) =>
+        {
+            settings.DesktopLightweight = lite.IsChecked == true;
+            SaveAppearance();
+            ThemeManager.RefreshEffects();
+        };
+        return row;
+    }
+
+    private void ApplyAppearance()
+    {
+        bool moon = ThemeManager.Palette.IsMoon;
+        _stage.SetAppearance(moon, ThemeManager.IsDark, ThemeManager.AnimationsDisabled);
+        _frame.Visibility = moon ? Visibility.Visible : Visibility.Collapsed;
+        _loginCard.CornerRadius = new CornerRadius(moon ? 23 : 12);
+        _loginCard.VerticalAlignment = moon ? VerticalAlignment.Center : VerticalAlignment.Top;
+        _loginCard.SetResourceReference(Border.BorderBrushProperty, moon ? "MoonGold" : "StrokeSoft");
+        ArrangeLogin();
+    }
+
+    private void ArrangeLogin()
+    {
+        var width = _loginHost.ActualWidth;
+        bool moon = ThemeManager.Palette.IsMoon;
+        double reserved = moon ? Math.Clamp(width * .45, 355, 500) : width;
+        bool compact = moon && _loginHost.ActualHeight < 465;
+        _login.Margin = compact ? new Thickness(25, 15, 25, 17) : new Thickness(moon ? 32 : 18);
+        foreach (var panel in _login.Children.OfType<StackPanel>().Where(p => p.Orientation == Orientation.Vertical))
+            panel.Margin = new Thickness(0, 0, 0, compact ? 6 : 10);
+        _loginScroll.Margin = moon
+            ? new Thickness(Math.Max(0, width - reserved), compact ? 3 : 12, Math.Min(36, width * .03), compact ? 3 : 12)
+            : new Thickness();
+        _stage.SetSlot(0, 0, reserved);
     }
 
     private static Label LabelFor(string text, Control field)
@@ -242,7 +350,7 @@ internal sealed class CoopClientWindow : Window
 
     private Button Action(string label, Func<CancellationToken, Task> action, bool primary = false)
     {
-        var button = new Button { Content = label, IsDefault = primary, Margin = new(0, 0, 8, 4) };
+        var button = new Button { Content = label, IsDefault = primary, Margin = primary ? new Thickness() : new(0, 0, 8, 4) };
         button.SetResourceReference(StyleProperty, primary ? "PrimaryButton" : "GhostButton");
         button.Click += async (_, _) => await RunAsync(action);
         return button;
@@ -261,7 +369,7 @@ internal sealed class CoopClientWindow : Window
                 RemoteLink.StartSaved();
                 await VerifyAccessAsync(ct);
             });
-        if (_loginScroll.Visibility == Visibility.Visible)
+        if (_loginHost.Visibility == Visibility.Visible)
         {
             if (_showOnLoginFailure) OpenWindow();
             if (IsVisible && WindowState != WindowState.Minimized) PreferredLoginField().Focus();
@@ -352,7 +460,7 @@ internal sealed class CoopClientWindow : Window
         ct.ThrowIfCancellationRequested();
         _authorized = true;
         App.SetCoopClientAuthorizedSession(session);
-        _loginScroll.Visibility = Visibility.Collapsed;
+        _loginHost.Visibility = Visibility.Collapsed;
         _toolbar.Visibility = Visibility.Visible;
         _workspace.Visibility = Visibility.Visible;
         _status.Text = $"已登录 {RemoteLink.State.Username}";
@@ -489,7 +597,7 @@ internal sealed class CoopClientWindow : Window
         DetachModuleView();
         _toolbar.Visibility = Visibility.Collapsed;
         _workspace.Visibility = Visibility.Collapsed;
-        _loginScroll.Visibility = Visibility.Visible;
+        _loginHost.Visibility = Visibility.Visible;
     }
 
     internal async Task<IpcResponse> ExecuteCommandAsync(InvokeRequest request)

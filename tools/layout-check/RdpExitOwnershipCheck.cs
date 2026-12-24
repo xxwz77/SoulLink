@@ -70,6 +70,41 @@ secondClip.Release();
 Check(currentClip == null && !secondClip.IsClipped && clipRestorations == 2,
     "only the current owner retries and releases the cursor region");
 
+// A foreground game can replace a clip without moving the mouse or sending a WPF focus event.
+Rectangle desktop = new(-1920, 0, 3840, 1080);
+Rectangle? actual = desktop;
+int writes = 0;
+var clamp = new CursorClip.Ownership(() => actual, area =>
+{
+    writes++;
+    actual = area ?? desktop;
+    return true;
+}, () => desktop);
+object first = new(), next = new();
+Check(clamp.Ensure(null, firstRegion, false, out var applied, first) && clamp.StillOwns(first),
+    "initial RDP grant owns its OS clip");
+Check(!clamp.StillOwns(next) && clamp.StillOwns(first) && writes == 1,
+    "checking a stale capture cannot consume the active grant");
+actual = new Rectangle(800, 420, 1, 1);
+Check(!clamp.StillOwns(first) && !clamp.IsClipped, "foreign one-pixel clip revokes the RDP grant");
+clamp.ReleaseOwned(first);
+Check(actual == new Rectangle(800, 420, 1, 1) && writes == 1,
+    "release never clears a game's replacement clip");
+Check(!clamp.Ensure(null, firstRegion, false, out _, next) && writes == 1,
+    "new click does not overwrite another application's clip");
+actual = desktop;
+Check(clamp.Ensure(null, firstRegion, false, out _, next), "explicit recapture after focus returns");
+clamp.ReleaseOwned(first);
+Check(clamp.StillOwns(next) && writes == 2, "late release cannot unlock a newer identical capture");
+actual = null;
+Check(!clamp.StillOwns(next) && clamp.IsClipped, "unreadable OS state suspends input without discarding cleanup");
+actual = firstRegion;
+clamp.ReleaseOwned(next);
+Check(actual == desktop && !clamp.IsClipped && writes == 3, "retry releases a verified local clip");
+Check(clamp.Ensure(null, firstRegion, false, out _, next), "new acquisition before OS clears clip");
+actual = desktop;
+Check(!clamp.StillOwns(next) && writes == 4, "idle foreground change never reapplies a dropped clip");
+
 var firstMask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var secondMask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
 var otherInstanceMask = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);

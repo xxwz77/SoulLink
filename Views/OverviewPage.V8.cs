@@ -13,7 +13,7 @@ public partial class OverviewPage
     private bool _compactRows;
 
     // Ledger values belong to a game role. Two sessions can refer to the same role.
-    private sealed record IncomePartLine(string Label, string Amount, double Share, string Note);
+    private sealed record IncomePartLine(int IconIndex, string Label, string Amount, double Share, string Note);
     private sealed record IncomePickLine(string Label, string Amount);
 
     private sealed class IncomeTotals
@@ -32,7 +32,7 @@ public partial class OverviewPage
         {
             double share = _recorded > 0 ? Math.Clamp(100d * pair.Value / _recorded, 0, 100) : 0;
             string label = _labels.GetValueOrDefault(pair.Key) ?? "未分类";
-            return new IncomePartLine(label, pair.Value.ToString("N0"), share, $"{label} · {share:N2}%");
+            return new IncomePartLine((int)pair.Key, label, pair.Value.ToString("N0"), share, $"{label} · {share:N2}%");
         }).ToArray();
 
         public void Add((string Account, string Role) key, DailyMoraLedger.Composition? diary, long? exp)
@@ -144,7 +144,7 @@ public partial class OverviewPage
     private void Density_Click(object sender, RoutedEventArgs e)
     {
         _compactRows = !_compactRows;
-        AccountsList.Resources["AccountLineHeight"] = _compactRows ? 36d : 53d;
+        UpdateRowDensity();
         DensityButton.ToolTip = _compactRows ? "宽松行距" : "紧凑行距";
     }
 

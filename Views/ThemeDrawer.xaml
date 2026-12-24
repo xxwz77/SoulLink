@@ -62,7 +62,7 @@
                     </DockPanel>
                     <Slider x:Name="CardOpacity" Margin="0,6,0,11" Minimum="0" Maximum="100" IsSnapToTickEnabled="True"
                             SmallChange="1" TickFrequency="1" LargeChange="5" AutomationProperties.Name="卡片不透明度"/>
-                    <TextBlock x:Name="LiteNotice" Text="轻量模式下仅预览配色" FontSize="12" Margin="0,0,0,8"
+                    <TextBlock x:Name="LiteNotice" Text="轻量模式下月栖保留静态插画" FontSize="12" Margin="0,0,0,8"
                                Foreground="{DynamicResource TextSecondary}" Visibility="Collapsed"/>
                     <Grid>
                         <Grid.ColumnDefinitions>

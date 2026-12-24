@@ -11,6 +11,7 @@ using System.Windows.Input;
 using System.Windows.Threading;
 using SoulLink.Models;
 using SoulLink.Services;
+using SoulLink.Theme;
 
 namespace SoulLink.Views;
 
@@ -21,7 +22,8 @@ public partial class OverviewPage : UserControl
     private sealed record AccountSummary(string Caption, string Session, AgentDelivery Delivery, string Bgi, bool BgiRunning, string Group,
         string Ending = "—", string DogfoodExp = "—", string DogfoodMora = "—", string MoraIncome = "—",
         string Primogems = "—", string Rdp = "未连接", string SignIn = "—", bool CanOpenGroup = false, string UserName = "",
-        bool Online = false, bool Executing = false, bool NeedsAttention = false, bool HasIncome = false)
+        bool Online = false, bool Executing = false, bool NeedsAttention = false, bool HasIncome = false,
+        GroupProgress? Progress = null, bool Alternate = false)
     {
         public string DeliveryText => Delivery switch
         {
@@ -36,7 +38,9 @@ public partial class OverviewPage : UserControl
             : $"Windows 会话{Session} · {DeliveryText} · 画面 {Rdp}";
         public string Nickname => Caption.Equals(UserName, StringComparison.OrdinalIgnoreCase) ? "" : Caption;
         public string AccountLabel => Nickname.Length == 0 ? UserName : $"{UserName} · {Nickname}";
-        public string MonitorName => $"{AccountLabel}，{SessionDescription}，BetterGI {Bgi}，当前配置组 {Group}";
+        public string RouteDetail => Progress is { Detail.Length: > 0 } p && p.Detail != Group ? "  " + p.Detail : "";
+        public string GroupDescription => Progress is { } p ? $"{Group}{RouteDetail} · {p.Count}" : Group;
+        public string MonitorName => $"{AccountLabel}，{SessionDescription}，BetterGI {Bgi}，当前配置组 {GroupDescription}";
         public string AccessibleName => MonitorName + "，"
             + $"米游社签到 {SignIn}，今日 A/B 线 {Ending}，狗粮经验汇总 {DogfoodExp}，狗粮摩拉汇总 {DogfoodMora}，今日原石 {Primogems}，今日摩拉总收益 {MoraIncome}";
         public string DogfoodTotals => DogfoodExp == "—" && DogfoodMora == "—" ? "—" : $"{DogfoodExp} / {DogfoodMora}";
@@ -94,7 +98,9 @@ public partial class OverviewPage : UserControl
     public OverviewPage()
     {
         InitializeComponent();
-        AccountsList.Resources["AccountLineHeight"] = 53d;
+        MoonArt.Float(MoonGreeting);
+        SetResourceReference(MoonCardsProperty, "MoonCardsVisible");
+        UpdateRowDensity();
         var state = ConfigStore.LoadState();
         RestoreLogLevels(state);
         RestoreSplitterPosition(LogRow, AccountsRow, state.OverviewLogHeightFraction);
@@ -343,6 +349,7 @@ public partial class OverviewPage : UserControl
             if (account.Id == _selectedAccountId) focusedIncome?.Add(key, diary, dogfood.Exp);
             rows[index].Update(SummarizeAccount(account, state, primary == account) with
             {
+                Alternate = (index & 1) != 0,
                 HasIncome = dogfood.Exp.HasValue || dogfood.Mora.HasValue || mora != null || diary?.Primogems != null,
                 Ending = dogfood.RouteLabel,
                 DogfoodExp = dogfood.Exp?.ToString("N0") ?? "—",
@@ -408,6 +415,9 @@ public partial class OverviewPage : UserControl
         bool online = primary || (state?.HasSession == true && !disconnected);
         return new(account.Caption, session, delivery, bgi, running, group,
             Online: online, Executing: executing,
+            Progress: MoonArt.Decorated && !historical &&
+                BgiLogCenter.OverviewProgressFor(state, runtime, currentGroup?.Name ?? "") is { } p
+                    ? new GroupProgress(p.Current, p.Total, p.Detail) : null,
             NeedsAttention: !primary && (disconnected || (online && delivery is AgentDelivery.Disconnected or AgentDelivery.NotDelivered)),
             Rdp: primary ? "本机桌面" : RdpViewStatus.Get(account.Id).DesktopLabel,
             CanOpenGroup: historical ? latest != null : currentGroup.HasValue, UserName: AccountShortName(account));

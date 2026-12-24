@@ -13,7 +13,7 @@ namespace SoulLink.Views;
 
 public partial class OverviewPage
 {
-    private sealed record MoraPartRow(string Label, ImageSource Icon, string Tint, string Summary, string Share,
+    private sealed record MoraPartRow(int IconIndex, string Label, ImageSource Icon, string Tint, string Summary, string Share,
         double Progress, string EliteTiers);
     private static readonly (string Icon, string Tint, Int32Rect Bounds)[] MoraPartStyles =
     [
@@ -149,7 +149,7 @@ public partial class OverviewPage
         MoraCompositionParts.ItemsSource = parts.Select(part =>
         {
             int index = (int)part.Kind;
-            return new MoraPartRow(part.Label, MoraPartIcons.Value[index], MoraPartStyles[index].Tint,
+            return new MoraPartRow(index, part.Label, MoraPartIcons.Value[index], MoraPartStyles[index].Tint,
                 part.Summary, part.Share, part.Progress, part.TierDetails);
         }).ToArray();
         MoraCompositionNote.Text = string.Join("。", notes);

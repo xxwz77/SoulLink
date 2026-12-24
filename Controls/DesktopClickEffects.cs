@@ -9,7 +9,7 @@ namespace SoulLink.Controls;
 
 public sealed class DesktopClickEffects : FrameworkElement
 {
-    private enum Shape { Star, Pixel, Water, Petal, Firefly }
+    private enum Shape { Star, Pixel, Water, Petal, Firefly, Moon }
     private static readonly Geometry Star = Freeze(Geometry.Parse("M 0,-1 L .25,-.25 1,0 .25,.25 0,1 -.25,.25 -1,0 -.25,-.25 Z"));
     private static readonly Geometry Petal = Freeze(Geometry.Parse("M -1,.7 C -.96,-.62 -.06,-1.2 1,-.7 C .9,.5 .09,1.2 -1,.7 Z"));
 
@@ -37,6 +37,7 @@ public sealed class DesktopClickEffects : FrameworkElement
             "berry" or "L1" or "L2" or "L7" or "D2" or "P2" or "P4" or "P5" => Shape.Petal,
             "L3" or "L4" or "D3" or "D5" or "D6" or "D7" => Shape.Pixel,
             "D8" => Shape.Firefly,
+            "moon-light" or "moon-dark" => Shape.Moon,
             _ => Shape.Star
         };
 
@@ -71,10 +72,11 @@ public sealed class DesktopClickEffects : FrameworkElement
             for (int index = 0; index < _sparks.Length; index++)
             {
                 var tint = index % 3 == 0 ? accent : DesktopPalette.Mix(accent, Colors.White, index % 3 == 1 ? .45 : .76);
+                if (shape == Shape.Moon && index % 2 == 0) tint = Color.FromRgb(245, 195, 114);
                 _sparks[index] = new Particle(this, tint, shape, index);
             }
 
-            _frames = TickHub.RegisterVisualFrames(60, Advance);
+            _frames = TickHub.RegisterVisualFrames(shape == Shape.Moon ? 24 : 60, Advance);
             Draw(0);
         }
 
@@ -82,6 +84,7 @@ public sealed class DesktopClickEffects : FrameworkElement
         {
             var time = Stopwatch.GetElapsedTime(_started);
             if (time.TotalSeconds >= .60 ||
+                (_shape == Shape.Moon && (!ThemeManager.Palette.IsMoon || !NativeRdpWindowVisibility.CanPresent(_owner))) ||
                 DesktopPageRefresh.For(Window.GetWindow(_owner)) != DesktopDisplay.Focused ||
                 ThemeManager.AnimationsDisabled || App.Config?.Settings.DesktopClickParticles != true)
             {
@@ -147,9 +150,9 @@ public sealed class DesktopClickEffects : FrameworkElement
             double angle = index * Math.PI / 4 + .12 + random.NextDouble() * .38;
             double radius = 22 + random.NextDouble() * 30;
             _direction = new Vector(Math.Cos(angle) * radius, Math.Sin(angle) * radius - 9);
-            _size = 2.2 + random.NextDouble() * (shape == Shape.Star ? 4 : 2.9);
+            _size = 2.2 + random.NextDouble() * (shape is Shape.Star or Shape.Moon ? 4 : 2.9);
             _lifetime = .38 + random.NextDouble() * .21;
-            _rotation = shape is Shape.Petal or Shape.Star ? 90 + index * 33 : 0;
+            _rotation = shape is Shape.Petal or Shape.Star or Shape.Moon ? 90 + index * 33 : 0;
         }
 
         internal void DrawRing(double seconds)

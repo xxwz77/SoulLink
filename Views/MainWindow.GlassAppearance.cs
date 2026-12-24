@@ -22,7 +22,7 @@ public partial class MainWindow
     {
         if (!AllowGlassMotion) GlassResponseLayer.Clear();
         var settings = App.Config?.Settings;
-        int radius = ThemeManager.Palette.IsPlain || ThemeManager.Palette.IsBanner ? 0 : settings?.GlassFrost ?? 0;
+        int radius = ThemeManager.Palette.IsPlain || ThemeManager.Palette.IsBanner || ThemeManager.Palette.IsMoon ? 0 : settings?.GlassFrost ?? 0;
         if (radius == 0 || RenderCapability.Tier == 0)
         {
             FrostedArtwork.Visibility = Visibility.Collapsed;
@@ -73,7 +73,7 @@ public partial class MainWindow
             _glassQueued = false;
             if (!IsLoaded) return;
             var palette = ThemeManager.Palette;
-            if (_chromeFullscreen || !PageHost.IsVisible || palette.IsPlain ||
+            if (_chromeFullscreen || !PageHost.IsVisible || palette.IsPlain || palette.IsMoon ||
                 Backdrop.ActualWidth < 1 || Backdrop.ActualHeight < 1)
             {
                 if (GlassRelief.Fill != null)
@@ -155,6 +155,7 @@ public partial class MainWindow
             GlassResponseLayer.Press(e.GetPosition(GlassResponseLayer));
         }
         if (_chromeFullscreen || ConsoleView.ViewPage.IsVisible || ThemeManager.AnimationsDisabled ||
+            (ThemeManager.Palette.IsMoon && (!IsActive || Backdrop.PowerConstrained)) ||
             App.Config?.Settings.DesktopClickParticles != true || !IsClickEffectTarget(e.OriginalSource as DependencyObject)) return;
         ClickEffects.Play(e.GetPosition(ClickEffects), ThemeManager.Palette);
     }
