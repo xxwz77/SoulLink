@@ -56,31 +56,39 @@ internal static class DesktopInputThread
     }
 }
 
-// Only the UI publishes. Readers never ask WPF for properties or wait on its
-// dispatcher. Three missed refreshes invalidate the grant, including held capture.
+// Publish the owner and its timestamp together. Only a responsive UI can
+// renew a grant. The input and watchdog threads are strictly readers.
 internal sealed class InputSnapshot<T> where T : class
 {
-    internal const int RefreshHz = 10;
     internal const int ExpiryMs = 350;
-    private T? _current;
-    private long _updated;
-    internal void Publish(T? value)
+    private sealed record Sample(T Value, long At);
+    private Sample? _current;
+
+    internal void Publish(T? value) =>
+        Volatile.Write(ref _current, value == null ? null : new Sample(value, Environment.TickCount64));
+
+    internal T? Last => Volatile.Read(ref _current)?.Value;
+    internal T? Read() => Read(out _, out _);
+    internal T? Read(out T? observed) => Read(out observed, out _);
+    internal T? Read(out T? observed, out long age)
     {
-        Volatile.Write(ref _current, value);
-        Volatile.Write(ref _updated, Environment.TickCount64);
+        var sample = Volatile.Read(ref _current);
+        observed = sample?.Value;
+        age = sample == null ? 0 : Environment.TickCount64 - sample.At;
+        return age <= ExpiryMs ? observed : null;
     }
 
-    internal T? Read() => Read(out _);
-
-    // On expiry revoke only the value that was examined, never a new owner
-    // published by the UI in the meantime.
-    internal T? Read(out T? observed)
+    // Called only after rechecking the focused surface on the UI thread.
+    // Motion can help sustain a live grant but must never revive a stale one.
+    internal bool Touch(T owner)
     {
-        observed = Volatile.Read(ref _current);
-        long updated = Volatile.Read(ref _updated);
-        return Environment.TickCount64 - updated <= ExpiryMs &&
-            ReferenceEquals(observed, Volatile.Read(ref _current)) ? observed : null;
+        var sample = Volatile.Read(ref _current);
+        if (sample == null || !ReferenceEquals(sample.Value, owner)) return false;
+        long now = Environment.TickCount64;
+        long age = now - sample.At;
+        if (age > ExpiryMs) return false;
+        if (age >= TickHub.InputRefreshMs)
+            Volatile.Write(ref _current, new Sample(owner, now));
+        return true;
     }
-
-    internal T? Last => Volatile.Read(ref _current);
 }

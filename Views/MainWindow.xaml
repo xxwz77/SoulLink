@@ -280,6 +280,22 @@
                                                  Style="{StaticResource DesktopChoice}" Padding="9,4" Margin="2,0"
                                                  Click="RdpLayout_Click" AutomationProperties.Name="网格布局" />
                                 </StackPanel>
+                                <Button Content="快捷动作" Click="RdpQuickActions_Click" Padding="8,4" Margin="8,0,0,0"
+                                        Style="{StaticResource GhostButton}" ToolTip="按会话查看或新增快捷动作"
+                                        AutomationProperties.Name="快捷动作">
+                                    <Button.Resources>
+                                        <ControlTemplate x:Key="RdpActionsMenu" TargetType="ContextMenu">
+                                            <Border CornerRadius="16" Background="{TemplateBinding Background}"
+                                                    BorderBrush="{TemplateBinding BorderBrush}" BorderThickness="{TemplateBinding BorderThickness}"
+                                                    Padding="{TemplateBinding Padding}">
+                                                <ScrollViewer VerticalScrollBarVisibility="Auto" HorizontalScrollBarVisibility="Disabled"
+                                                              Focusable="False">
+                                                    <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle" />
+                                                </ScrollViewer>
+                                            </Border>
+                                        </ControlTemplate>
+                                    </Button.Resources>
+                                </Button>
                             </StackPanel>
                             <Grid HorizontalAlignment="Right" Margin="0,3,11,1"
                                   WindowChrome.IsHitTestVisibleInChrome="True">

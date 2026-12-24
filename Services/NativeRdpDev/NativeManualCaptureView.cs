@@ -94,7 +94,7 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
         Volatile.Write(ref _foreground,visible?1:0);
         bool focused=visible && _surface.IsKeyboardFocused;
         Volatile.Write(ref _hasFocus,focused?1:0);
-        if(!focused)Relock();
+        if(!focused)RelockForInput("窗口失焦或画面不可用");
         else if (Looking) MaintainLook(refreshBounds: true);
     }
 
@@ -104,9 +104,10 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
         Volatile.Write(ref _foreground,0);
         Volatile.Write(ref _hasFocus,0);
         _gate.Relock();
-        if(_surface.Dispatcher.CheckAccess())Relock();
+        void Release() => RelockForInput("连接已结束");
+        if(_surface.Dispatcher.CheckAccess())Release();
         else if(!_surface.Dispatcher.HasShutdownStarted)
-            _= _surface.Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(Relock));
+            _= _surface.Dispatcher.BeginInvoke(DispatcherPriority.Input,new Action(Release));
     }
 
     private NativeManualScope? ForegroundScope()=>Volatile.Read(ref _remoteMaskBlocking)==0 &&
@@ -116,9 +117,15 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
     {
         _surface.Dispatcher.VerifyAccess();
         if (Interlocked.Exchange(ref _remoteMaskBlocking, blocked ? 1 : 0) == (blocked ? 1 : 0)) return;
-        if (blocked) Relock();
+        if (blocked) RelockForInput("远端遮罩阻止输入");
         Refresh();
     }
+    internal void RelockForInput(string reason)
+    {
+        if (Looking) StopLook(reason);
+        Relock();
+    }
+
     internal void Relock()
     {
         if (Looking || _startingLook) StopLook();
@@ -152,7 +159,7 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
     private void OnVisualChanged(object sender,DependencyPropertyChangedEventArgs e)
     { if(!_surface.IsVisible || !_surface.IsEnabled)Relock();Refresh(); }
     private void OnFocus(object sender,KeyboardFocusChangedEventArgs e)=>Refresh();
-    private void OnLostFocus(object sender,KeyboardFocusChangedEventArgs e){Relock();Refresh();}
+    private void OnLostFocus(object sender,KeyboardFocusChangedEventArgs e){RelockForInput("窗口失去键盘焦点");Refresh();}
     private bool PointerInside(NativeManualScope scope)
     {
         var point=Mouse.GetPosition(_surface);
@@ -189,7 +196,6 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
         if(_windowHandle==0 || GetForegroundWindow()!=_windowHandle || NativeHotkey.HotkeysSuppressed ||
             !_surface.IsKeyboardFocused || ForegroundScope() is not {} scope)
         {
-            Relock();
             return null;
         }
         return _gate.Inspect(scope)==NativeManualCondition.Taken?scope:null;
@@ -236,6 +242,8 @@ internal sealed partial class NativeManualCaptureView : INativeSelectedManualVie
             if(action!=NativeManualAction.Move)Relock();
             return false;
         }
+        if (_gate.Inspect(scope) != NativeManualCondition.Taken ||
+            !NativeManualKeyboard.AcceptPointer(this, scope)) return false;
         return _gate.Enqueue(scope,new(action,button,0,pixel.X,pixel.Y,wheel));
     }
     private bool MapMouse(MouseEventArgs e,NativeManualScope scope,out (ushort X,ushort Y) pixel)

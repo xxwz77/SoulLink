@@ -4,32 +4,27 @@ using System.Threading.Tasks;
 
 namespace SoulLink.Services;
 
-// One login pass, shared by native and legacy automatic RDP submissions. Manual
-// connections and delivery to sessions that are already online never wait here.
+// Only an explicitly marked Windows login may initiate unattended updates.
 internal sealed class LoginStartup
 {
     internal const string Login = "--autostart";
     internal const string Resume = "--autostart-resume";
-    private readonly SemaphoreSlim _submit = new(1, 1);
-    private readonly int _spacing;
-    private long? _last;
     internal bool Waiting { get; private set; } = true;
     internal bool Resumed { get; }
     internal TimeSpan Timeout { get; }
 
-    private LoginStartup(bool resumed, int seconds, int spacing)
+    private LoginStartup(bool resumed, int seconds)
     {
         Resumed = resumed;
         Timeout = TimeSpan.FromSeconds(Math.Clamp(seconds, 3, 120));
-        _spacing = Math.Clamp(spacing, 0, 60) * 1000;
     }
 
-    internal static LoginStartup? Create(string[] args, bool enabled, int seconds, int spacing)
+    internal static LoginStartup? Create(string[] args, bool enabled, int seconds)
     {
         if (!enabled) return null;
         bool resume = Array.Exists(args, x => string.Equals(x, Resume, StringComparison.OrdinalIgnoreCase));
         return resume || Array.Exists(args, x => string.Equals(x, Login, StringComparison.OrdinalIgnoreCase))
-            ? new(resume, seconds, spacing) : null;
+            ? new(resume, seconds) : null;
     }
 
     // Return false when the installer owns the restart or the application is exiting.
@@ -64,9 +59,19 @@ internal sealed class LoginStartup
         Waiting = false;
         return true;
     }
+}
+
+// One queue per app start, including old login tasks with no arguments.
+// Native and legacy automatic submissions share it. Manual opens bypass it.
+internal sealed class StartupRdpQueue(int spacingSeconds)
+{
+    private readonly SemaphoreSlim _submit = new(1, 1);
+    private readonly int _spacing = Math.Clamp(spacingSeconds, 0, 60) * 1000;
+    private long? _last;
 
     internal async Task WaitForTurnAsync(CancellationToken ct)
     {
+        ct.ThrowIfCancellationRequested();
         if (_spacing == 0) return;
         await _submit.WaitAsync(ct);
         try

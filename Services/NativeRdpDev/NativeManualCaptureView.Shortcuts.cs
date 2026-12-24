@@ -160,6 +160,11 @@ internal sealed partial class NativeManualCaptureView
             }
             if (version!=_revision) return;
             if (!Current(scope)) { Relock(); return; }
+            if (!NativeManualKeyboard.AcceptPointer(this, scope))
+            {
+                if (_startingLook && version == _revision) Relock();
+                return;
+            }
             var pointerOwner = _lookPointer;
             _lookWatch = NativeManualKeyboard.WatchPointer(pointerOwner);
             _lookScope=scope;
@@ -168,6 +173,7 @@ internal sealed partial class NativeManualCaptureView
             _lookQueue=new LookInputQueue(()=>input,()=>speed>0?speed:Models.AppSettings.DefaultLookSensitivity,
                 previousCapture:_priorCapture);
             _lastMotion=Environment.TickCount64;
+            ApplicationLog.Write("rdp-debug","SoulLink RDP 进入自由视角");
             Picture?.RefreshConnectionInfo();
         }
         catch (Exception ex)
@@ -179,20 +185,24 @@ internal sealed partial class NativeManualCaptureView
     }
 
     private bool LookValid() => _lookInput?.Relay.IsConnected==true && _lookQueue?.Completion.IsCompleted==false &&
-        Current(_lookScope) && Environment.TickCount64-Math.Max(_lastMotion,LastKeyboardInputAt)<45000;
+        Current(_lookScope) && Environment.TickCount64-Math.Max(_lastMotion,LastKeyboardInputAt)<45000 &&
+        NativeManualKeyboard.AcceptPointer(this, _lookScope);
 
     private bool MaintainLook(bool refreshBounds)
     {
         if (!LookValid())
         {
-            if (Current(_lookScope)) StopLook();
-            else Relock();
+            if (!Looking) return false;
+            if (Current(_lookScope))
+                StopLook(_lookInput?.Relay.IsConnected != true ? "相对输入通道断开" :
+                    _lookQueue?.Completion.IsCompleted != false ? "相对输入已结束" : "空闲超时");
+            else RelockForInput("前台焦点或画面接管已失效");
             return false;
         }
         if (_lookPointer is { } pointer && (refreshBounds ? pointer.Update() :
             GetCursorPos(out var position) && pointer.KeepInside(position))) return true;
         // 无法恢复系统裁剪时，不让失去保护的画面继续接收键鼠。
-        Relock();
+        RelockForInput("鼠标范围已失效");
         return false;
     }
 
@@ -203,8 +213,9 @@ internal sealed partial class NativeManualCaptureView
         _lookQueue?.EnqueueMove(dx,dy);
     }
 
-    private void StopLook()
+    private void StopLook(string reason = "切换或释放接管")
     {
+        if (Looking) ApplicationLog.Write("rdp-debug", $"SoulLink RDP 退出自由视角（{reason}）");
         ++_revision;
         _startingLook=false;
         if (Looking && GetCursorPos(out var position)) _pointerGesture.BeginPointerTracking(position, true);

@@ -1,4 +1,5 @@
 using System.Drawing;
+using System.Diagnostics;
 using System.Windows.Threading;
 
 namespace SoulLink.Services;
@@ -51,7 +52,7 @@ internal static class DesktopInputThreadCheck
         Check(LowLevelKeyboardHook.InstalledOn != thread && LowLevelKeyboardHook.InstalledOn?.IsBackground == true,
             "installation off UI thread");
         Check(!Key(30,true) && !Key(30,false) && view.Releases == 0, "pending takeover passes input without cancelling");
-        ui.Invoke(() => { view.Taken = true; TickHub.Pulse!(); });
+        ui.Invoke(() => { view.Taken = true; NativeManualKeyboard.Activated(view); });
         Check(Key(30,true) && Key(30,false), "accepted pair");
         Drain();
         Check(view.Edges.SequenceEqual(new[] { NativeManualAction.KeyDown, NativeManualAction.KeyUp }),
@@ -64,7 +65,7 @@ internal static class DesktopInputThreadCheck
         using var resume = new ManualResetEventSlim();
         ui.BeginInvoke(new Action(() =>
         {
-            TickHub.Pulse!();
+            NativeManualKeyboard.Activated(view);
             mouse.Publish(new());
             blocked.Set();
             resume.Wait(TimeSpan.FromSeconds(5));
@@ -106,6 +107,57 @@ internal static class DesktopInputThreadCheck
         Check(active == area, "expired owner cannot undo newer clip at same coordinates");
         clip.ReleaseOwned(second);
         Check(active == desktop, "current owner can free clip");
+        // Keep the Input queue non-empty long enough to starve the old Background
+        // pulse. The UI remains responsive. No input may need to arrive to keep
+        // the current authorization alive.
+        Start();
+        int baseline = view.Releases, pulses = 0, moves = 0;
+        using var complete = new ManualResetEventSlim();
+        IDisposable? observe = null;
+        ui.Invoke(() =>
+        {
+            observe = TickHub.RegisterInputRefresh(ui, () => pulses++);
+            var busy = Stopwatch.StartNew();
+            void Input()
+            {
+                moves++;
+                Thread.SpinWait(4000);
+                if (busy.ElapsedMilliseconds < 1200)
+                    ui.BeginInvoke(DispatcherPriority.Input, (Action)Input);
+                else complete.Set();
+            }
+            ui.BeginInvoke(DispatcherPriority.Input, (Action)Input);
+        });
+        Check(complete.Wait(5000), "sustained input finished");
+        Drain();
+        Check(pulses >= 5 && moves > 50 && view.Releases == baseline && Key(35,true) && Key(35,false),
+            $"1200ms of continuous input preserved grant ({pulses} pulses, {moves} events)");
+        Drain();
+        ui.Invoke(() =>
+        {
+            observe!.Dispose();
+            Check(NativeManualKeyboard.AcceptPointer(view,new(1)), "valid pointer");
+            Check(!NativeManualKeyboard.AcceptPointer(view,new(2)) && view.Releases == baseline + 1,
+                "changed scope revoked pointer");
+        });
+        int stopped = pulses;
+        Start();
+        ui.Invoke(() =>
+        {
+            Thread.Sleep(460);
+            Check(!NativeManualKeyboard.AcceptPointer(view,new(1)), "stale pointer cannot revive grant");
+        });
+        Drain();
+        Check(pulses == stopped && view.Releases == baseline + 2, "no pulse after disposal, single release");
+        var lease = new InputSnapshot<object>();
+        var token = new object();
+        lease.Publish(token);
+        Check(!lease.Touch(new object()), "foreign owner cannot renew");
+        Thread.Sleep(390);
+        Check(!lease.Touch(token) && lease.Read() == null, "expiry survives motion");
+        lease.Publish(token);
+        lease.Publish(null);
+        Check(!lease.Touch(token), "withdrawn grant cannot be revived by input");
         ui.InvokeShutdown();
         Check(thread.Join(2000), "isolated UI shut down");
     }
@@ -143,6 +195,13 @@ internal sealed class NativeManualCaptureView(Dispatcher ui)
         Edges.Add(evt.Action);
         return true;
     }
+    internal string LastReason = "";
+    internal void RelockForInput(string reason)
+    {
+        LastReason = reason;
+        Relock();
+    }
+
     internal void Relock()
     {
         ui.VerifyAccess();
@@ -172,14 +231,7 @@ internal sealed class LowLevelKeyboardHook : IDisposable
     }
     public void Dispose() => DesktopInputThread.Remove(Uninstall);
 }
-internal sealed class TickHub : IDisposable
+internal static class App
 {
-    internal static Action? Pulse;
-    internal static IDisposable RegisterBackground(string name, int seconds, Action action) => new TickHub();
-    internal static IDisposable RegisterVisualFrames(int fps, Action<TimeSpan> pulse)
-    {
-        Pulse = () => pulse(default);
-        return new TickHub();
-    }
-    public void Dispose() => Pulse = null;
+    internal static void AppendErrorLog(string context, Exception error) => throw new Exception(context, error);
 }

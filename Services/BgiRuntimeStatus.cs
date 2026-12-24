@@ -148,7 +148,11 @@ internal static class BgiRuntimeStatus
                 && Environment.TickCount64 - entry.UpdatedAt <= SnapshotLifetimeMs ? entry.Value : null;
     }
 
-    internal static Activity ExecutionActivity(AccountState? state)
+    internal static Activity ExecutionActivity(AccountState? state) =>
+        state is { Bound: true, LocalRuntimeSource: true, LanLogSource: false, SessionState: "Active" } &&
+            RdpSessionWork.Active(state.AccountId, state.SessionId) ? Activity.Active : BetterGiActivity(state);
+
+    private static Activity BetterGiActivity(AccountState? state)
     {
         if (state is not { HasSession: true, Bound: true }
             || !string.Equals(state.SessionState, "Active", StringComparison.OrdinalIgnoreCase))
@@ -182,7 +186,7 @@ internal static class BgiRuntimeStatus
         if (!AccountStateCenter.IsSnapshotCurrent || !MatchesLocalRdpState(state, accountId, login, sessionId, logonFileTime))
             return Activity.Unknown;
         RefreshVisible(state);
-        var activity = ExecutionActivity(state);
+        var activity = BetterGiActivity(state);
         if (activity == Activity.Idle) ObserveExternalStartup(state);
         return activity;
     }
@@ -212,6 +216,7 @@ internal static class BgiRuntimeStatus
     internal static RemotePauseCandidate? ReadRemotePauseCandidate(string accountId, string login,
         RdpSessionOperation.Session session, bool allowAbsent)
     {
+        if (RdpSessionWork.Active(new(accountId, session.Id, session.LogonTime))) return null;
         if (RemotePauseTarget(accountId, login, session.Id) is { } running) return new(running);
         if (!allowAbsent) return null;
         var state = AccountStateCenter.Get(accountId);

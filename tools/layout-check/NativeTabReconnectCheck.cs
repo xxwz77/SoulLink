@@ -12,6 +12,7 @@ internal static class NativeTabReconnectCheck
 
     internal static async Task RunAsync()
     {
+        await CheckInitialLoginRetryAsync();
         await CheckAutomationAsync();
         await CheckManagedRecoveryAsync();
         await CheckGraphicsFallbackAsync();
@@ -1014,14 +1015,115 @@ internal static class NativeTabReconnectCheck
         await resumed.RetireAsync();
     }
 
+    private static async Task CheckInitialLoginRetryAsync()
+    {
+        var activation = NativeRdpInitialNegotiation.ReadLoginOutcome(0x307);
+        Check(activation == NativeLoginOutcome.AuthenticationOrActivationRejected &&
+            NativeRdpInitialNegotiation.ReadLoginOutcome(0x306) == NativeLoginOutcome.Unknown,
+            "only the specific 0x307 activation result enters the initial login review");
+        Check(LocalLoginRetry.AccountReady(0, 0, 0, uint.MaxValue, 100) &&
+            !LocalLoginRetry.AccountReady(0, 1, 0, uint.MaxValue, 100) &&
+            !LocalLoginRetry.AccountReady(0, uint.MaxValue, 0, uint.MaxValue, 100) &&
+            !LocalLoginRetry.AccountReady(2, 0, 0, uint.MaxValue, 100) &&
+            !LocalLoginRetry.AccountReady(16, 0, 0, uint.MaxValue, 100) &&
+            !LocalLoginRetry.AccountReady(0, 0, 1, uint.MaxValue, 100) &&
+            !LocalLoginRetry.AccountReady(0, 0, 0, 100, 100),
+            "initial login retry rejects bad password counts, lockout, disabled and expired accounts");
+
+        static RdpReconnectSession.Review Empty(SoulLinkNativeTarget _, Session? expected, Stage stage) =>
+            Evaluate([], expected, stage);
+        var queue = new StartupRdpQueue(1);
+        await queue.WaitForTurnAsync(default);
+        long start = Environment.TickCount64;
+        var recovered = new Provider(Local, first: activation, reconnected: Login);
+        var delays = new List<TimeSpan>();
+        var tab = Start(recovered, Empty, delay: (delay, _) =>
+        {
+            Check(recovered.Retired == 1, "initial login failure releases the first worker before waiting");
+            delays.Add(delay);
+            return Task.CompletedTask;
+        }, startupQueue: queue, canRetryLogin: target => target == Local);
+        await WaitFor(tab, NativeTabState.Connected, 2);
+        Check(delays.SequenceEqual([TimeSpan.FromSeconds(5)]) && Environment.TickCount64 - start >= 950 &&
+            recovered.Credentials == 2 && recovered.Dials == 2 && recovered.GraphicsAdvances == 0 &&
+            recovered.DialAuthorizations.SequenceEqual([true, true]),
+            "initial login retry respects the shared boot queue and verifies a new stream with the same grant");
+        await tab.RetireAsync();
+
+        var exhausted = new Provider(Local, graphicsOutcomes: [activation]);
+        var limited = Start(exhausted, Empty, canRetryLogin: _ => true);
+        var limit = await WaitFor(limited, NativeTabState.Failed, 2);
+        Check(exhausted.Dials == 2 && exhausted.Credentials == 2 && exhausted.GraphicsAdvances == 0 &&
+            limit.ReconnectRefusal != null, "repeated 0x307 stops after a single initial login retry");
+
+        foreach (var (outcome, intent, state) in new[]
+        {
+            (NativeLoginOutcome.SavedCredentialRejected, NativeTabIntent.Auto, NativeTabState.AuthenticationRejected),
+            (NativeLoginOutcome.Unknown, NativeTabIntent.Auto, NativeTabState.Failed),
+            (activation, NativeTabIntent.Manual, NativeTabState.Failed),
+            (activation, NativeTabIntent.ScopedLogin, NativeTabState.Failed)
+        })
+        {
+            var denied = new Provider(Local, first: outcome);
+            var blocked = Start(denied, Empty, intent, canRetryLogin: _ => true);
+            await WaitFor(blocked, state);
+            Check(denied.Dials == 1 && denied.Credentials == 1, $"{intent} {outcome} has no initial login retry");
+        }
+        var remote = new Provider(Local with { LocalDelivery = false, Host = "rdp.example.invalid" }, first: activation);
+        await WaitFor(Start(remote, Empty, canRetryLogin: _ => true), NativeTabState.Failed);
+        Check(remote.Dials == 1, "remote 0x307 never uses a local account check to authorize retry");
+        var original = new Provider(Local, first: activation);
+        var restoring = Start(original, (_, expected, stage) => Evaluate([Detached], expected, stage),
+            singleSession: true, expectedLogin: Detached, canRetryLogin: _ => true);
+        await WaitFor(restoring, NativeTabState.Failed);
+        Check(original.Dials == 1, "a failed pinned reconnect cannot become a cold login");
+
+        foreach (string change in new[] { "bad password", "locked later", "existing", "appeared", "revoked", "unknown account" })
+        {
+            var provider = new Provider(Local, first: activation);
+            bool delayed = false;
+            var guarded = Start(provider, (_, expected, stage) =>
+                Evaluate(change == "existing" && provider.Credentials > 0 || change == "appeared" && delayed
+                    ? [Login] : [], expected, stage),
+                delay: (_, _) =>
+                {
+                    delayed = true;
+                    if (change == "revoked") provider.BackgroundApprovalAvailable = false;
+                    return Task.CompletedTask;
+                }, canRetryLogin: _ => change switch
+                {
+                    "unknown account" => throw new InvalidOperationException(),
+                    "bad password" => false,
+                    "locked later" => !delayed,
+                    _ => true
+                });
+            await WaitFor(guarded, change switch
+            {
+                "revoked" => NativeTabState.TargetChanged,
+                "appeared" or "existing" => NativeTabState.ReconnectBlocked,
+                _ => NativeTabState.Failed
+            });
+            Check(provider.Dials == 1 && provider.Credentials == 1 &&
+                delayed == (change is "appeared" or "revoked" or "locked later"), $"initial login retry stops on {change}");
+        }
+        var cancelled = new Provider(Local, first: activation);
+        var pending = Start(cancelled, Empty, delay: (_, ct) => Task.Delay(Timeout.Infinite, ct), canRetryLogin: _ => true);
+        await WaitFor(pending, NativeTabState.RetryWaiting);
+        await pending.RetireAsync();
+        Check(cancelled.Dials == 1 && pending.ReadStatus().State == NativeTabState.Cancelled,
+            "retiring the tab cancels the initial login retry");
+    }
+
     private static NativeTabLifecycle Start(Provider provider,
         Func<SoulLinkNativeTarget, Session?, Stage, RdpReconnectSession.Review> inspect, NativeTabIntent intent = NativeTabIntent.Auto,
         bool allowAuto = true, Func<bool>? current = null, Func<TimeSpan, CancellationToken, Task>? delay = null,
-        Session? passwordLogin = null, bool singleSession = false, Session? expectedLogin = null)
+        Session? passwordLogin = null, bool singleSession = false, Session? expectedLogin = null,
+        StartupRdpQueue? startupQueue = null, Func<SoulLinkNativeTarget, bool>? canRetryLogin = null)
     {
         var tab = new NativeTabLifecycle(provider, new(), provider.Target, current ?? (() => true), () =>
             { Interlocked.Increment(ref provider.StartupReads); return allowAuto; },
-            delay ?? ((_, _) => Task.CompletedTask), inspect, () => singleSession);
+            delay ?? ((_, _) => Task.CompletedTask), inspect, () => singleSession,
+            startupQueue: startupQueue, canRetryLogin: canRetryLogin);
         Check(tab.TryStart(intent, passwordLogin, expectedLogin), "start authorized native tab fixture");
         return tab;
     }

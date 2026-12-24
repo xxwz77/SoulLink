@@ -277,6 +277,10 @@ public partial class OverviewPage
             LogBus.Write(result.Passed ? LogLevel.Ok : LogLevel.Info, $"手动运行「{flow.DisplayName}」", result.Message);
             FlowResult.Report(flow, result);
         }
+        catch (OperationCanceledException canceled)
+        {
+            FlowResult.ReportError(flow, canceled);
+        }
         catch (Exception error)
         {
             App.AppendErrorLog("OverviewFlowRunOnce", error);

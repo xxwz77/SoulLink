@@ -6,8 +6,14 @@ namespace SoulLink.Services;
 
 // Demand-driven by the existing RDP transport loop. The process or pipe
 // probe stays off the sole socket worker and never overlaps.
-internal sealed class NativeBgiRemoteIdle(NativeTabLogoffCommand.Owner owner,EnduranceAttempt attempt)
+internal sealed class NativeBgiRemoteIdle(NativeTabLogoffCommand.Owner owner,EnduranceAttempt attempt) : IDisposable
 {
+    private readonly RdpSessionWork.Output _output = new(new(owner.Peer.Approval.Target.AccountId,
+        owner.Windows.Id, owner.Windows.LogonTime));
+
+    internal void ObserveOutput(DevNativeOutputState? state) => _output.Observe(state);
+    public void Dispose() => _output.Dispose();
+
     private static readonly TimeSpan FreshLimit=TimeSpan.FromMilliseconds(350);
     private static readonly TimeSpan LiveDelay=TimeSpan.FromMilliseconds(100);
     private static readonly TimeSpan RetryDelay=TimeSpan.FromMilliseconds(350);
@@ -56,6 +62,6 @@ internal sealed class NativeBgiRemoteIdle(NativeTabLogoffCommand.Owner owner,End
         }
         if(_sample is not {} sample)return null;
         var age=time.GetElapsedTime(sample,now);
-        return age>=TimeSpan.Zero && age<=FreshLimit?new(attempt,sample,true):null;
+        return age>=TimeSpan.Zero && age<=FreshLimit && _output.TryPause()?new(attempt,sample,true):null;
     }
 }

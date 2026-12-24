@@ -23,8 +23,9 @@ internal sealed class NativeManualKeyboard
 
     private sealed record Grant(NativeManualCaptureView View, NativeManualScope Scope, ulong Capture)
     {
-        internal int Revoked;
-        internal bool Active => Volatile.Read(ref Revoked) == 0 && View.HasKeyboardForeground();
+        internal string? Revoked;
+        internal string? Failure => Volatile.Read(ref Revoked) ??
+            (View.HasKeyboardForeground() ? null : "窗口失焦或接管已停用");
     }
 
     private NativeManualKeyboard()
@@ -65,16 +66,40 @@ internal sealed class NativeManualKeyboard
     {
         var keyboard = _currentThread;
         if (keyboard == null || !ReferenceEquals(keyboard._owner, view)) return;
-        keyboard._pulse ??= TickHub.RegisterVisualFrames(InputSnapshot<Grant>.RefreshHz, _ => keyboard.Refresh());
+        keyboard._pulse ??= TickHub.RegisterInputRefresh(keyboard._ui, keyboard.Refresh);
         keyboard.Refresh();
+    }
+
+    // This runs on the owning dispatcher, after checking the actual input scope.
+    // Sometimes the transport finishes unlocking before the first periodic tick.
+    internal static bool AcceptPointer(NativeManualCaptureView view, NativeManualScope scope)
+    {
+        var keyboard = _currentThread;
+        if (keyboard == null || !ReferenceEquals(view, keyboard._owner)) return false;
+        if (keyboard._grant.Last == null) keyboard.Refresh();
+        var grant = keyboard._grant.Last;
+        if (grant == null || !ReferenceEquals(grant.View, view)) return false;
+        if (grant.Failure is { } failure) view.RelockForInput(failure);
+        else if (!scope.SameOwner(grant.Scope)) view.RelockForInput("画面或连接代次变化");
+        else if (!keyboard._grant.Touch(grant)) view.RelockForInput("指针授权已过期");
+        else return true;
+        return false;
     }
 
     internal static IDisposable WatchPointer(object owner)
     {
         var keyboard = _currentThread!;
+        var exact = keyboard._grant.Last;
         return TickHub.RegisterBackground("NativeRdp.Pointer", 1, () =>
         {
-            if (keyboard._grant.Read()?.Active != true) CursorClip.Clip.ReleaseOwned(owner);
+            var active = keyboard._grant.Read(out var observed, out var age);
+            if (exact != null && ReferenceEquals(exact, observed))
+            {
+                var failure = exact.Failure;
+                if (active != null && failure == null) return;
+                keyboard.Revoke(exact, failure ?? $"后台检查发现授权刷新超时 {age} ms");
+            }
+            CursorClip.Clip.ReleaseOwned(owner);
         });
     }
 
@@ -83,11 +108,17 @@ internal sealed class NativeManualKeyboard
         if (_owner is not { } view) return;
         var previous = _grant.Last;
         if (previous == null && view.InspectManualInput() == NativeManualCondition.Unlocking) return;
-        if (view.ReadKeyboardScope() is not { } scope || !ReferenceEquals(view, _owner) ||
-            previous != null && (!previous.Active || !scope.SameOwner(previous.Scope) || _grant.Read() == null))
+        if (view.ReadKeyboardScope() is not { } scope || !ReferenceEquals(view, _owner))
         {
-            if (ReferenceEquals(view, _owner)) view.Relock();
+            if (ReferenceEquals(view, _owner)) view.RelockForInput("前台焦点或画面接管已失效");
             return;
+        }
+        if (previous != null)
+        {
+            var reason = previous.Failure;
+            if (reason == null && !scope.SameOwner(previous.Scope)) reason = "画面或连接代次变化";
+            if (reason == null && _grant.Read(out _, out var age) == null) reason = $"界面授权刷新超时 {age} ms";
+            if (reason != null) { view.RelockForInput(reason); return; }
         }
         _grant.Publish(previous ?? new Grant(view, scope, _capture));
     }
@@ -103,12 +134,12 @@ internal sealed class NativeManualKeyboard
         DesktopInputThread.Remove(keyboard.StopIfReleased);
     }
 
-    private void Revoke(Grant grant)
+    private void Revoke(Grant grant, string reason)
     {
-        if (Interlocked.Exchange(ref grant.Revoked, 1) != 0) return;
+        if (Interlocked.CompareExchange(ref grant.Revoked, reason, null) != null) return;
         _ui.BeginInvoke(DispatcherPriority.Input, new Action(() =>
         {
-            if (ReferenceEquals(_grant.Last, grant)) grant.View.Relock();
+            if (ReferenceEquals(_grant.Last, grant)) grant.View.RelockForInput(reason);
         }));
     }
 
@@ -120,12 +151,12 @@ internal sealed class NativeManualKeyboard
         {
             if (!ReferenceEquals(_grant.Last, grant)) return;
             var view = grant.View;
-            if (!grant.Active || _grant.Read() == null || Environment.TickCount64 - posted > InputSnapshot<Grant>.ExpiryMs ||
-                view.ReadKeyboardScope() is not { } scope || !scope.SameOwner(grant.Scope))
-            {
-                if (ReferenceEquals(_grant.Last, grant)) view.Relock();
-                return;
-            }
+            if (grant.Failure is { } reason) { view.RelockForInput(reason); return; }
+            if (Environment.TickCount64 - posted > InputSnapshot<Grant>.ExpiryMs)
+            { view.RelockForInput("键盘输入已过期"); return; }
+            if (view.ReadKeyboardScope() is not { } scope || !scope.SameOwner(grant.Scope))
+            { view.RelockForInput("键盘焦点或画面代次变化"); return; }
+            if (!_grant.Touch(grant)) { view.RelockForInput("键盘授权已过期"); return; }
             if (!view.LocalKey(scope, key, evt, repeat, modifiers) && !view.QueueKeyboard(scope, evt, repeat))
                 view.Relock();
         }));
@@ -140,10 +171,11 @@ internal sealed class NativeManualKeyboard
             return false;
         }
         if (!TryScanCode(key, out var code, out var flags)) return false;
-        var grant = _grant.Read(out var observed);
-        if (grant == null || !grant.Active)
+        var grant = _grant.Read(out var observed, out var age);
+        var failure = observed?.Failure;
+        if (grant == null || failure != null)
         {
-            if (observed != null) Revoke(observed);
+            if (observed != null) Revoke(observed, failure ?? $"键盘授权刷新超时 {age} ms");
             grant = null;
         }
         bool suppress = _presses.Handle(code, flags, key.Down, grant?.Capture ?? 0,

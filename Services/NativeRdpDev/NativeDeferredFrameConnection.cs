@@ -283,6 +283,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         {
             Volatile.Write(ref _manualBlockedForVisual,1);
             Volatile.Write(ref _windowsOwner,null);
+            _remoteIdle?.Dispose();
             _ended.TrySetResult(result);
             WriteHealth("receive-ended", Environment.TickCount64);
             _presentation.Dispose();
@@ -326,6 +327,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                     _timing.ReadFrameAsync(_native,plan,_lifetime.Token)).ConfigureAwait(false);
                 using var frame=next.Frame;
                 if(next.Attempt!=_native.Attempt)return NativeTabDisconnect.Unknown;
+                _remoteIdle?.ObserveOutput(next.Output?.State);
                 _health.Poll(Environment.TickCount64,next.AcceptedPdus,
                     _native is DevSustainSession session ? session.DecodedSequence : frame?.Revision ?? 0);
                 if(InputTrace.Enabled && (requestedRemotePause || reportedOutput!=null))
@@ -392,6 +394,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         if(owner!=null)
         {
             Volatile.Write(ref _windowsOwner,null);
+            _remoteIdle?.Dispose();
             _remoteIdle=null;
             _presentation.SetVerifiedRemoteOwner(false);
         }

@@ -1078,7 +1078,7 @@ namespace SoulLink.Views
                 var sess = _selectedSession?.Session;
                 if (sess == null) return;
 
-                SetRunHint("正在运行「" + flow.DisplayName + "」…", true);
+                SetRunHint("正在运行「" + flow.DisplayName + "」…", null);
 
                 var result = await FlowRunner.RunAsync(flow, sess.Id, App.Config, manual: true, bringToForeground: true);
                 ConfigStore.Save(App.Config);
@@ -1088,12 +1088,21 @@ namespace SoulLink.Views
                     "手动运行「" + flow.DisplayName + "」", result.Message);
 
                 SetRunHint(result.Message, result.OutcomeUnknown ? null : result.Passed);
-                RefreshAutomationList();
+            }
+            catch (OperationCanceledException canceled)
+            {
+                SetRunHint("运行已取消", null);
+                FlowResult.ReportError(flow, canceled);
             }
             catch (Exception ex)
             {
                 LogBus.Error("手动运行失败：" + ex.Message);
+                SetRunHint("运行失败", false);
                 FlowResult.ReportError(flow, ex);
+            }
+            finally
+            {
+                RefreshAutomationList();
             }
         }
 

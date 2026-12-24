@@ -1235,17 +1235,17 @@ namespace SoulLink.Views
             bool enabled = StartupUpdateCheck.IsChecked == true;
             int timeout = previous.StartupUpdateTimeoutSeconds;
             int spacing = previous.StartupRdpSpacingSeconds;
-            if (enabled && (!TryReadStartupSeconds(StartupUpdateTimeoutBox, AppSettings.MinimumStartupUpdateTimeoutSeconds,
-                    AppSettings.MaximumStartupUpdateTimeoutSeconds, "更新检查限时", out timeout) ||
-                !TryReadStartupSeconds(StartupRdpSpacingBox, AppSettings.MinimumStartupRdpSpacingSeconds,
-                    AppSettings.MaximumStartupRdpSpacingSeconds, "RDP 启动间隔", out spacing))) return;
+            if (enabled && !TryReadStartupSeconds(StartupUpdateTimeoutBox, AppSettings.MinimumStartupUpdateTimeoutSeconds,
+                    AppSettings.MaximumStartupUpdateTimeoutSeconds, "更新检查限时", out timeout)) return;
+            if (!TryReadStartupSeconds(StartupRdpSpacingBox, AppSettings.MinimumStartupRdpSpacingSeconds,
+                    AppSettings.MaximumStartupRdpSpacingSeconds, "RDP 启动间隔", out spacing)) return;
 
             _startupUpdateSaving = true;
             try
             {
                 if (previous != (enabled, timeout, spacing))
                 {
-                    StartupUpdateStatus.Text = "正在保存自启更新设置…";
+                    StartupUpdateStatus.Text = "正在保存自启设置…";
                     (settings.CheckUpdatesBeforeAutoConnect, settings.StartupUpdateTimeoutSeconds, settings.StartupRdpSpacingSeconds) =
                         (enabled, timeout, spacing);
                     try { await ConfigStore.SaveConfirmedAsync(config); }
@@ -1253,7 +1253,7 @@ namespace SoulLink.Views
                     {
                         (settings.CheckUpdatesBeforeAutoConnect, settings.StartupUpdateTimeoutSeconds, settings.StartupRdpSpacingSeconds) = previous;
                         App.AppendErrorLog("StartupUpdatePreference", error);
-                        StartupUpdateStatus.Text = "未能保存自启更新设置。请检查配置目录权限后重试。";
+                        StartupUpdateStatus.Text = "未能保存自启设置。请检查配置目录权限后重试。";
                         return;
                     }
                 }
@@ -1261,7 +1261,7 @@ namespace SoulLink.Views
                 if (!ReferenceEquals(config, App.Config)) return;
                 if (!enabled)
                 {
-                    StartupUpdateStatus.Text = "已关闭自启动时优先检查更新。";
+                    StartupUpdateStatus.Text = $"已保存，下次启动时自动连接 RDP 的间隔为 {spacing} 秒。自启时不优先检查更新。";
                     return;
                 }
 

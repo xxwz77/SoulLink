@@ -30,7 +30,12 @@ public sealed class ManualFlowResultButton : Button
     }
 
     internal void ReportError(AutomationFlow flow, Exception error)
-        => Present(flow, "运行失败", error.Message, true);
+    {
+        if (error is OperationCanceledException)
+            Present(flow, "运行已取消", "已取消本次手动运行。", false);
+        else
+            Present(flow, "运行失败", error.Message, true);
+    }
 
     private void Present(AutomationFlow flow, string summary, string detail, bool error)
     {

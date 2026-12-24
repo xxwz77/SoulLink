@@ -117,6 +117,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
         _initialPictureSetting=initialPictureSetting;
         _lifecycle = new(provider.Bind(exact, _view), fence, exact, current, automatic,
             inspectWindowsReconnect: inspectWindowsReconnect,
+            startupQueue: App.StartupRdp,
             checkCurrentAsync: (check, token) => NativeRdpReadyCheck.IsCurrentAsync(Dispatcher, check, token));
         _status.SetResourceReference(StyleProperty, "Caption");
         System.Windows.Automation.AutomationProperties.SetLiveSetting(_status,System.Windows.Automation.AutomationLiveSetting.Polite);
@@ -565,7 +566,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
                 NativeTabState.Connected => "正在等待完整画面…",
                 NativeTabState.RetryWaiting when s.PictureRecovery != NativePictureRecoveryReason.None =>
                     $"画面恢复超时或呈现失败，{s.Delay.TotalSeconds:0} 秒后自动重连（第 {s.Attempt + 1} 次连接）。",
-                NativeTabState.RetryWaiting => $"连接中断，{s.Delay.TotalSeconds:0} 秒后重试。",
+                NativeTabState.RetryWaiting => $"连接未完成，等待 {s.Delay.TotalSeconds:0} 秒后排队重试（第 {s.Attempt + 1} 次连接）。",
                 NativeTabState.TargetChanged => "账号或连接设置已变化，已断开。",
                 NativeTabState.NeedsTargetApproval => "无法核验当前 RDP 连接配置。请检查账号设置。",
                 NativeTabState.PeerRejected => "RDP 对端核验失败，未连接。",
@@ -844,9 +845,12 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
                 verified.Peer.Approval.Target.Profile, verified.Windows.Id, verified.Windows.LogonTime)
             : BgiRuntimeStatus.Activity.Unknown;
         int bgiIdleSeconds=_bgiIdleSeconds?.Invoke()??Models.Account.DefaultRdpBgiIdleSeconds;
-        var bgi=_autoBgiIdle.Observe(activity,now,bgiIdleSeconds);
+        bool workerActive=login is {} bound && RdpSessionWork.Active(new(bound.Peer.Approval.Target.AccountId,
+            bound.Windows.Id, bound.Windows.LogonTime));
+        var bgi=_autoBgiIdle.Observe(activity,now,bgiIdleSeconds,workerActive);
         if (bgi != _autoBgi && login is {} observed)
-            ApplicationLog.Write("RDP", $"SoulLink RDP 自动判定 · BetterGI {bgi.Activity} · " +
+            ApplicationLog.Write("RDP", bgi.WorkerActive ? "会话任务执行中，保持远端传输，沿用本地画面和遮罩设置" :
+                $"SoulLink RDP 自动判定 · BetterGI {bgi.Activity} · " +
                 $"空闲阈值 {bgiIdleSeconds} 秒 · {(bgi.IdleElapsed ? "已达到" : "未达到")}", observed.Peer.Approval.Target.Profile);
         _autoBgi=bgi;
         return bgi;

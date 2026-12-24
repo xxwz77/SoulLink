@@ -315,11 +315,12 @@ internal sealed class ReviewedNativeTabProvider(NativeDeferredEnrollment enroll,
                 {
                     if(native.Status==0x30c)return new(NativePeerOutcome.Unknown,
                         new(NativeLoginOutcome.SizeMismatch,Negotiated:native.Negotiated));
+                    var outcome = NativeRdpInitialNegotiation.ReadLoginOutcome(native.Status);
                     return new(native.Status switch
                     {
                         0x306 or 0x309 or 0x30a => NativePeerOutcome.Rejected,
-                        _ => NativeRdpInitialNegotiation.ReadPeerOutcome(NativeRdpInitialNegotiation.ReadLoginOutcome(native.Status))
-                    }, default);
+                        _ => NativeRdpInitialNegotiation.ReadPeerOutcome(outcome)
+                    }, new(outcome));
                 }
                 _timing?.Record(NativeTabConnectStage.NativeActivated);
                 var negotiated=_plan.Requested;

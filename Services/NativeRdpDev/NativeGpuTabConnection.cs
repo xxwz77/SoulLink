@@ -216,6 +216,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         DevSustainReply? firstScope = null;
         var end = NativeTabDisconnect.Ended;
         var failure = new NativeSavedLogin(NativeLoginOutcome.Unknown);
+        NativeBgiRemoteIdle? remoteIdle = null;
         string stage = "login";
         try
         {
@@ -250,7 +251,6 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
             var outputAttempt = new EnduranceAttempt(NativeDeferredEnrollment.Slot(plan.Target), exact.TransportId);
             var outputControl = pollOutput != null ? new DevNativeOutputControl(outputAttempt, TimeProvider.System) : null;
             NativeTabLogoffCommand.Owner? idleOwner = null;
-            NativeBgiRemoteIdle? remoteIdle = null;
             (long Intent,long Clip,bool AllowsAbsentBgi)? lastIntent = null;
             Func<bool>? currentIntent = null;
             DevNativeOutputState? reportedOutput = null;
@@ -310,6 +310,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                     var owner = Volatile.Read(ref _windowsOwner);
                     if (!ReferenceEquals(owner,idleOwner))
                     {
+                        remoteIdle?.Dispose();
                         idleOwner=owner;
                         remoteIdle=owner==null ? null : new NativeBgiRemoteIdle(owner,outputAttempt);
                         lastIntent=null;
@@ -413,6 +414,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                         return;
                     }
                     var output=outputControl.Read();
+                    remoteIdle?.ObserveOutput(output.State);
                     _viewport?.ObserveRemoteOutput(output);
                     if (reportedOutput!=output.State)
                     {
@@ -526,6 +528,7 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
         }
         finally
         {
+            remoteIdle?.Dispose();
             Volatile.Write(ref _windowsOwner, null);
             // Release COM/DXGI and socket on the originating worker before giving
             // up the HWND or allowing the tab fence to admit a replacement.

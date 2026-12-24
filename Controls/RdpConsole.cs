@@ -649,6 +649,13 @@ namespace SoulLink.Controls
                 DeferCaptureRelease("相对输入通道断开");
                 return;
             }
+            if (Volatile.Read(ref _releasePosted) != null) return;
+            var failure = CheckCapture(out var state);
+            if (failure != null || state is not { Looking: true } || !_hookState.Touch(state))
+            {
+                DeferCaptureRelease($"前台输入授权失效 · 原始位移 · {failure ?? "授权变化"}");
+                return;
+            }
             Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
             _lastInputAt = DateTime.UtcNow;
             _lookQueue?.EnqueueMove(dx, dy);
@@ -1441,7 +1448,8 @@ namespace SoulLink.Controls
         private IDisposable? _hookPulse;
         private string? _parsedToggle;
         private HotkeySpec? _hookToggle;
-        private int _watchPosted, _releasePosted;
+        private int _watchPosted;
+        private HookState? _releasePosted;
         private int _mouseCapture = -1;
 
         private void PublishHookState()
@@ -1462,7 +1470,7 @@ namespace SoulLink.Controls
             bool relay = _captured && _lookQueue != null && ReferenceEquals(Input, _captureInput) && IsRelativeInputReady;
             bool watch = CaptureOnClick && _pointerCaptured && !_captured;
             var state = _hookState.Last;
-            if (state == null || state.Windows != windows || state.Generation != ConnectionGeneration ||
+            if (state == null || !ReferenceEquals(state.Windows, windows) || state.Generation != ConnectionGeneration ||
                 state.Context != HotkeyContext || state.Capture != FreeLookCaptureId || state.Looking != _captured ||
                 state.NativeRelative != _nativeRelativeMouse || state.RelayReady != relay ||
                 state.WatchPointer != watch || state.FreeRdp != UsesFreeRdp || state.Toggle != _hookToggle)
@@ -1471,9 +1479,42 @@ namespace SoulLink.Controls
             _hookState.Publish(state);
         }
 
-        private bool CurrentGrant(HookState state) => IsCurrentHotkeySurface && !_hostDisabled &&
-            state.Generation == ConnectionGeneration && state.Context == HotkeyContext &&
-            state.Capture == FreeLookCaptureId && ReferenceEquals(state.Windows, Volatile.Read(ref _hotkeyWindows));
+        private string? InvalidGrant(HookState state)
+        {
+            if (!IsCurrentHotkeySurface || _hostDisabled) return "画面已停用";
+            if (state.Generation != ConnectionGeneration) return "连接代次变化";
+            if (state.Capture != FreeLookCaptureId) return "接管代次变化";
+            if (state.Context != HotkeyContext) return "输入上下文变化";
+            return ReferenceEquals(state.Windows, Volatile.Read(ref _hotkeyWindows)) ? null : "画面窗口变化";
+        }
+
+        private bool CurrentGrant(HookState state) => InvalidGrant(state) == null;
+
+        private string? CheckCapture(out HookState? state)
+        {
+            var current = _hookState.Read(out state, out var age);
+            if (current == null)
+                return state == null ? "授权已撤销" : $"授权刷新超时 {age} ms";
+            return InvalidGrant(current) ?? (current.Windows.IsForeground() ? null : "前台窗口变化");
+        }
+
+        private void RefreshInputGrant()
+        {
+            // A delayed callback must not silently re-arm a timed-out capture.
+            if (_captured && _captureConnectionGeneration != ConnectionGeneration)
+            {
+                DeferCaptureRelease("前台输入授权失效 · 连接代次变化");
+                return;
+            }
+            if (_captured && !_captureReleasePending &&
+                _hookState.Read(out var prior, out var age) == null && prior is { Looking: true } &&
+                prior.Capture == FreeLookCaptureId && prior.Generation == ConnectionGeneration)
+            {
+                DeferCaptureRelease($"前台输入授权失效 · 界面刷新超时 {age} ms");
+                return;
+            }
+            PublishHookState();
+        }
 
         internal bool CanReceiveHook((int X, int Y)? point = null, bool requireCapture = false)
         {
@@ -1485,10 +1526,11 @@ namespace SoulLink.Controls
 
         private void PostCaptureRelease(HookState state, string reason)
         {
-            if (Interlocked.Exchange(ref _releasePosted, 1) != 0) return;
-            Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
+            if (state.Capture != FreeLookCaptureId || state.Generation != ConnectionGeneration ||
+                Interlocked.CompareExchange(ref _releasePosted, state, null) != null) return;
+            Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
             {
-                Interlocked.Exchange(ref _releasePosted, 0);
+                if (!ReferenceEquals(Interlocked.CompareExchange(ref _releasePosted, null, state), state)) return;
                 if (_captured && state.Capture == FreeLookCaptureId && state.Generation == ConnectionGeneration)
                     DeferCaptureRelease(reason);
             }));
@@ -1504,7 +1546,7 @@ namespace SoulLink.Controls
                 hook.Handler = OnGlobalMouse;
                 if (!hook.Install()) { Debug("全局鼠标钩子安装失败"); return; }
                 _mouseHook = hook;
-                _hookPulse = TickHub.RegisterVisualFrames(InputSnapshot<HookState>.RefreshHz, _ => PublishHookState());
+                _hookPulse = TickHub.RegisterInputRefresh(Dispatcher, RefreshInputGrant);
                 PublishHookState();
                 Debug("全局鼠标钩子已安装");
             }
@@ -1535,6 +1577,7 @@ namespace SoulLink.Controls
 
         private void SetInputMode(ConsoleInputMode mode, Func<bool>? stillOwnsShortcut)
         {
+            if (mode == ConsoleInputMode.FreeLook && _captured) return;
             int requestId = ++_captureRequestId;
             // ★★ 这里曾经是同步方法，内部用 GetAwaiter().GetResult() 等管道探测，
             //   代理异常时不能阻塞 UI 和退出热键。
@@ -1733,11 +1776,19 @@ namespace SoulLink.Controls
             _captured = true;
             InputMode = ConsoleInputMode.FreeLook;
             RefreshFreeRdpInteractionProtection();
-            if (!_nativeRelativeMouse) UpdateCaptureClip(rect);
-
             StartLockWatchdog();
             EnsureToggleHotkey();
             PublishHookState();
+            if (!_nativeRelativeMouse)
+            {
+                if (_hookState.Read() is not { Looking: true } initial || !CurrentGrant(initial))
+                {
+                    message = "画面接管状态变化，无法进入自由视角";
+                    ReleaseCapture(message);
+                    return false;
+                }
+                UpdateCaptureClip(rect);
+            }
             try { ShieldVisibleRequested?.Invoke(this, false); } catch { }
             InputModeChanged?.Invoke(this, InputMode);
 
@@ -1826,6 +1877,7 @@ namespace SoulLink.Controls
         private void ReleaseCapture(string reason, bool restoreShield = true)
         {
             _captureRequestId++;
+            Volatile.Write(ref _releasePosted, null);
             bool wasCaptured = _captured;
             _captured = false;
             _captureInput = null;
@@ -1878,17 +1930,22 @@ namespace SoulLink.Controls
             {
                 var clip = new System.Drawing.Rectangle(r.left, r.top, r.width, r.height);
                 if (_captureClip == clip) return;
+                if (_captureReleasePending || Volatile.Read(ref _releasePosted) != null) return;
+                // No new clip without a live grant and a watchdog for this exact capture.
+                if (_hookState.Read() is not { Looking: true } capture || !CurrentGrant(capture)) return;
                 var owner = _clipOwner ??= new object();
                 if (CursorClip.Clip.Apply(clip, owner))
                 {
                     _captureClip = clip;
                     _clipWatch ??= TickHub.RegisterBackground("RdpConsole.Pointer", 1, () =>
                     {
-                        if (_hookState.Read() is { Looking: true } grant && CurrentGrant(grant) &&
-                            grant.Windows.IsForeground()) return;
+                        if (!ReferenceEquals(_clipOwner, owner)) return;
+                        var failure = CheckCapture(out var grant);
+                        if (failure == null && grant is { Looking: true } &&
+                            grant.Capture == capture.Capture && grant.Generation == capture.Generation) return;
+                        if (!ReferenceEquals(_clipOwner, owner)) return;
                         CursorClip.Clip.ReleaseOwned(owner);
-                        if (_hookState.Last is { Looking: true } stale && ReferenceEquals(_clipOwner, owner))
-                            PostCaptureRelease(stale, "前台输入授权失效");
+                        PostCaptureRelease(capture, $"前台输入授权失效 · 后台检查 · {failure ?? "接管已变化"}");
                     });
                     return;
                 }
@@ -1979,10 +2036,11 @@ namespace SoulLink.Controls
         /// <summary>自由视角将鼠标输入交给相对通道。指针模式使用原生 RDP 鼠标。</summary>
         private bool OnGlobalMouse(MouseHookEvent ev)
         {
-            var state = _hookState.Read(out var observed);
-            if (state == null || !CurrentGrant(state) || !state.Windows.IsForeground())
+            var failure = CheckCapture(out var state);
+            if (failure != null || state == null)
             {
-                if (observed is { Looking: true } prior) PostCaptureRelease(prior, "前台输入授权失效");
+                if (state is { Looking: true } && Volatile.Read(ref _releasePosted) == null)
+                    PostCaptureRelease(state, $"前台输入授权失效 · 鼠标监听 · {failure}");
                 return false;
             }
             if (state.WatchPointer && ev.IsMove && Interlocked.Exchange(ref _watchPosted, 1) == 0)
@@ -1993,7 +2051,7 @@ namespace SoulLink.Controls
                     if (CurrentGrant(state) && GetCursorPos(out var pt)) WatchPointerCaptureEventDriven(pt.X, pt.Y);
                 }));
             }
-            if (!state.Looking || Volatile.Read(ref _releasePosted) != 0) return false;
+            if (!state.Looking || Volatile.Read(ref _releasePosted) != null) return false;
             if (_mouseCapture != state.Capture)
             {
                 _mouseCapture = state.Capture;
@@ -2038,11 +2096,18 @@ namespace SoulLink.Controls
             Dispatcher.BeginInvoke(System.Windows.Threading.DispatcherPriority.Input, new Action(() =>
             {
                 if (!_captured || FreeLookCaptureId != state.Capture || ConnectionGeneration != state.Generation) return;
-                if (!CurrentGrant(state) || !OwnsForegroundFreeLook || !ReferenceEquals(Input, _captureInput) ||
-                    _captureReleasePending || _lookQueue == null || !IsRelativeInputReady ||
-                    _hookState.Read() == null || Environment.TickCount64 - posted > InputSnapshot<HookState>.ExpiryMs)
+                if (_captureReleasePending || Volatile.Read(ref _releasePosted) != null) return;
+                var rejected = InvalidGrant(state);
+                if (rejected == null && (!OwnsForegroundFreeLook || !state.Windows.IsForeground()))
+                    rejected = "前台窗口变化";
+                if (rejected == null && (!ReferenceEquals(Input, _captureInput) || _lookQueue == null || !IsRelativeInputReady))
+                    rejected = "相对输入通道断开";
+                if (rejected == null && Environment.TickCount64 - posted > InputSnapshot<HookState>.ExpiryMs)
+                    rejected = "鼠标输入已过期";
+                if (rejected == null && !_hookState.Touch(state)) rejected = "授权过期或已切换";
+                if (rejected != null || _lookQueue == null)
                 {
-                    DeferCaptureRelease("鼠标输入已过期");
+                    DeferCaptureRelease(rejected ?? "相对输入通道断开");
                     return;
                 }
                 _lastInputAt = DateTime.UtcNow;

@@ -123,7 +123,8 @@ public partial class ConsolePage
                     ?"正在核验同一会话的 BetterGI 空闲状态。":state.AutoPauseTargetUnavailable
                         ?"无法确认 BetterGI 空闲或已退出，远端继续传输。":!state.RemotePauseSupported
                         ?"当前连接只支持本地停绘。":"远端继续传输。";
-            detail=$"BetterGI {activity}。无操作时保留最后一帧，点击画面或使用键盘可恢复刷新。{transport}";
+            detail=state.AutoBgi.WorkerActive ? "会话任务执行中，保持远端传输。本地暂停和遮罩按原设置生效。" :
+                $"BetterGI {activity}。无操作时保留最后一帧，点击画面或使用键盘可恢复刷新。{transport}";
         }
         if(state.SupportsLocalModes && !state.SupportsReduced)detail+=" 当前 GPU 运行时未提供本地降帧。";
         string automationName=label+(state.RemotePauseSupported?"，切换画面模式":"，切换本地画面模式");

@@ -1507,9 +1507,9 @@ namespace SoulLink.Views
                                         .InvokeAsync(async () =>
                                         {
                                             bool Allowed() => CanAutoDeliver(row) && RdpBackendPolicy.UsesLegacy(row.Account);
-                                            if (App.LoginSequence is { } login && Allowed())
+                                            if (Allowed())
                                             {
-                                                await login.WaitForTurnAsync(RdpSessionOperation.DesktopExitToken);
+                                                await App.StartupRdp.WaitForTurnAsync(RdpSessionOperation.DesktopExitToken);
                                                 if (row.Console is { IsConnected: true } or { IsRdpConnecting: true })
                                                     return (false, "已有连接或正在连接。");
                                             }

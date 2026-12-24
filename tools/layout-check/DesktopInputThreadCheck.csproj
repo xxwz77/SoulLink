@@ -10,6 +10,8 @@
   <ItemGroup>
     <Compile Include="DesktopInputThreadCheck.cs" />
     <Compile Include="../../Services/DesktopInputThread.cs" />
+    <Compile Include="../../Services/TickHub.Input.cs" />
+    <Compile Include="../../Services/TickHub.cs" />
     <Compile Include="../../Services/CursorClip.cs" />
     <Compile Include="../../Services/NativeRdpDev/NativeManualKeyboard.cs" />
   </ItemGroup>

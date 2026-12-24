@@ -40,7 +40,7 @@ public partial class MainWindow
 
         async Task Scenario(OfflineStartupProvider fixture,Func<ConsolePage,OfflineStartupProvider,Task> verify)
         {
-            app.ResetNativeWindowStartupFixtureConfig();
+            app.ResetNativeWindowStartupFixtureConfig(fixture.SpacingSeconds);
             if (fixture.FourAccounts)
             {
                 App.Config.Accounts.Clear();
@@ -224,6 +224,34 @@ public partial class MainWindow
             Console.WriteLine("PASS real Open Picture during delayed startup uses one manual stream; boot attaches no duplicate.");
         });
 
+        await Scenario(new() { GrantOnRestore = 1, GrantA3 = true, SpacingSeconds = 5 }, async (page, native) =>
+        {
+            App.Config.Settings.AutoConnectAccountIds.Add("startup-a3");
+            if (App.LoginSequence != null || App.Config.Settings.CheckUpdatesBeforeAutoConnect)
+                throw new InvalidOperationException("Spacing fixture unexpectedly enabled startup updates.");
+            long start = Environment.TickCount64;
+            RealWindow().Show();
+            await UntilAsync(() => page.NativeStartupForQa("startup-a2") == NativeStartupDecision.Submitted, ct);
+            if (native.A3Restores != 1 || page.NativeStartupForQa("startup-a3") != null)
+                throw new InvalidOperationException("Second account did not wait in the startup queue.");
+            await UntilAsync(() => page.NativeStartupForQa("startup-a3") == NativeStartupDecision.Submitted, ct);
+            if (Environment.TickCount64 - start < 4950 || page.NativeStartupHasSwitchedPageForQa())
+                throw new InvalidOperationException("Unmarked startup ignored configured RDP spacing.");
+            await UntilAsync(() => native.StartupDials == 2, ct);
+            Console.WriteLine("PASS unmarked startup without updates spaces two automatic submissions by five seconds.");
+        });
+
+        await Scenario(new() { GrantOnRestore = 1, GrantA3 = true, SpacingSeconds = 1 }, async (page, native) =>
+        {
+            App.Config.Settings.AutoConnectAccountIds.Add("startup-a3");
+            RealWindow().Show();
+            await UntilAsync(() => native.A3Restores == 1, ct);
+            App.Config.Settings.AutoConnectAccountIds.Remove("startup-a3");
+            await UntilAsync(() => page.NativeStartupForQa("startup-a3") == NativeStartupDecision.ScopeChanged, ct);
+            if (native.Dials != 1) throw new InvalidOperationException("Queued startup dialed a revoked account.");
+            Console.WriteLine("PASS revoking a queued account during startup spacing prevents its dial.");
+        });
+
         await Scenario(new() { GrantOnRestore = 1, GrantA3 = true }, async (page, native) =>
         {
             App.Config.Settings.AutoConnectAccountIds.Add("startup-a3");
@@ -382,6 +410,7 @@ public partial class MainWindow
         ];
         private readonly Guid _enrollment=Guid.NewGuid(),_owner=Guid.NewGuid(),_revision=Guid.NewGuid();
         internal int GrantOnRestore;
+        internal int SpacingSeconds;
         internal bool HoldRoundTwo;
         internal bool GrantA3;
         internal bool FourAccounts;

@@ -29,10 +29,12 @@ public partial class App
         return true;
     }
 
-    internal void ResetNativeWindowStartupFixtureConfig()
+    internal void ResetNativeWindowStartupFixtureConfig(int spacingSeconds)
     {
         if(!IsNativeStartupQaFixture)throw new InvalidOperationException("Fixture guard");
         Config=new AppConfig();
+        Config.Settings.StartupRdpSpacingSeconds = spacingSeconds;
+        ConfigureLoginStartup(uiOnly: false);
         Config.Accounts.Add(new Account{Id="startup-a2",UserName="A2",RdpUserName="A2",
             RdpHost="127.0.0.2",RdpPort=3389,RdpBackend=RdpClientBackend.SoulLink,RdpWidth=1920,RdpHeight=1080});
         Config.Accounts.Add(new Account{Id="startup-a3",UserName="A3",RdpUserName="A3",

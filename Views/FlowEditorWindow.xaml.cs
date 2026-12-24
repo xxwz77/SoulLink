@@ -2398,16 +2398,31 @@ namespace SoulLink.Views
 
                 LogBus.Info("手动运行流程：" + live.DisplayName);
                 running = live;
-                var result = await FlowRunner.RunAsync(live, sid, _cfg, manual: true, bringToForeground: true);
-                SyncDraftRuntime();
-                Canvas.Redraw();
-                RefreshDailyState();
+                FlowRunner.RunResult result;
+                try
+                {
+                    result = await FlowRunner.RunAsync(live, sid, _cfg, manual: true, bringToForeground: true);
+                }
+                finally
+                {
+                    try
+                    {
+                        SyncDraftRuntime();
+                        Canvas.Redraw();
+                        RefreshDailyState();
+                    }
+                    catch (Exception refreshError)
+                    {
+                        App.AppendErrorLog("FlowEditorRefreshAfterRun", refreshError);
+                    }
+                }
 
                 FlowResult.Report(live, result);
             }
             catch (Exception ex)
             {
                 if (running != null) FlowResult.ReportError(running, ex);
+                else if (ex is OperationCanceledException) ThemedMessage.Info(this, "提示", "运行已取消");
                 else ThemedMessage.Info(this, "提示", "运行失败：" + ex.Message);
             }
         }

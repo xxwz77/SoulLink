@@ -44,6 +44,7 @@ namespace SoulLink
         public static void Breadcrumb(string step) => ApplicationLog.Write("boot", step);
         public static string[] StartArgs { get; private set; } = Array.Empty<string>();
         internal static LoginStartup? LoginSequence { get; private set; }
+        internal static StartupRdpQueue StartupRdp { get; private set; } = new(0);
         public static bool QuietStart { get; private set; }
         /// <summary>启动时要直接打开的页面（--page）. </summary>
         public static string StartupPage { get; private set; } = "";
@@ -55,6 +56,14 @@ namespace SoulLink
         private InvokeRequest? _startupRequest;
         private IDisposable? _logMaintenance;
         private readonly CancellationTokenSource _cts = new CancellationTokenSource();
+
+        private static void ConfigureLoginStartup(bool uiOnly)
+        {
+            var boot = Config.Settings;
+            StartupRdp = new(boot.StartupRdpSpacingSeconds);
+            LoginSequence = LoginStartup.Create(StartArgs, uiOnly && boot.CheckUpdatesBeforeAutoConnect,
+                boot.StartupUpdateTimeoutSeconds);
+        }
 
         internal static async Task PrepareRdpForBgiAsync(Relay.SessionExplorer.Binding binding, Func<bool>? authorize,
             CancellationToken ct)
@@ -387,13 +396,9 @@ namespace SoulLink
                               //   进程走命令模式执行完就退出，等于"文档里的开关根本不能用"。
                               k.Equals("verbose-log", StringComparison.OrdinalIgnoreCase));
 
+            ConfigureLoginStartup(uiOnly);
             if (uiOnly)
-            {
-                var boot = Config.Settings;
-                LoginSequence = LoginStartup.Create(StartArgs, boot.CheckUpdatesBeforeAutoConnect,
-                    boot.StartupUpdateTimeoutSeconds, boot.StartupRdpSpacingSeconds);
                 StartupPage = parsed.Options.TryGetValue("page", out var pg) ? pg.ToLowerInvariant() : "";
-            }
 
             if (!uiOnly && (parsed.Verb.Length > 0 || parsed.Options.Count > 0))
             {

@@ -18,7 +18,7 @@ public partial class ConsolePage
                 when picture.Status.PictureRecovery != NativePictureRecoveryReason.None => "正在自动恢复画面，等待新连接首帧",
             NativeTabState.CheckingPeer=>"正在核验画面连接",
             NativeTabState.Authenticating=>"等待已验证的首帧",
-            NativeTabState.RetryWaiting=>"画面已断开，等待重连",
+            NativeTabState.RetryWaiting=>"连接未完成，等待重试",
             _ when picture.Status.ReconnectRefusal is { } refusal=>refusal,
             NativeTabState.PictureRecoveryStopped=>"未能确认新画面，自动恢复已停止",
             NativeTabState.Stopped or NativeTabState.Cancelled=>"画面已断开",

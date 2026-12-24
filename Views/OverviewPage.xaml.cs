@@ -313,7 +313,7 @@ public partial class OverviewPage : UserControl
         => selected == null ? owners.Any(owner => ActionEditorWindow.TargetsOwner(action, owner, config))
             : ActionEditorWindow.TargetsOwner(action, selected, config);
 
-    private static Account[] GetActionOwners(AppConfig config)
+    internal static Account[] GetActionOwners(AppConfig config)
     {
         var owners = GetFlowOwners(config).Where(account => AccountScope.IsAllowed(account, config));
         if (QuickActionPlan.ConfiguredPrimaryAccount(config) == null)
@@ -418,7 +418,7 @@ public partial class OverviewPage : UserControl
     private static string AccountShortName(Account account)
         => string.IsNullOrWhiteSpace(account.UserName) ? account.Caption : SessionService.BareName(account.UserName);
 
-    private static string DescribeAccount(Account account)
+    internal static string DescribeAccount(Account account)
         => account.Caption == account.UserName ? account.Caption : $"{account.Caption} · {account.UserName}";
 
     private static void ShowRows<T>(ItemsControl control, T[] rows)

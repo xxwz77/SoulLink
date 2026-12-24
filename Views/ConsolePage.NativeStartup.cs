@@ -163,20 +163,17 @@ public partial class ConsolePage
             if (HasStartupGpuPreference(account, exact.Target) &&
                 owner is not { IsVisible: true, WindowState: not WindowState.Minimized })
                 return NativeStartupDecision.PicturePageBusy;
-            if (App.LoginSequence is { } login)
-            {
-                await login.WaitForTurnAsync(wait.Token);
-                if (!Current() || CommandBlocksAutoRdp(id) || !OpensAutomatically(id) ||
-                    !_rows.Contains(row) || !ReferenceEquals(row.Account, account) ||
-                    !App.Config.Accounts.Any(a => ReferenceEquals(a, account)) ||
-                    account.RdpBackend != RdpClientBackend.SoulLink || ManualDevTarget(account) != target ||
-                    !TryReadVerifiedTarget(account, target, true, out _, out _)) return NativeStartupDecision.ScopeChanged;
-                if (HasNativeTab(row)) return NativeStartupDecision.ExistingPreview;
-                if (row.Console is { IsConnected: true } or { IsRdpConnecting: true }) return NativeStartupDecision.ExistingLegacy;
-                if (HasStartupGpuPreference(account, exact.Target) &&
-                    owner is not { IsVisible: true, WindowState: not WindowState.Minimized })
-                    return NativeStartupDecision.PicturePageBusy;
-            }
+            await App.StartupRdp.WaitForTurnAsync(wait.Token);
+            if (!Current() || CommandBlocksAutoRdp(id) || !OpensAutomatically(id) ||
+                !_rows.Contains(row) || !ReferenceEquals(row.Account, account) ||
+                !App.Config.Accounts.Any(a => ReferenceEquals(a, account)) ||
+                account.RdpBackend != RdpClientBackend.SoulLink || ManualDevTarget(account) != target ||
+                !TryReadVerifiedTarget(account, target, true, out _, out _)) return NativeStartupDecision.ScopeChanged;
+            if (HasNativeTab(row)) return NativeStartupDecision.ExistingPreview;
+            if (row.Console is { IsConnected: true } or { IsRdpConnecting: true }) return NativeStartupDecision.ExistingLegacy;
+            if (HasStartupGpuPreference(account, exact.Target) &&
+                owner is not { IsVisible: true, WindowState: not WindowState.Minimized })
+                return NativeStartupDecision.PicturePageBusy;
             await OpenNativeTabAsync(row, automatic:true, startupPrepared:true);
             return _nativeTabs.TryGetValue(id,out var opened) && OwnsNativeTab(opened) && opened.Live!=null
                 ?NativeStartupDecision.Submitted:NativeStartupDecision.CouldNotPrepare;
@@ -202,7 +199,7 @@ public partial class ConsolePage
             {
                 NativeTabState.RetryWaiting or NativeTabState.CheckingPeer or NativeTabState.Authenticating
                     when state.PictureRecovery != NativePictureRecoveryReason.None => "正在自动恢复画面，等待新连接的首帧。",
-                NativeTabState.RetryWaiting=>"画面连接已中断，正在有限次重连。",
+                NativeTabState.RetryWaiting=>"画面连接未完成，正在等待自动重试。",
                 NativeTabState.NeedsTargetApproval or NativeTabState.ProviderUnavailable=>"自动连接已停止，启动授权或原生后端无法核实。",
                 NativeTabState.AccountBusy=>"已有此账号的连接仍在关闭，未另开连接。",
                 NativeTabState.PeerRejected or NativeTabState.TargetChanged=>"自动连接已停止，未能核实受信对端。",
