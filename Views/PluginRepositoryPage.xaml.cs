@@ -189,7 +189,15 @@ namespace SoulLink.Views
 
         private static int CategoryOrder(string id) => id == MiyousheModules.DomesticId ? 0 : 1;
 
-        private void Refresh_Click(object sender, RoutedEventArgs e) => _ = RunAsync();
+        private void Refresh_Click(object sender, RoutedEventArgs e)
+        {
+            if (_clientVersions != null)
+            {
+                StopClientVersions();
+                LoadClientVersions();
+            }
+            _ = RunAsync();
+        }
 
         private void AutoUpdate_Click(object sender, RoutedEventArgs e) =>
             SaveAutoUpdateSettings(AutoUpdateButton.IsChecked == true);

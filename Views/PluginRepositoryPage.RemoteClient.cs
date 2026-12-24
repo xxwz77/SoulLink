@@ -13,6 +13,43 @@ public partial class PluginRepositoryPage
     private CancellationTokenSource? _remoteClientOperation;
     private RemoteClientDownloads.Downloaded? _remoteClientDownload;
 
+    private int _remoteReleaseRequest;
+    private string? _remoteReleaseNotes;
+
+    private async Task LoadRemoteClientReleaseAsync(CancellationToken token)
+    {
+        int request = ++_remoteReleaseRequest;
+        RemoteClientVersion.Text = "正在查询版本…";
+        SetRemoteClientNotes(null);
+        try
+        {
+            var release = await RemoteClientDownloads.ReadReleaseAsync(token);
+            if (!token.IsCancellationRequested && request == _remoteReleaseRequest)
+                SetRemoteClientRelease(release.Version, release.Notes);
+        }
+        catch (Exception ex)
+        {
+            if (!token.IsCancellationRequested && request == _remoteReleaseRequest)
+                RemoteClientVersion.Text = ex is System.IO.InvalidDataException
+                    ? "发布记录校验失败" : "暂时无法获取版本";
+        }
+    }
+
+    private void SetRemoteClientRelease(string version, string? notes)
+    {
+        RemoteClientVersion.Text = $"最新版本 v{version}";
+        SetRemoteClientNotes(notes == null ? null : $"v{version}\n{notes}\n\n");
+    }
+
+    private void SetRemoteClientNotes(string? notes)
+    {
+        _remoteReleaseNotes = notes;
+        if (RemoteClientNotes.Visibility == Visibility.Visible)
+            RemoteClientNotes.Text = notes + RemoteClientInstructions;
+    }
+
+    private const string RemoteClientInstructions = "下载 EXE 后，可通过「打开文件夹」找到文件。可将 EXE 复制到其他 Windows 电脑直接启动。";
+
     private void LoadRemoteClientCard()
     {
         _remoteClientDownload = RemoteClientDownloads.FindDownloaded();
@@ -40,10 +77,7 @@ public partial class PluginRepositoryPage
             RemoteClientNotes.Visibility = Visibility.Collapsed;
             return;
         }
-        const string instructions = "下载 EXE 后，可通过「打开文件夹」找到文件。可将 EXE 复制到其他 Windows 电脑直接启动。";
-        RemoteClientNotes.Text = RemoteClientDownloads.FindRelease() is { Notes: not null } release
-            ? $"v{release.Version}\n{release.Notes}\n\n{instructions}"
-            : instructions;
+        RemoteClientNotes.Text = _remoteReleaseNotes + RemoteClientInstructions;
         RemoteClientNotes.Visibility = Visibility.Visible;
     }
 
@@ -68,6 +102,11 @@ public partial class PluginRepositoryPage
             }
             else if (saved != null) await RemoteClientDownloads.VerifyDownloadedAsync(saved, operation.Token);
             if (saved == null || operation.IsCancellationRequested) return;
+            if (download && ShowingClients)
+            {
+                ++_remoteReleaseRequest;
+                SetRemoteClientRelease(saved.Version.ToString(3), saved.Notes);
+            }
             _remoteClientDownload = saved;
             ShowRemoteClientStatus(download ? "已校验并保存 EXE。" : null);
             if (!ShowingClients) return;

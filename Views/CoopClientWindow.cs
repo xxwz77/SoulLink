@@ -57,7 +57,9 @@ internal sealed class CoopClientWindow : Window
         VerticalContentAlignment = VerticalAlignment.Center
     };
     private readonly Button _chooseBetterGi;
-    private readonly bool _startedInTray;
+    private CoopClientWindowSettings _windowSettings;
+    private bool _showOnLoginFailure;
+    private bool _sessionEnding;
     private IDisposable? _permissionTick;
     private ISoulLinkDesktopPlugin? _plugin;
     private FrameworkElement? _view;
@@ -68,10 +70,13 @@ internal sealed class CoopClientWindow : Window
     private bool _closingForExit;
     private bool _exitReady;
 
-    internal CoopClientWindow(bool startedInTray)
+    internal const string BuildVersion = "1.5.0";
+
+    internal CoopClientWindow(CoopClientWindowSettings settings, bool showOnLoginFailure)
     {
-        _startedInTray = startedInTray;
-        Title = $"SoulLink 联机狗粮 · 独立客户端 {CoopClientDownloads.Version}";
+        _windowSettings = settings;
+        _showOnLoginFailure = showOnLoginFailure;
+        Title = $"SoulLink 联机狗粮 · 独立客户端 {BuildVersion}";
         var workArea = SystemParameters.WorkArea;
         Width = Math.Min(1160, Math.Max(1, workArea.Width - 24));
         Height = Math.Min(800, Math.Max(1, workArea.Height - 36));
@@ -143,19 +148,46 @@ internal sealed class CoopClientWindow : Window
         var actions = new WrapPanel();
         actions.Children.Add(Action("更新狗粮模块", UpdateModuleAsync));
         actions.Children.Add(Action("导入本地狗粮模块", ImportModuleAsync));
-        var startInTray = new CheckBox
+        ComboBox Choice(string caption, string[] choices, int index, string hint)
         {
-            Content = "启动时最小化到托盘", IsChecked = App.Config.Settings.StartInTray,
-            Margin = new Thickness(0, 0, 14, 4),
-            VerticalAlignment = VerticalAlignment.Center
-        };
-        startInTray.SetResourceReference(StyleProperty, "GlassCheckBox");
-        startInTray.Click += (_, _) =>
+            var box = new ComboBox
+            {
+                ItemsSource = choices, SelectedIndex = index, MinWidth = 145,
+                VerticalAlignment = VerticalAlignment.Center, ToolTip = hint
+            };
+            var label = LabelFor(caption, box);
+            label.VerticalAlignment = VerticalAlignment.Center;
+            label.Padding = new Thickness(0, 0, 6, 0);
+            var pair = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 0, 12, 4) };
+            pair.Children.Add(label);
+            pair.Children.Add(box);
+            actions.Children.Add(pair);
+            return box;
+        }
+        var startup = Choice("启动时", ["正常显示", "最小化到任务栏", "隐藏到系统托盘"], (int)_windowSettings.Startup,
+            "下次启动时生效。需要重新登录时会显示登录窗口。");
+        var closing = Choice("关闭窗口时", ["退出客户端", "隐藏到系统托盘"], _windowSettings.CloseToTray ? 1 : 0,
+            "隐藏后继续运行。双击托盘图标恢复，右键选择「退出」可下线并关闭客户端。");
+        void SaveChoice(object sender, SelectionChangedEventArgs args)
         {
-            App.Config.Settings.StartInTray = startInTray.IsChecked == true;
-            ConfigStore.Save(App.Config);
-        };
-        actions.Children.Add(startInTray);
+            if (startup.SelectedIndex < 0 || closing.SelectedIndex < 0) return;
+            var next = new CoopClientWindowSettings((CoopClientStartup)startup.SelectedIndex, closing.SelectedIndex == 1);
+            if (next == _windowSettings) return;
+            try
+            {
+                next.Save();
+                _windowSettings = next;
+            }
+            catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+            {
+                AppendError(error);
+                startup.SelectedIndex = (int)_windowSettings.Startup;
+                closing.SelectedIndex = _windowSettings.CloseToTray ? 1 : 0;
+                _status.Text = "无法保存窗口设置，已恢复原选项。请检查配置目录的写入权限。";
+            }
+        }
+        startup.SelectionChanged += SaveChoice;
+        closing.SelectionChanged += SaveChoice;
         actions.Children.Add(Action("退出登录", LogoutAsync));
         _toolbar.Children.Add(actions);
     }
@@ -231,8 +263,8 @@ internal sealed class CoopClientWindow : Window
             });
         if (_loginScroll.Visibility == Visibility.Visible)
         {
-            if (_startedInTray) OpenWindow();
-            PreferredLoginField().Focus();
+            if (_showOnLoginFailure) OpenWindow();
+            if (IsVisible && WindowState != WindowState.Minimized) PreferredLoginField().Focus();
         }
     }
 
@@ -429,8 +461,8 @@ internal sealed class CoopClientWindow : Window
         if (File.Exists(_betterGiPath.Text)) dialog.InitialDirectory = Path.GetDirectoryName(_betterGiPath.Text);
         if (dialog.ShowDialog(this) != true) return Task.CompletedTask;
         ct.ThrowIfCancellationRequested();
-        if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(dialog.FileName, out var executable) || !File.Exists(executable) ||
-            BgiPathResolver.HasSharedBoundDirectory(account.UserName, executable))
+        string executable = BgiInstallation.Resolve(dialog.FileName);
+        if (BgiPathResolver.HasSharedBoundDirectory(account.UserName, executable))
             throw new InvalidOperationException("请选择该会话独立使用的 BetterGI.exe。");
         BgiPathResolver.Pin(account.UserName, executable);
         ConfigStore.Save(App.Config);
@@ -438,7 +470,7 @@ internal sealed class CoopClientWindow : Window
         App.NotifySettingsChanged();
         DetachModuleView();
         RefreshModuleView();
-        _status.Text = $"已绑定 {account.UserName} 的 BetterGI。";
+        _status.Text = $"已绑定 {account.UserName} 的 BetterGI，实际位置为 {executable}。";
         return Task.CompletedTask;
     }
 
@@ -520,7 +552,8 @@ internal sealed class CoopClientWindow : Window
 
     internal void OpenWindow()
     {
-        if (_closingForExit) return;
+        if (_closingForExit || _sessionEnding) return;
+        _showOnLoginFailure = false;
         if (!IsVisible) Show();
         if (WindowState == WindowState.Minimized) WindowState = WindowState.Normal;
         Activate();
@@ -555,12 +588,29 @@ internal sealed class CoopClientWindow : Window
     protected override void OnClosing(CancelEventArgs e)
     {
         base.OnClosing(e);
-        if (e.Cancel || _exitReady) return;
-
-        // X and the tray's Exit action are real exits. Hiding or minimizing the
-        // window at startup does not call Close and leaves the client working.
+        if (e.Cancel || _exitReady || _sessionEnding || Dispatcher.HasShutdownStarted) return;
         e.Cancel = true;
         if (_closingForExit) return;
+        if (_windowSettings.CloseToTray)
+        {
+            _showOnLoginFailure = false;
+            Hide();
+            return;
+        }
+        RequestExit();
+    }
+
+    internal void BeginSessionEnd()
+    {
+        _sessionEnding = true;
+        CoopPresenceAccess.BeginStandaloneExit();
+    }
+
+    // The explicit tray command always follows the signed offline path, even
+    // while the window is hidden or its ordinary Close action is set to hide.
+    internal void RequestExit()
+    {
+        if (_closingForExit || _sessionEnding) return;
         _closingForExit = true;
         CoopPresenceAccess.BeginStandaloneExit();
         _ = Dispatcher.InvokeAsync(CompleteExit);

@@ -283,8 +283,11 @@ internal static class BgiSessionLaunch
             manifestLevel = ReadManifestLevel(exe);
             if (request.Group.Length > 0)
             {
-                using var group = OpenLocalFile(Path.Combine(Path.GetDirectoryName(exe)!,
-                    "User", "ScriptGroup", request.Group + ".json"));
+                string groupPath = Path.Combine(Path.GetDirectoryName(exe)!, "User", "ScriptGroup", request.Group + ".json");
+                string actualGroup = BgiInstallation.ResolveFile(groupPath);
+                using var group = OpenLocalFile(actualGroup);
+                if (!string.Equals(actualGroup, BgiInstallation.ResolveFile(groupPath), StringComparison.OrdinalIgnoreCase))
+                    return new(false, "配置组映射已变化，请重新启动。");
                 using var json = JsonDocument.Parse(group, new JsonDocumentOptions
                 {
                     AllowTrailingCommas = true,

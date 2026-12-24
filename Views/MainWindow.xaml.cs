@@ -301,15 +301,15 @@ namespace SoulLink.Views
                 return;
             }
 
-            var state = RemoteLink.State;
+            var state = RemoteLink.GetAccountDisplayState(out var badge);
             RemoteTitleAccount.Visibility = state.SignedIn ? Visibility.Visible : Visibility.Collapsed;
             RemoteTitleUsername.Text = state.SignedIn ? state.Username : "";
             RemoteTitleUsername.ToolTip = state.SignedIn ? state.Username : null;
             RemoteTitleAccount.ToolTip = state.UpgradeMessage.Length > 0 ? state.UpgradeMessage : null;
-            RemoteTitleVipText.Text = state.TierLabel;
+            RemoteTitleVipText.Text = badge.Text;
             RemoteTitleVipText.SetResourceReference(TextBlock.ForegroundProperty, state.Vip ? "AmberBrush" : "TextMuted");
             RemoteTitleVipBadge.SetResourceReference(Border.BorderBrushProperty, state.Vip ? "AmberBrush" : "StrokeMid");
-            string membership = state.Vip ? "已开通 " + state.TierLabel : "未开通 VIP";
+            string membership = badge.Description;
             RemoteTitleVipBadge.ToolTip = membership;
             System.Windows.Automation.AutomationProperties.SetName(RemoteTitleVipBadge, membership);
             PluginRepositoryView.OnAccountChanged(state.Endpoint, state.Username);

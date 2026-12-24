@@ -509,6 +509,7 @@ namespace SoulLink.Views
                     if (BgiPathStatus != null) BgiPathStatus.Text = user + "：路径不存在 → " + v;
                     return;
                 }
+                v = BgiInstallation.Resolve(v);
                 if (App.Config.Accounts.Contains(account) && BgiPathResolver.IsPinned(user)
                     && string.Equals(BgiPathResolver.GetBoundPath(user), BgiPathResolver.Normalize(v), StringComparison.OrdinalIgnoreCase))
                     return;   // 没变化，避免每次失焦都写盘

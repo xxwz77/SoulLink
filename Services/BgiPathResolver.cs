@@ -427,6 +427,21 @@ namespace SoulLink.Services
         {
             if (string.IsNullOrWhiteSpace(userName)) return;
             var settings = App.Config.Settings;
+            // Also check legacy bindings saved before directory aliases were resolved.
+            if (File.Exists(fullPath) && string.Equals(Path.GetFileName(fullPath), "BetterGI.exe", StringComparison.OrdinalIgnoreCase))
+            {
+                fullPath = BgiInstallation.Resolve(fullPath);
+                foreach (var other in settings.BgiPaths.ToArray())
+                {
+                    if (string.Equals(other.Key, userName, StringComparison.OrdinalIgnoreCase) ||
+                        string.IsNullOrWhiteSpace(other.Value) || !File.Exists(other.Value)) continue;
+                    string resolved;
+                    try { resolved = BgiInstallation.Resolve(other.Value); }
+                    catch (Exception e) when (e is IOException or InvalidDataException or UnauthorizedAccessException) { continue; }
+                    if (BgiInstallation.SharesWritableData(resolved, fullPath))
+                        throw new InvalidOperationException("该安装、用户配置或日志目录已由其他账号使用，请分开各会话的可写目录。");
+                }
+            }
             lock (_sync)
             {
                 var norm = Normalize(fullPath);

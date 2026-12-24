@@ -326,7 +326,7 @@ namespace SoulLink.Views
                 {
                     var account = PrimaryBgiBinding.Rows(config).FirstOrDefault(candidate => AccountScope.IsPrimaryUser(candidate, config));
                     if (account == null) return;
-                    PrimaryBgiBinding.Bind(account, p);
+                    PrimaryBgiBinding.Bind(account, BgiInstallation.Resolve(p));
                 }
                 else
                 {

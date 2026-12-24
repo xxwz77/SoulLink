@@ -309,7 +309,7 @@
                                 <Border x:Name="RemoteTitleVipBadge" CornerRadius="6" BorderThickness="1"
                                         BorderBrush="{DynamicResource StrokeMid}" Padding="6,1" Margin="7,0,0,0"
                                         VerticalAlignment="Center">
-                                    <TextBlock x:Name="RemoteTitleVipText" Text="VIP" FontSize="10"
+                                    <TextBlock x:Name="RemoteTitleVipText" Text="VIP" FontSize="10" MaxWidth="144" TextTrimming="CharacterEllipsis"
                                                Foreground="{DynamicResource TextMuted}" />
                                 </Border>
                             </StackPanel>

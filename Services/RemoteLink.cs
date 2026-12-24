@@ -22,7 +22,10 @@ internal static partial class RemoteLink
     internal sealed record AccountReply(bool Ok, string? Token, string? Username, bool Vip, bool CanControl,
         string? Status, string? Error, string? ReviewToken = null, string? Tier = null, bool? CanLive = null,
         int? MinBitrateKbps = null, int? MaxBitrateKbps = null, int? RelayBitrateKbps = null, string? TierLabel = null,
-        string? BindingName = null, bool? CanUploadRoutes = null);
+        string? BindingName = null, bool? CanUploadRoutes = null)
+    {
+        public string? MembershipDisplayText { get; init; }
+    }
     internal enum ReviewStatus { Pending, Approved, Disabled, Rejected, Expired }
     internal sealed record Device(string Id, string Name, bool Online, string? LanAddress = null, bool CanDelete = false)
     {
@@ -38,7 +41,10 @@ internal static partial class RemoteLink
     private sealed record PermissionsReply(bool Ok, bool? Vip, bool? CanControl, string? Error, string? Username,
         string? Tier, bool? CanLive, int? MinBitrateKbps, int? MaxBitrateKbps, int? RelayBitrateKbps, string? TierLabel = null,
         string? BindingName = null, bool? CanUploadBgiJs = null, string? BgiJsRevision = null,
-        string? RouteRepositoryRevision = null, bool? CanUploadRoutes = null, string? DesktopPluginRevision = null);
+        string? RouteRepositoryRevision = null, bool? CanUploadRoutes = null, string? DesktopPluginRevision = null)
+    {
+        public string? MembershipDisplayText { get; init; }
+    }
 
     private sealed class ActiveAccount(Profile profile, Uri endpoint, string token)
     {
@@ -52,6 +58,8 @@ internal static partial class RemoteLink
         internal Task? PermissionRequest;
         internal Task? PermissionFeed;
         internal bool HasEventSnapshot;
+        // Display-only metadata belongs to this login, never to the saved permission profile.
+        internal string? MembershipDisplayText;
         internal bool? CanUploadRoutes;
         internal Task? RelayTask;
         internal Action? AbortControl;
@@ -95,6 +103,20 @@ internal static partial class RemoteLink
                 return (_profile.Endpoint, _profile.Username, _profile.ProtectedToken.Length > 0,
                     _profile.Vip, DisplayTier(_profile), _deviceOnline, _deviceMessage, _upgradeMessage);
             }
+        }
+    }
+
+    internal static (string Endpoint, string Username, bool SignedIn, bool Vip, string TierLabel, bool DeviceOnline,
+        string DeviceMessage, string UpgradeMessage) GetAccountDisplayState(out (string Text, string Description) badge)
+    {
+        lock (Sync)
+        {
+            var state = State;
+            string? custom = _activeAccount?.MembershipDisplayText;
+            badge = string.IsNullOrWhiteSpace(custom)
+                ? (state.TierLabel, state.Vip ? "已开通 " + state.TierLabel : "未开通 VIP")
+                : (custom, custom);
+            return state;
         }
     }
 
@@ -200,7 +222,11 @@ internal static partial class RemoteLink
                 reply.CanLive, reply.MinBitrateKbps, reply.MaxBitrateKbps, reply.RelayBitrateKbps, reply.TierLabel));
             Commit(profile);
             StartLocked(profile, reply.Token);
-            if (_activeAccount != null) _activeAccount.CanUploadRoutes = reply.CanUploadRoutes;
+            if (_activeAccount != null)
+            {
+                _activeAccount.CanUploadRoutes = reply.CanUploadRoutes;
+                _activeAccount.MembershipDisplayText = reply.MembershipDisplayText;
+            }
         }
         if (endpointChanged) UpdateEndpointChanged?.Invoke();
         Changed?.Invoke();
@@ -289,7 +315,8 @@ internal static partial class RemoteLink
                 Commit(next);
                 account.CloudRate.Set(next.RelayBitrateKbps);
             }
-            else if (!uploadChanged) return;
+            else if (!uploadChanged && account.MembershipDisplayText == reply.MembershipDisplayText) return;
+            account.MembershipDisplayText = reply.MembershipDisplayText;
         }
         Changed?.Invoke();
     }

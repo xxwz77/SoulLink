@@ -79,7 +79,7 @@ public partial class SettingsPage
 
     private void UpdateRemoteSettings()
     {
-        var state = RemoteLink.State;
+        var state = RemoteLink.GetAccountDisplayState(out var badge);
         RemoteEndpointBox.IsReadOnly = _remoteBusy || state.SignedIn;
         RemoteSignInPanel.Visibility = state.SignedIn ? Visibility.Collapsed : Visibility.Visible;
         RemoteAccountPanel.Visibility = state.SignedIn ? Visibility.Visible : Visibility.Collapsed;
@@ -99,8 +99,8 @@ public partial class SettingsPage
         RemoteDevicesButton.IsEnabled = !_remoteBusy && state.SignedIn;
         RemoteLogoutButton.IsEnabled = !_remoteBusy && state.SignedIn;
         RemoteUsernameText.Text = state.Username;
-        RemoteVipText.Text = state.TierLabel;
-        RemoteVipText.ToolTip = state.Vip ? "已开通 " + state.TierLabel : "未开通 VIP";
+        RemoteVipText.Text = badge.Text;
+        RemoteVipText.ToolTip = badge.Description;
         RemoteVipText.SetResourceReference(ForegroundProperty, state.Vip ? "AmberBrush" : "TextMuted");
         string connectionStatus = state.UpgradeMessage.Length > 0 ? state.UpgradeMessage : state.DeviceMessage;
         RemoteDeviceStatus.Visibility = state.SignedIn && connectionStatus.Length > 0 ? Visibility.Visible : Visibility.Collapsed;

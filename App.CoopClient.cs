@@ -1,5 +1,8 @@
 using System;
+using System.IO;
 using System.Linq;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using System.Runtime.InteropServices;
 using System.Threading;
 using System.Threading.Tasks;
@@ -9,6 +12,42 @@ using SoulLink.Services;
 using SoulLink.Views;
 
 namespace SoulLink;
+
+[JsonConverter(typeof(JsonStringEnumConverter<CoopClientStartup>))]
+internal enum CoopClientStartup { Normal, Minimized, Tray }
+
+// The desktop has its own close behavior and a different default. Do not reuse
+// MinimizeToTray here. Only the old standalone startup choice needs migration.
+internal sealed record CoopClientWindowSettings(CoopClientStartup Startup, bool CloseToTray)
+{
+    private static string FileName => Path.Combine(AppIdentity.ConfigDir, "coop-window.json");
+
+    internal static CoopClientWindowSettings Load(bool legacyStartInTray)
+    {
+        try
+        {
+            if (File.Exists(FileName) && JsonSerializer.Deserialize<CoopClientWindowSettings>(
+                File.ReadAllBytes(FileName)) is { } saved && Enum.IsDefined(saved.Startup)) return saved;
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or JsonException)
+        {
+            App.AppendErrorLog("CoopClient.WindowSettings", error);
+        }
+        return new(legacyStartInTray ? CoopClientStartup.Tray : CoopClientStartup.Normal, false);
+    }
+
+    internal void Save()
+    {
+        Directory.CreateDirectory(AppIdentity.ConfigDir);
+        string temp = FileName + "." + Guid.NewGuid().ToString("N") + ".tmp";
+        try
+        {
+            File.WriteAllBytes(temp, JsonSerializer.SerializeToUtf8Bytes(this));
+            File.Move(temp, FileName, overwrite: true);
+        }
+        finally { if (File.Exists(temp)) File.Delete(temp); }
+    }
+}
 
 public partial class App
 {
@@ -29,14 +68,15 @@ public partial class App
         {
             AttachConsole(uint.MaxValue);
             var result = args[0] == "--help"
-                ? new IpcResponse { Message = "SoulLink.CoopClient.exe [--online | --offline]。请在独立客户端已登录的 Windows 会话中执行。" }
+                ? new IpcResponse { Message = "SoulLink.CoopClient.exe [--online | --offline | --tray]。请在独立客户端已登录的 Windows 会话中执行。" }
                 : Ipc.Send(new InvokeRequest { Action = args[0] }, 20000) ??
                     new IpcResponse { ExitCode = 1, Message = "未收到当前会话的联机狗粮客户端回复。请确认客户端已启动并登录。" };
             Console.WriteLine(result.Message);
             Shutdown(result.ExitCode);
             return;
         }
-        if (args.Length != 0)
+        bool explicitTray = args is ["--tray"];
+        if (!explicitTray && args.Length != 0)
         {
             AttachConsole(uint.MaxValue);
             Console.Error.WriteLine("参数无效。请使用 --help 查看用法。");
@@ -45,7 +85,7 @@ public partial class App
         }
         if (!Ipc.TryAcquire(requireMutex: true))
         {
-            Ipc.Send(new InvokeRequest { Show = true }, 5000);
+            if (!explicitTray) Ipc.Send(new InvokeRequest { Show = true }, 5000);
             Shutdown();
             return;
         }
@@ -64,15 +104,27 @@ public partial class App
             AccountStateCenter.Start(Config);
             DesktopPlugins.Start();
             ScheduleRunnerHost.StartOnce(() => Config);
-            bool startInTray = Config.Settings.StartInTray && RemoteLink.State.SignedIn && ServerEndpoints.IsConfigured;
-            var window = new CoopClientWindow(startInTray);
+            var settings = CoopClientWindowSettings.Load(Config.Settings.StartInTray);
+            bool startInTray = explicitTray || settings.Startup == CoopClientStartup.Tray &&
+                RemoteLink.State.SignedIn && ServerEndpoints.IsConfigured;
+            var window = new CoopClientWindow(settings, showOnLoginFailure: startInTray && !explicitTray);
             MainWindow = window;
             ShutdownMode = ShutdownMode.OnMainWindowClose;
             _tray = new TrayIcon("SoulLink 联机狗粮", "打开联机狗粮", includeQuickAction: false);
             _tray.ShowRequested += () => Dispatcher.Invoke(window.OpenWindow);
-            _tray.ExitRequested += () => Dispatcher.Invoke(window.Close);
+            _tray.ExitRequested += () => Dispatcher.Invoke(window.RequestExit);
+            SessionEnding += (_, e) => { if (!e.Cancel) window.BeginSessionEnd(); };
             if (startInTray) ShowInTrayAtStartup(window);
-            else window.Show();
+            else
+            {
+                if (settings.Startup == CoopClientStartup.Minimized)
+                {
+                    window.ShowActivated = false;
+                    window.WindowState = WindowState.Minimized;
+                }
+                window.Show();
+                window.ShowActivated = true;
+            }
             _coopClientCommands = new CancellationTokenSource();
             _ = Ipc.ListenAsync((request, sameUser) => sameUser
                 ? Dispatcher.InvokeAsync(() => window.ExecuteCommandAsync(request)).Task.Unwrap()

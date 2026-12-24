@@ -45,12 +45,12 @@ public partial class PluginRepositoryPage
         });
         try
         {
-            await CoopClientDownloads.SaveAsync(dialog.FileName, operation.Token, progress);
+            var release = await CoopClientDownloads.ReadReleaseAsync(operation.Token);
+            operation.Token.ThrowIfCancellationRequested();
+            CoopClientVersion.Text = $"最新版本 v{release.Version}";
+            await CoopClientDownloads.SaveAsync(dialog.FileName, release, operation.Token, progress);
             exeSaved = true;
-            DownloadCoopClient.IsEnabled = false;
-            CoopClientStatus.Text = "校验通过，正在保存使用说明…";
-            await CoopClientDownloads.SaveReadmeAsync(Path.GetDirectoryName(dialog.FileName)!);
-            CoopClientStatus.Text = "已校验并保存 EXE，使用说明在同一目录。";
+            CoopClientStatus.Text = $"已校验并保存 v{release.Version} 的 EXE 和使用说明。";
         }
         catch (OperationCanceledException) when (operation.IsCancellationRequested)
         {
@@ -63,7 +63,7 @@ public partial class PluginRepositoryPage
         catch (Exception error)
         {
             App.AppendErrorLog("CoopClient.Download", error);
-            CoopClientStatus.Text = exeSaved ? "EXE 已保存，使用说明写入失败。" : error switch
+            CoopClientStatus.Text = error is CoopClientDownloads.GuideSaveException ? error.Message : error switch
             {
                 HttpRequestException { StatusCode: { } status } => $"下载源返回 HTTP {(int)status}，请稍后重试。",
                 HttpRequestException or EndOfStreamException => "网络连接中断，请检查网络后重试。",

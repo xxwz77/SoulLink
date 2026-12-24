@@ -16,10 +16,9 @@ public partial class PluginRepositoryPage
         _clientVersions = new();
         var token = _clientVersions.Token;
         LoadRemoteClientCard();
-        _ = ShowVersionAsync(async () => await CoopClientDownloads.GetVersionAsync(token),
+        _ = ShowVersionAsync(async () => (await CoopClientDownloads.ReadReleaseAsync(token)).Version,
             label => CoopClientVersion.Text = label, token);
-        _ = ShowVersionAsync(() => Task.Run(() => RemoteClientDownloads.FindRelease()?.Version, token),
-            label => RemoteClientVersion.Text = label, token);
+        _ = LoadRemoteClientReleaseAsync(token);
         foreach (var client in _mobileClients)
         {
             _ = ShowVersionAsync(async () =>

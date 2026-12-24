@@ -18,7 +18,7 @@ internal static class RemoteClientDownloads
     private const string ManifestName = "release.json";
     private const int MaxManifestBytes = 4 * 1024;
     private const long MaxExecutableBytes = 256 * 1024 * 1024;
-    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web) { AllowDuplicateProperties = false };
     private static readonly SemaphoreSlim DownloadGate = new(1, 1);
 
     private sealed record Release(string Version, long Size, string Sha256, string Signature, string? ReleaseNotes)
@@ -28,28 +28,39 @@ internal static class RemoteClientDownloads
             : string.Join('\n', "remote-client-v2", FileName, Version, Size.ToString(CultureInfo.InvariantCulture), Sha256, ReleaseNotes);
     }
 
-    internal sealed record Downloaded(string Directory, Version Version, string Sha256);
+    internal sealed record Downloaded(string Directory, Version Version, string Sha256)
+    {
+        internal string? Notes { get; init; }
+    }
 
     internal static string Root => Path.Combine(AppIdentity.DataDir, "独立远控客户端");
-    private static string Repository => Path.Combine(AppIdentity.ExeDir, "remote-client-repository");
 
     internal static Downloaded? FindDownloaded() => FindDownloaded(Root, DesktopPlugins.OfficialPublicKey);
 
-    internal static (string Version, string? Notes)? FindRelease()
+    internal static async Task<(string Version, string? Notes)> ReadReleaseAsync(CancellationToken ct)
     {
-        try
-        {
-            var release = ReadRelease(Repository, DesktopPlugins.OfficialPublicKey, out _);
-            return (release.Version, release.ReleaseNotes);
-        }
-        catch (Exception ex) when (ex is IOException or InvalidDataException or UnauthorizedAccessException or CryptographicException)
-        {
-            return null;
-        }
+        var (release, _) = await ReadLatestAsync(DesktopPlugins.OfficialPublicKey, ct).ConfigureAwait(false);
+        return (release.Version, release.ReleaseNotes);
+    }
+
+    private static async Task<(Release Release, byte[] Manifest)> ReadLatestAsync(string signingKey, CancellationToken ct)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var uri = new Uri(DirectoryFor("remote", "latest"), ManifestName);
+        using var response = await Http.GetAsync(uri, HttpCompletionOption.ResponseHeadersRead, timeout.Token)
+            .ConfigureAwait(false);
+        if (response.StatusCode != System.Net.HttpStatusCode.OK)
+            throw new HttpRequestException("无法获取远控客户端发布记录。", null, response.StatusCode);
+        using var stream = await response.Content.ReadAsStreamAsync(timeout.Token).ConfigureAwait(false);
+        byte[] buffer = new byte[MaxManifestBytes + 1];
+        int length = await stream.ReadAtLeastAsync(buffer, buffer.Length, false, timeout.Token).ConfigureAwait(false);
+        byte[] manifest = buffer[..length];
+        return (VerifyRelease(manifest, signingKey), manifest);
     }
 
     internal static Task<Downloaded> DownloadAsync(CancellationToken ct, IProgress<Transfer>? progress = null)
-        => DownloadAsync(Repository, Root, DesktopPlugins.OfficialPublicKey, ct, allowPublicDownload: true, progress: progress);
+        => DownloadAsync(null, Root, DesktopPlugins.OfficialPublicKey, ct, allowPublicDownload: true, progress: progress);
 
     internal static Task VerifyDownloadedAsync(Downloaded download, CancellationToken ct) =>
         VerifyDownloadedAsync(download, DesktopPlugins.OfficialPublicKey, ct);
@@ -94,13 +105,19 @@ internal static class RemoteClientDownloads
         await VerifyExecutableAsync(executable, release, ct).ConfigureAwait(false);
     }
 
-    internal static async Task<Downloaded> DownloadAsync(string repository, string root, string signingKey,
+    internal static async Task<Downloaded> DownloadAsync(string? repository, string root, string signingKey,
         CancellationToken ct, bool allowPublicDownload = false, IProgress<Transfer>? progress = null)
     {
         await DownloadGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            var release = ReadRelease(repository, signingKey, out byte[] manifest);
+            // Resolve latest once per download. Only the signed version selects the executable URL.
+            byte[] manifest;
+            Release release;
+            if (repository == null)
+                (release, manifest) = await ReadLatestAsync(signingKey, ct).ConfigureAwait(false);
+            else
+                release = ReadRelease(repository, signingKey, out manifest);
             string destination = Path.Combine(root, release.Version);
             if (FindDownloaded(root, signingKey) is { } existing &&
                 existing.Version.ToString(3) == release.Version && existing.Sha256 == release.Sha256)
@@ -109,7 +126,7 @@ internal static class RemoteClientDownloads
                 {
                     using var current = OpenExecutable(existing.Directory, release);
                     await VerifyExecutableAsync(current, release, ct).ConfigureAwait(false);
-                    return existing;
+                    return existing with { Notes = release.ReleaseNotes };
                 }
                 catch (Exception ex) when (ex is IOException or InvalidDataException) { /* Keep the previous directory. */ }
             }
@@ -123,7 +140,7 @@ internal static class RemoteClientDownloads
                 using (var executable = new FileStream(Path.Combine(stage, FileName), FileMode.CreateNew,
                     FileAccess.ReadWrite, FileShare.None, 65536, FileOptions.Asynchronous | FileOptions.SequentialScan))
                 {
-                    if (allowPublicDownload && Attributes(Path.Combine(repository, FileName)) == null)
+                    if (repository == null || (allowPublicDownload && Attributes(Path.Combine(repository, FileName)) == null))
                         await DownloadPublicExecutableAsync(executable, release, ct, progress).ConfigureAwait(false);
                     else
                     {
@@ -138,7 +155,7 @@ internal static class RemoteClientDownloads
                 if (!IsDirectory(root) || !IsDirectory(stage)) throw new IOException("下载目录在保存期间发生变化。");
                 if (Attributes(destination) != null) destination += "-" + Guid.NewGuid().ToString("N");
                 Directory.Move(stage, destination);
-                return new Downloaded(destination, Version.Parse(release.Version), release.Sha256);
+                return new Downloaded(destination, Version.Parse(release.Version), release.Sha256) { Notes = release.ReleaseNotes };
             }
             finally
             {
@@ -184,6 +201,13 @@ internal static class RemoteClientDownloads
             manifest = new byte[(int)file.Length];
             file.ReadExactly(manifest);
         }
+        return VerifyRelease(manifest, signingKey);
+    }
+
+    private static Release VerifyRelease(byte[] manifest, string signingKey)
+    {
+        if (manifest.Length is <= 0 or > MaxManifestBytes)
+            throw new InvalidDataException("远控客户端发布记录的大小无效。");
         Release? release;
         try { release = JsonSerializer.Deserialize<Release>(manifest, Json); }
         catch (JsonException ex) { throw new InvalidDataException("远控客户端发布记录格式无效。", ex); }

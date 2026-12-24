@@ -665,7 +665,7 @@
                                                VerticalAlignment="Center" Margin="0,0,8,0" />
                                     <Border VerticalAlignment="Center" CornerRadius="9" Padding="7,3" BorderThickness="1"
                                             BorderBrush="{DynamicResource StrokeMid}" Margin="0,0,14,0">
-                                        <TextBlock x:Name="RemoteVipText" Style="{StaticResource Caption}" />
+                                        <TextBlock x:Name="RemoteVipText" Style="{StaticResource Caption}" MaxWidth="300" TextWrapping="Wrap" />
                                     </Border>
                                     <Button x:Name="RemoteDevicesButton" Content="远程设备" Style="{StaticResource PrimaryButton}"
                                             Padding="14,7" Click="RemoteDevices_Click" />

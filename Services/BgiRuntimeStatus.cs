@@ -60,6 +60,15 @@ internal static class BgiRuntimeStatus
             : ExecutionIdentityAvailable && string.Equals(ExecutionKind, "Group", StringComparison.OrdinalIgnoreCase)
                 ? FirstText(ExecutionName, GroupName) : FirstText(GroupName);
 
+        internal string? TaskProgressForDisplay(bool hasRoute = false)
+        {
+            if (!Running || ExecutionStopRequested == true) return null;
+            // Auto-hoeing may already be represented by the separate route fields.
+            return FirstText(ScriptTaskProgress, FriendshipProgress,
+                !hasRoute && string.IsNullOrWhiteSpace(CurrentRouteDisplay)
+                    && string.IsNullOrWhiteSpace(CurrentScriptRouteName) ? AutoHoeingProgress : null);
+        }
+
         internal string DisplayText()
         {
             if (!Running) return "空闲";
@@ -67,7 +76,7 @@ internal static class BgiRuntimeStatus
             string? main = IsOneDragon && !string.IsNullOrWhiteSpace(ExecutionName)
                 ? "一条龙 " + ExecutionName : FirstText(CurrentGroup, ExecutionName);
             string? route = FirstText(CurrentRouteDisplay, CurrentScriptRouteName);
-            string? progress = FirstText(ScriptTaskProgress, FriendshipProgress, route == null ? AutoHoeingProgress : null);
+            string? progress = TaskProgressForDisplay();
             return string.Join(" · ", new[]
             {
                 state, main, IsOneDragon ? CurrentGroup : null, TaskName, route, progress,

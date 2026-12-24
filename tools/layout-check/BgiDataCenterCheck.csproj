@@ -12,6 +12,7 @@
     <Compile Include="BgiDataCenterStubs.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.cs" />
     <Compile Include="..\..\Services\BgiPathResolver.cs" />
+    <Compile Include="..\..\Services\BgiInstallation.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.ActiveTask.cs" />
     <Compile Include="..\..\Services\BgiDataCenter.TaskCompletion.cs" />
     <Compile Include="..\..\Services\BgiLogReadCursor.cs" />
