@@ -84,7 +84,7 @@ internal sealed partial class CoopPresenceAccess
                         finally { CryptographicOperations.ZeroMemory(plain); }
                     }
                     var command = new Guid(SHA256.HashData(key.ExportSubjectPublicKeyInfo()).AsSpan(0,16));
-                    var ticket = await RemoteLink.CoopTicketAsync("recover-key", p.Seat, command, null, null, ct).ConfigureAwait(false);
+                    var ticket = await RemoteLink.RequestCoopTicketAsync("recover-key", p.Seat, command, null, null, session, _http, ct).ConfigureAwait(false);
                     if (!Current()) throw new OperationCanceledException(ct);
                     using var response = await SendSignedAsync(p.Origin, p.Seat, p.Main ? "main" : "alternate",
                         p.Name + " · " + p.Uid, key, "recover-key", command, null, ct, ownerTicket: ticket,

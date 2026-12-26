@@ -54,6 +54,7 @@ internal static partial class RemoteLink
         internal readonly string BindingName = profile.BindingName ?? profile.Username;
         internal readonly CancellationTokenSource Lifetime = new();
         internal readonly object SessionIdentity = new();
+        internal readonly CoopSessionTime RoomTime = new(TimeProvider.System);
         internal readonly RemoteDeviceTunnel.CloudRelayRate CloudRate = new(profile.RelayBitrateKbps);
         internal Task? PermissionRequest;
         internal Task? PermissionFeed;
@@ -362,23 +363,82 @@ internal static partial class RemoteLink
         return reply.Devices ?? [];
     }
 
-    private sealed record CoopTicketReply(bool Ok, string? Ticket);
+    private sealed record CoopTicketReply(bool Ok, string? Ticket, DateTimeOffset? ExpiresAt);
 
-    internal static async Task<string> CoopTicketAsync(string action, Guid seat, Guid commandId,
-        Guid? targetSeat, Guid? targetLease, CancellationToken ct)
+    // Keep room signatures and lease checks on one clock. Never change the PC clock
+    // or use a sample from an earlier login after switching accounts.
+    internal static TimeProvider CoopClock { get; } = new CurrentRoomClock();
+    private sealed class CurrentRoomClock : TimeProvider
     {
-        var (_, endpoint, token) = SignedIn();
-        var (reply, status) = await RequestWithStatusAsync<CoopTicketReply>(endpoint, "coop/ticket", HttpMethod.Post, token,
-            new { action, seat, commandId, targetSeat, targetLease }, ct).ConfigureAwait(false);
-        if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
-            throw new HttpRequestException(status == HttpStatusCode.Forbidden
-                ? "当前账号未获联机狗粮授权。" : "请登录 SoulLink 远程账号。", null, status);
+        public override DateTimeOffset GetUtcNow()
+        {
+            lock (Sync) return _activeAccount?.RoomTime.UtcNow ?? DateTimeOffset.UtcNow;
+        }
+    }
+
+    internal sealed class CoopTicket(string value, long sent, DateTimeOffset? issued, DateTimeOffset? expires)
+    {
+        internal string Value { get; } = value;
+        private static readonly TimeSpan Margin = TimeSpan.FromSeconds(12);
+        // Count transport and preparation time even when the reply is already stale
+        // and cannot seed the clock. Keep the existing 90 s upper bound for old replies.
+        private readonly TimeSpan _lifetime = issued is { } start && expires is { } end &&
+            end - start < TimeSpan.FromSeconds(90) ? end - start : TimeSpan.FromSeconds(90);
+        internal bool NeedsRefresh => TimeProvider.System.GetElapsedTime(sent) + Margin >= _lifetime;
+        internal bool NearExpiry(DateTimeOffset serverNow) =>
+            NeedsRefresh || expires is { } until && until - serverNow <= Margin;
+    }
+
+    // Retain the old entry point for modules that only use the ticket string.
+    internal static async Task<string> CoopTicketAsync(string action, Guid seat, Guid commandId,
+        Guid? targetSeat, Guid? targetLease, CancellationToken ct) =>
+        (await RequestCoopTicketAsync(action, seat, commandId, targetSeat, targetLease,
+            CoopOwnerSession, Client, ct).ConfigureAwait(false)).Value;
+
+    internal static async Task<CoopTicket> RequestCoopTicketAsync(string action, Guid seat, Guid commandId,
+        Guid? targetSeat, Guid? targetLease, object? session, HttpClient transport, CancellationToken ct)
+    {
+        ct.ThrowIfCancellationRequested();
+        ActiveAccount account;
         lock (Sync)
         {
-            if (status != HttpStatusCode.OK || !reply.Ok || string.IsNullOrEmpty(reply.Ticket) ||
-                _activeAccount?.Token != token) throw new HttpRequestException("无法确认当前 SoulLink 账号。");
+            account = _activeAccount ?? throw new HttpRequestException(
+                "请登录 SoulLink 远程账号。", null, HttpStatusCode.Unauthorized);
+            if (!ReferenceEquals(account.SessionIdentity, session)) throw new OperationCanceledException(ct);
         }
-        return reply.Ticket;
+        DateTimeOffset? responseDate = null;
+        long sent = TimeProvider.System.GetTimestamp();
+        var (reply, status) = await RequestWithStatusAsync<CoopTicketReply>(account.Endpoint, "coop/ticket",
+            HttpMethod.Post, account.Token, new { action, seat, commandId, targetSeat, targetLease }, ct,
+            date => responseDate = date, transport).ConfigureAwait(false);
+        ct.ThrowIfCancellationRequested();
+        lock (Sync)
+        {
+            if (_activeAccount != account) throw new OperationCanceledException(ct);
+            if (status is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden)
+            {
+                ApplicationLog.Write("app", $"feature=coop_presence phase=ticket http={(int)status}");
+                throw new HttpRequestException(status == HttpStatusCode.Forbidden
+                    ? "当前账号未获联机狗粮授权。" : "请登录 SoulLink 远程账号。", null, status);
+            }
+            if (status != HttpStatusCode.OK || !reply.Ok || string.IsNullOrEmpty(reply.Ticket))
+                throw new HttpRequestException("无法确认当前 SoulLink 账号。");
+            DateTimeOffset? date = null;
+            if (account.Endpoint.Scheme == Uri.UriSchemeHttps)
+            {
+                date = responseDate ?? CoopSessionTime.IssueTime(reply.Ticket, reply.ExpiresAt);
+                if (date is { } server)
+                {
+                    var previous = account.RoomTime.UtcNow;
+                    bool synchronized = reply.ExpiresAt.HasValue
+                        ? account.RoomTime.Observe(sent, server, reply.ExpiresAt)
+                        : account.RoomTime.ObserveServer(sent, server);
+                    if (synchronized && (server - previous).Duration() > TimeSpan.FromSeconds(5))
+                        ApplicationLog.Write("app", "feature=coop_presence phase=clock result=adjusted");
+                }
+            }
+            return new CoopTicket(reply.Ticket, sent, date, reply.ExpiresAt);
+        }
     }
 
     internal static async Task DeleteDeviceAsync(Device device, CancellationToken cancellationToken)
@@ -589,11 +649,12 @@ internal static partial class RemoteLink
         => (await RequestWithStatusAsync<T>(endpoint, path, method, token, body, ct).ConfigureAwait(false)).Reply;
 
     private static async Task<(T Reply, HttpStatusCode Status)> RequestWithStatusAsync<T>(Uri endpoint, string path,
-        HttpMethod method, string? token, object? body, CancellationToken ct)
+        HttpMethod method, string? token, object? body, CancellationToken ct, Action<DateTimeOffset?>? observeDate = null,
+        HttpClient? transport = null)
     {
         using var request = CreateCloudRequest(endpoint, path, method, token);
         if (body != null) request.Content = JsonContent.Create(body, options: Json);
-        using var response = await Client.SendAsync(request, ct).ConfigureAwait(false);
+        using var response = await (transport ?? Client).SendAsync(request, ct).ConfigureAwait(false);
         if (response.StatusCode == HttpStatusCode.UpgradeRequired)
         {
             string upgrade = await ReadUpgradeMessageAsync(response, ct).ConfigureAwait(false);
@@ -607,6 +668,7 @@ internal static partial class RemoteLink
         try
         {
             var reply = JsonSerializer.Deserialize<T>(raw, Json) ?? throw new JsonException("空响应。");
+            observeDate?.Invoke(response.Headers.Date);
             return (reply, response.StatusCode);
         }
         catch (JsonException)

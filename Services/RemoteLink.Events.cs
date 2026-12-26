@@ -66,6 +66,7 @@ internal static partial class RemoteLink
         {
             try
             {
+                long sent = TimeProvider.System.GetTimestamp();
                 using var request = CreateCloudRequest(account.Endpoint, "events", HttpMethod.Get, account.Token);
                 request.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/x-ndjson"));
                 using var response = await Client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct)
@@ -100,6 +101,17 @@ internal static partial class RemoteLink
                 response.EnsureSuccessStatusCode();
                 if (response.Content.Headers.ContentType?.MediaType != "application/x-ndjson")
                     throw new InvalidDataException("远程账号事件格式无效。");
+
+                // Seed the room clock on an authenticated connection. Later ticket
+                // responses keep it current, independent of changes to Windows time.
+                if (account.Endpoint.Scheme == Uri.UriSchemeHttps && response.Headers.Date is { } server)
+                {
+                    lock (Sync)
+                    {
+                        if (_activeAccount != account) return;
+                        if (!account.RoomTime.HasSample) account.RoomTime.ObserveServer(sent, server);
+                    }
+                }
 
                 using var readDeadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
                 using Stream stream = await response.Content.ReadAsStreamAsync(ct).ConfigureAwait(false);

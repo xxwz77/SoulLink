@@ -79,7 +79,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     private Profile[] _profiles;
     public NativeCoopHost Host { get; }
 
-    internal CoopPresenceAccess(string root, ICoopRideRules rideRules) : this(root, TimeProvider.System,
+    internal CoopPresenceAccess(string root, ICoopRideRules rideRules) : this(root, RemoteLink.CoopClock,
         new SocketsHttpHandler { AllowAutoRedirect = false, UseCookies = false }, startHeartbeat: true, rideRules: rideRules) { }
 
     internal CoopPresenceAccess(string root, TimeProvider clock, HttpMessageHandler handler, bool startHeartbeat,
@@ -546,7 +546,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         using var key = ECDsa.Create(ECCurve.NamedCurves.nistP256);
         Guid seat = new(SHA256.HashData(key.ExportSubjectPublicKeyInfo()).AsSpan(0, 16));
         Guid command = commandId ?? Guid.NewGuid();
-        var ticket = await RemoteLink.CoopTicketAsync(action, seat, command, target?.Seat, target?.LeaseId, ct).ConfigureAwait(false);
+        var ticket = await RemoteLink.RequestCoopTicketAsync(action, seat, command, target?.Seat, target?.LeaseId, session, transport ?? _http, ct).ConfigureAwait(false);
         return await SendSignedAsync(origin, seat, "alternate", "SoulLink", key, action, command, null, ct,
             ownerTicket: ticket, targetSeat: target?.Seat, targetLease: target?.LeaseId, before: before, search: search,
             outcomeFilter: outcomeFilter, accountSession: session, readStream: readStream, transport: transport).ConfigureAwait(false);
@@ -558,7 +558,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         RideOutcomeReport? rideOutcome = null, LocalRole? effectiveRole = null, bool standbyConfigured = false,
         RunRecordStore.CoopDogfoodGain[]? gains = null, Func<bool>? gainCurrent = null, string? seatObservation = null,
         object? accountSession = null, HttpClient? transport = null, StandaloneJoin? standaloneJoin = null,
-        string? onlineTicket = null)
+        RemoteLink.CoopTicket? onlineTicket = null)
     {
         if (gainCurrent?.Invoke() == false) throw new OperationCanceledException(ct);
         var session = accountSession ?? RequireCoopSession();
@@ -570,8 +570,8 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
                 new(p.Seat, p.Name, p.Main ? "main" : "alternate", IsMine: true, LeaseId: targetLease),
                 ct, commandId: command, accountSession: session, transport: transport).ConfigureAwait(false);
         }
-        string? ticket = onlineTicket ?? (action is ("online" or "next-role" or "report-gains")
-            ? await RemoteLink.CoopTicketAsync(action, p.Seat, command, null, null, ct).ConfigureAwait(false) : null);
+        var ticket = onlineTicket ?? (action is ("online" or "next-role" or "report-gains")
+            ? await RemoteLink.RequestCoopTicketAsync(action, p.Seat, command, null, null, session, transport ?? _http, ct).ConfigureAwait(false) : null);
         if (gainCurrent?.Invoke() == false) throw new OperationCanceledException(ct);
         using var key = await OpenRoleKeyAsync(p, session, ct).ConfigureAwait(false);
         var role = effectiveRole ?? (p.Main ? LocalRole.Main : LocalRole.Alternate);
@@ -585,79 +585,166 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
     private async Task<HttpResponseMessage> SendSignedAsync(string origin, Guid seat, string role, string label,
         ECDsa key, string action, Guid command, Guid? lease, CancellationToken ct, Guid? ride = null,
         Guid? recipientSeat = null, string? recipientUid = null, int? position = null, long? admissionSequence = null,
-        long? observationSequence = null, byte[]? nameImageBase64 = null, string? ownerTicket = null,
+        long? observationSequence = null, byte[]? nameImageBase64 = null, RemoteLink.CoopTicket? ownerTicket = null,
         Guid? targetSeat = null, Guid? targetLease = null, string? before = null, string? search = null, string? outcomeFilter = null,
         RideOutcomeReport? rideOutcome = null, bool standbyConfigured = false, RunRecordStore.CoopDogfoodGain[]? gains = null,
         Func<bool>? gainCurrent = null, object? accountSession = null,
         Func<HttpResponseMessage, byte[], object, CancellationToken, Task>? readStream = null,
         string? seatObservation = null, HttpClient? transport = null, StandaloneJoin? standaloneJoin = null)
     {
-        long issued = _clock.GetUtcNow().ToUnixTimeSeconds();
-        string payload = string.Join("\n", action,RoomId.ToString("N"),seat.ToString("N"),command.ToString("N"),
-            lease?.ToString("N") ?? "", issued.ToString(CultureInfo.InvariantCulture), role, label);
-        if (ride.HasValue) payload += "\n" + ride.Value.ToString("N");
-        if (recipientSeat.HasValue) payload += "\n" + string.Join("\n", recipientSeat.Value.ToString("N"), recipientUid,
-            position?.ToString(CultureInfo.InvariantCulture), admissionSequence?.ToString(CultureInfo.InvariantCulture));
-        if (seatObservation != null)
-            payload += "\n" + seatObservation + "\n" + (position?.ToString(CultureInfo.InvariantCulture) ?? "");
-        if (observationSequence.HasValue) payload += "\n" + observationSequence.Value.ToString(CultureInfo.InvariantCulture);
-        if (nameImageBase64 != null)
-            payload += "\n" + Convert.ToHexStringLower(SHA256.HashData(nameImageBase64));
-        if (targetSeat.HasValue && targetLease.HasValue)
-            payload += "\n" + targetSeat.Value.ToString("N") + "\n" + targetLease.Value.ToString("N");
-        if (action is "owner-history" or "owner-history-all")
-            payload += "\n" + (before ?? "") + "\n" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(search ?? ""))) +
-                "\n" + (outcomeFilter ?? "");
-        if (rideOutcome != null)
-            payload += "\n" + string.Join("\n", rideOutcome.Outcome, rideOutcome.Reason,
-                rideOutcome.Sequence.ToString(CultureInfo.InvariantCulture), rideOutcome.ResponsibleSeat?.ToString("N") ?? "");
-        if (gains != null)
-            payload += "\n" + GainDigest(gains);
-        if (ownerTicket != null)
-            payload += "\n" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(ownerTicket)));
-        if (standbyConfigured) payload += "\nstandby";
-        byte[] signature = key.SignData(Encoding.UTF8.GetBytes(payload),HashAlgorithmName.SHA256,DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
-        var request = new {seat,label,role,commandId=command,leaseId=lease,
-            publicKey=key.ExportSubjectPublicKeyInfo(), signature, issuedAt=issued, rideId=ride, recipientSeat, recipientUid,
-            position, admissionSequence, observationSequence, nameImageBase64, ownerTicket, targetSeat, targetLease, before, search, outcomeFilter,
-            outcome = rideOutcome?.Outcome, outcomeReason = rideOutcome?.Reason, evidenceSequence = rideOutcome?.Sequence,
-            responsibleSeat = rideOutcome?.ResponsibleSeat, standbyConfigured = standbyConfigured ? true : (bool?)null, gains,
-            seatObservation};
-        using var content = new ByteArrayContent(JsonSerializer.SerializeToUtf8Bytes(request, JsonSerializerOptions.Web));
-        content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
-        if (gainCurrent?.Invoke() == false) throw new OperationCanceledException(ct);
         var session = accountSession ?? RequireCoopSession();
-        using var message = RemoteLink.CreateCoopRoomRequest(RoomId, "/" + action, HttpMethod.Post, session);
-        message.Content = content;
-        if (readStream != null) message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
-        if (App.IsCoopClient && (action is "online" or "next-role") &&
-            (StandaloneExiting || standaloneJoin != null && !AdmitStandaloneJoin(standaloneJoin, session)))
-            throw new OperationCanceledException(ct);
-        var response = await (transport ?? _http).SendAsync(message, readStream == null ? HttpCompletionOption.ResponseContentRead
-            : HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
-        try
+        var client = transport ?? _http;
+        var ticket = ownerTicket;
+        bool refreshed = false;
+
+        void CheckCurrent()
         {
-            if (readStream != null && response.IsSuccessStatusCode &&
-                response.Content.Headers.ContentType?.MediaType == "text/event-stream")
+            ct.ThrowIfCancellationRequested();
+            bool closingSeat = StandaloneExiting && transport != null && action is ("status" or "owner-offline");
+            if (origin != Origin || !ReferenceEquals(session, RemoteLink.CoopOwnerSession) ||
+                (!ClientAccessAllowed && !closingSeat) || gainCurrent?.Invoke() == false)
+                throw new OperationCanceledException(ct);
+        }
+
+        async Task RefreshAsync(string reason)
+        {
+            CheckCurrent();
+            refreshed = true;
+            if (ticket != null)
+                ticket = await RemoteLink.RequestCoopTicketAsync(action, seat, command, targetSeat, targetLease,
+                    session, client, ct).ConfigureAwait(false);
+            else
+                await RemoteLink.EnsureCoopTimeAsync(RoomId, session, client, refresh: true, ct).ConfigureAwait(false);
+            CheckCurrent();
+            ApplicationLog.Write("app", $"feature=coop_presence phase=refresh reason={reason} result=ready");
+        }
+
+        if (ticket?.NeedsRefresh == true) await RefreshAsync("expiring").ConfigureAwait(false);
+        if (ReferenceEquals(_clock, RemoteLink.CoopClock))
+        {
+            CheckCurrent();
+            await RemoteLink.EnsureCoopTimeAsync(RoomId, session, client, refresh: false, ct).ConfigureAwait(false);
+        }
+
+        // Preserve the exact seat, command, lease and targets across the one retry.
+        // Rebuild the signature, challenge and content from the fresh time and ticket.
+        while (true)
+        {
+            ct.ThrowIfCancellationRequested();
+            var (signature, bodyBytes) = Sign(ticket?.Value);
+            using var content = new ByteArrayContent(bodyBytes);
+            content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
+            CheckCurrent();
+            if (ticket?.NearExpiry(_clock.GetUtcNow()) == true)
             {
-                await readStream(response, signature, session, ct).ConfigureAwait(false);
+                if (refreshed) throw new HttpRequestException("联机凭证已临近到期，未发送请求。");
+                await RefreshAsync("expiring").ConfigureAwait(false);
+                continue;
+            }
+            using var message = RemoteLink.CreateCoopRoomRequest(RoomId, "/" + action, HttpMethod.Post, session);
+            message.Content = content;
+            if (readStream != null) message.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("text/event-stream"));
+            if (App.IsCoopClient && (action is "online" or "next-role") &&
+                (StandaloneExiting || standaloneJoin != null && !AdmitStandaloneJoin(standaloneJoin, session)))
+                throw new OperationCanceledException(ct);
+            var response = await client.SendAsync(message, readStream == null ? HttpCompletionOption.ResponseContentRead
+                : HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+            try
+            {
+                if (origin != Origin || !ReferenceEquals(session, RemoteLink.CoopOwnerSession))
+                    throw new OperationCanceledException(ct);
+                if (readStream != null && response.IsSuccessStatusCode &&
+                    response.Content.Headers.ContentType?.MediaType == "text/event-stream")
+                {
+                    await readStream(response, signature, session, ct).ConfigureAwait(false);
+                    return response;
+                }
+                if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden &&
+                    !response.Headers.Contains(CoopPresenceResponse.Header))
+                {
+                    ApplicationLog.Write("app", $"feature=coop_presence phase=gateway http={(int)response.StatusCode}");
+                    throw new HttpRequestException(response.StatusCode == HttpStatusCode.Forbidden
+                        ? "当前账号未获联机狗粮授权。" : "请登录 SoulLink 远程账号。", null, response.StatusCode);
+                }
+                byte[] body = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
+                if (!response.Headers.TryGetValues(CoopPresenceResponse.Header, out var headers) ||
+                    headers.ToArray() is not [string signed] || !CoopPresenceResponse.Verify(_responseKey, RoomId, action,
+                        (int)response.StatusCode, signature, body, signed))
+                    throw new HttpRequestException("The co-op room response signature could not be verified.");
+                if (response.StatusCode == HttpStatusCode.Unauthorized)
+                {
+                    string code = "room";
+                    try
+                    {
+                        code = JsonSerializer.Deserialize<PresenceError>(body, JsonSerializerOptions.Web)?.Error switch
+                        {
+                            "signature_time_out_of_range" => "clock",
+                            "invalid_owner_ticket" => "ticket",
+                            "invalid_signature" => "signature",
+                            _ => "room"
+                        };
+                    }
+                    catch (JsonException) { }
+                    ApplicationLog.Write("app", $"feature=coop_presence phase=verified_response http=401 reason={code}");
+                    // Only these authenticated, pre-execution refusals permit a retry.
+                    // A timeout, unsigned 401/403, or invalid signature never reaches this branch.
+                    bool transient = code == "clock" || (code == "ticket" && ticket != null);
+                    if (transient && !refreshed)
+                    {
+                        response.Dispose();
+                        await RefreshAsync(code).ConfigureAwait(false);
+                        continue;
+                    }
+                    if (transient || action is "owner-seats" or "owner-history" or "owner-history-all")
+                    {
+                        var rejected = new HttpRequestException("联机大厅未接受本次请求。", null, response.StatusCode);
+                        rejected.Data["SoulLink.Coop.Rejection"] = code == "ticket" ? "room" : code;
+                        throw rejected;
+                    }
+                }
                 return response;
             }
-            if (response.StatusCode is HttpStatusCode.Unauthorized or HttpStatusCode.Forbidden &&
-                !response.Headers.Contains(CoopPresenceResponse.Header))
-                throw new HttpRequestException(response.StatusCode == HttpStatusCode.Forbidden
-                    ? "当前账号未获联机狗粮授权。" : "请登录 SoulLink 远程账号。", null, response.StatusCode);
-            byte[] body = await response.Content.ReadAsByteArrayAsync(ct).ConfigureAwait(false);
-            if (!response.Headers.TryGetValues(CoopPresenceResponse.Header, out var headers) ||
-                headers.ToArray() is not [string signed] || !CoopPresenceResponse.Verify(_responseKey, RoomId, action,
-                    (int)response.StatusCode, signature, body, signed))
-                throw new HttpRequestException("The co-op room response signature could not be verified.");
-            return response;
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
         }
-        catch
+
+        (byte[] Signature, byte[] Body) Sign(string? token)
         {
-            response.Dispose();
-            throw;
+            long issued = _clock.GetUtcNow().ToUnixTimeSeconds();
+            string payload = string.Join("\n", action,RoomId.ToString("N"),seat.ToString("N"),command.ToString("N"),
+                lease?.ToString("N") ?? "", issued.ToString(CultureInfo.InvariantCulture), role, label);
+            if (ride.HasValue) payload += "\n" + ride.Value.ToString("N");
+            if (recipientSeat.HasValue) payload += "\n" + string.Join("\n", recipientSeat.Value.ToString("N"), recipientUid,
+                position?.ToString(CultureInfo.InvariantCulture), admissionSequence?.ToString(CultureInfo.InvariantCulture));
+            if (seatObservation != null)
+                payload += "\n" + seatObservation + "\n" + (position?.ToString(CultureInfo.InvariantCulture) ?? "");
+            if (observationSequence.HasValue) payload += "\n" + observationSequence.Value.ToString(CultureInfo.InvariantCulture);
+            if (nameImageBase64 != null)
+                payload += "\n" + Convert.ToHexStringLower(SHA256.HashData(nameImageBase64));
+            if (targetSeat.HasValue && targetLease.HasValue)
+                payload += "\n" + targetSeat.Value.ToString("N") + "\n" + targetLease.Value.ToString("N");
+            if (action is "owner-history" or "owner-history-all")
+                payload += "\n" + (before ?? "") + "\n" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(search ?? ""))) +
+                    "\n" + (outcomeFilter ?? "");
+            if (rideOutcome != null)
+                payload += "\n" + string.Join("\n", rideOutcome.Outcome, rideOutcome.Reason,
+                    rideOutcome.Sequence.ToString(CultureInfo.InvariantCulture), rideOutcome.ResponsibleSeat?.ToString("N") ?? "");
+            if (gains != null)
+                payload += "\n" + GainDigest(gains);
+            if (token != null)
+                payload += "\n" + Convert.ToHexStringLower(SHA256.HashData(Encoding.UTF8.GetBytes(token)));
+            if (standbyConfigured) payload += "\nstandby";
+            byte[] signature = key.SignData(Encoding.UTF8.GetBytes(payload),HashAlgorithmName.SHA256,DSASignatureFormat.IeeeP1363FixedFieldConcatenation);
+            var request = new {seat,label,role,commandId=command,leaseId=lease,
+                publicKey=key.ExportSubjectPublicKeyInfo(), signature, issuedAt=issued, rideId=ride, recipientSeat, recipientUid,
+                position, admissionSequence, observationSequence, nameImageBase64, ownerTicket = token, targetSeat, targetLease, before, search, outcomeFilter,
+                outcome = rideOutcome?.Outcome, outcomeReason = rideOutcome?.Reason, evidenceSequence = rideOutcome?.Sequence,
+                responsibleSeat = rideOutcome?.ResponsibleSeat, standbyConfigured = standbyConfigured ? true : (bool?)null, gains,
+                seatObservation};
+            return (signature, JsonSerializer.SerializeToUtf8Bytes(request, JsonSerializerOptions.Web));
         }
     }
 
@@ -681,7 +768,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
         if (cmd.Room != RoomId || Find(s) is not {} p || !authorize()) return joining ? NotSent("selection_changed") : null;
         byte[]? image = null;
         object? session = null;
-        string? ticket = null;
+        RemoteLink.CoopTicket? ticket = null;
         if (joining)
         {
             if (!HasUniqueSessionBinding(s))
@@ -691,7 +778,7 @@ internal sealed partial class CoopPresenceAccess : ICoopWaitRoomAccess, INativeC
             try
             {
                 session = RequireCoopSession();
-                ticket = await RemoteLink.CoopTicketAsync(action, s.Seat, cmd.CommandId, null, null, ct).ConfigureAwait(false);
+                ticket = await RemoteLink.RequestCoopTicketAsync(action, s.Seat, cmd.CommandId, null, null, session, _http, ct).ConfigureAwait(false);
             }
             catch (Exception error) when (error is HttpRequestException or IOException or JsonException or
                 InvalidOperationException or OperationCanceledException)

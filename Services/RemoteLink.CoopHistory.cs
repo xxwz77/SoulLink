@@ -23,6 +23,33 @@ internal static partial class RemoteLink
         return response.StatusCode;
     }
 
+    // Status and assignment requests do not carry owner tickets. If we have
+    // no server sample yet, seed the clock with an authenticated room read.
+    internal static async Task EnsureCoopTimeAsync(Guid room, object session, HttpClient transport,
+        bool refresh, CancellationToken ct)
+    {
+        ActiveAccount account;
+        lock (Sync)
+        {
+            if (_activeAccount is not { } current || !ReferenceEquals(current.SessionIdentity, session))
+                throw new OperationCanceledException(ct);
+            account = current;
+            if ((!refresh && account.RoomTime.HasSample) || account.Endpoint.Scheme != Uri.UriSchemeHttps) return;
+        }
+        using var request = CreateCoopRoomRequest(room, "", HttpMethod.Get, session);
+        long sent = TimeProvider.System.GetTimestamp();
+        using var response = await transport.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        ct.ThrowIfCancellationRequested();
+        lock (Sync)
+        {
+            if (_activeAccount != account) throw new OperationCanceledException(ct);
+            if (response.Headers.Date is { } date) account.RoomTime.ObserveServer(sent, date);
+            if (!account.RoomTime.HasSample)
+                throw new HttpRequestException("未能确认大厅时间，将自动重试。");
+        }
+    }
+
     internal static HttpRequestMessage CreateCoopRoomRequest(Guid room, string suffix, HttpMethod method, object session)
     {
         lock (Sync)
