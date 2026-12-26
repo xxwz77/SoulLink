@@ -102,7 +102,8 @@ public partial class App
             ThemeManager.Apply();
             RunRecordHost.Start();
             AccountStateCenter.Start(Config);
-            DesktopPlugins.Start();
+            // The standalone client imports its signed bundle before restoring cached modules.
+            // A stale installation must not start jobs as soon as the account signs in.
             ScheduleRunnerHost.StartOnce(() => Config);
             var settings = CoopClientWindowSettings.Load(Config.Settings.StartInTray);
             bool startInTray = explicitTray || settings.Startup == CoopClientStartup.Tray &&

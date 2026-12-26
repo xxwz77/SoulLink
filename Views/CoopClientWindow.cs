@@ -75,7 +75,7 @@ internal sealed class CoopClientWindow : Window
     private bool _closingForExit;
     private bool _exitReady;
 
-    internal const string BuildVersion = "1.7.0";
+    internal const string BuildVersion = "1.8.0";
 
     internal CoopClientWindow(CoopClientWindowSettings settings, bool showOnLoginFailure)
     {
@@ -225,6 +225,8 @@ internal sealed class CoopClientWindow : Window
         _login.Children.Add(Action("登录", LoginAsync, primary: true));
         _lobby.Text = ServerEndpoints.Base;
         _relay.Text = RemoteLink.State.Endpoint;
+        if (string.IsNullOrWhiteSpace(_lobby.Text) || string.IsNullOrWhiteSpace(_relay.Text))
+            _status.Text = "无需安装 SoulLink 主程序。首次登录请向管理员获取联机地址和中转地址。";
         _username.Text = RemoteLink.State.Username;
         var layers = new Grid();
         layers.Children.Add(_frame);
@@ -467,6 +469,11 @@ internal sealed class CoopClientWindow : Window
         if (App.Config.Accounts.SingleOrDefault() is { } account)
             _betterGiPath.Text = BgiPathResolver.GetBoundPath(account.UserName);
         string? sidecarError = await TryImportSidecarAsync(ct);
+        ct.ThrowIfCancellationRequested();
+        if (!App.CoopClientAuthorized || !ReferenceEquals(session, RemoteLink.CoopOwnerSession)) return;
+        // Start is idempotent. Import and validate the bundled version before normal
+        // account reconciliation can start a module left by an older standalone EXE.
+        DesktopPlugins.Start();
         try
         {
             if (DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId) == null)
@@ -477,13 +484,17 @@ internal sealed class CoopClientWindow : Window
             AppendError(error);
         }
         RefreshModuleView();
-        if (sidecarError != null) _status.Text = $"随附联机狗粮模块未能导入。{sidecarError}";
+        if (!App.CoopClientAuthorized || !ReferenceEquals(session, RemoteLink.CoopOwnerSession)) return;
+        var running = DesktopPlugins.GetModuleInfo(DesktopPlugins.CoopDogfoodId);
+        if (running?.RunningVersion is { } version)
+            _status.Text = $"已登录 {RemoteLink.State.Username} · 联机狗粮 {version}" +
+                (running.UpdatePending ? " · 新版将在空闲后切换" : "");
+        if (sidecarError != null) _status.Text += $" · {sidecarError}";
     }
 
     private async Task<string?> TryImportSidecarAsync(CancellationToken ct)
     {
         if (_sidecarChecked) return null;
-        _sidecarChecked = true;
         string path = Path.Combine(AppIdentity.ExeDir, DesktopPlugins.CoopClientSidecarName);
         try
         {
@@ -498,10 +509,16 @@ internal sealed class CoopClientWindow : Window
                 try
                 {
                     await using (file) await bundled.CopyToAsync(file, ct);
-                    await DesktopPlugins.ImportCoopClientPackageAsync(temporary, ignoreOlder: true, ct);
+                    var result = await DesktopPlugins.ImportCoopClientPackageAsync(temporary, ignoreOlder: true, ct);
+                    if (!result.Plugin.UpdatePending && result.Plugin.RunningVersion is { } running &&
+                        Version.Parse(running) < Version.Parse(result.Version))
+                        return $"内置模块 {result.Version} 未启用，已保留 {running}，稍后重试。";
                 }
                 finally { File.Delete(temporary); }
             }
+            // The bundled package succeeded. A legacy file beside the EXE is optional.
+            // Never retry a broken external file on every permission refresh.
+            _sidecarChecked = true;
             if (File.Exists(path))
                 await DesktopPlugins.ImportCoopClientPackageAsync(path, ignoreOlder: true, ct);
             return null;
@@ -509,8 +526,8 @@ internal sealed class CoopClientWindow : Window
         catch (Exception error) when (!ct.IsCancellationRequested &&
             error is InvalidOperationException or IOException or UnauthorizedAccessException)
         {
-            _sidecarChecked = App.CoopClientAuthorized;
-            return error.Message;
+            return _sidecarChecked ? $"同目录离线模块未导入。{error.Message}"
+                : $"内置联机狗粮模块未导入，稍后重试。{error.Message}";
         }
     }
 

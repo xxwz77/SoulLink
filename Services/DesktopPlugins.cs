@@ -1005,9 +1005,19 @@ internal static partial class DesktopPlugins
         internal async Task ImportOfficialCoopAsync(Offer offer, byte[] bytes, object session, bool ignoreOlder)
         {
             var settings = ReadState();
+            // A prior standalone installation can leave an obsolete pending offer.
+            // Do not let EnableAsync apply it after the bundled package has been checked.
+            if (settings.Installed is { } installedOffer && settings.Pending is { } queued &&
+                Version.Parse(queued.Version) <= Version.Parse(installedOffer.Version))
+            {
+                if (queued.Version == installedOffer.Version && queued.Sha256 != installedOffer.Sha256)
+                    throw new InvalidDataException("同版本模块内容不一致，已停止切换。");
+                if (!App.CoopClientAuthorized || !IsCurrentSession(session)) throw LoginRequired();
+                ValidateAuthorForInstall(offer, settings);
+                settings = settings with { Pending = null };
+                WriteState(settings);
+            }
             var current = settings.Pending ?? settings.Installed;
-            if (settings.Installed is { } existing && current != null && Version.Parse(existing.Version) > Version.Parse(current.Version))
-                current = existing;
             int comparison = current == null ? 1 : Version.Parse(offer.Version).CompareTo(Version.Parse(current.Version));
             if (comparison < 0)
             {
