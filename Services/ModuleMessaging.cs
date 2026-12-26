@@ -31,6 +31,25 @@ public static partial class ModuleMessaging
 {
     private static readonly byte[] RdpStampKey = RandomNumberGenerator.GetBytes(32);
     public static CancellationToken AccountLifetime => RemoteLink.DesktopPluginAccountLifetime;
+
+    /// <summary>只查询已安装的签名发布记录。停用时仍已安装，运行能力另由数据和任务接口核验。</summary>
+    public static bool IsModuleInstalled(string moduleId) => IsModuleInstalled(moduleId, requireManual: false);
+
+    /// <summary>requireManual 为 true 时只匹配手动导入的官方模块，不按名称或 ID 前缀推断身份。</summary>
+    public static bool IsModuleInstalled(string moduleId, bool requireManual) =>
+        DesktopPlugins.IsModuleInstalled(moduleId, requireManual);
+
+    /// <summary>核对当前登录下运行的模块与已启用的安装记录是否一致。切换期间返回 false。</summary>
+    public static bool IsModuleRunning(string moduleId, bool requireManual) =>
+        DesktopPlugins.IsModuleRunning(moduleId, requireManual);
+
+    /// <summary>安装、启停和切换后重新查询所需状态。模块停止时取消订阅。</summary>
+    public static event Action? ModulesChanged
+    {
+        add => DesktopPlugins.Changed += value;
+        remove => DesktopPlugins.Changed -= value;
+    }
+
     public static string ProfileKey
     {
         get

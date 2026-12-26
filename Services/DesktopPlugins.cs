@@ -27,7 +27,10 @@ internal sealed record DesktopPluginInfo(string Id, string Name, string? Version
     string? MinimumHostVersion = null, bool Compatible = true, bool CanEnable = true,
     string? Category = null, string? Description = null, string? RollbackVersion = null, bool AllowsOffline = false,
     bool IsCommunity = false, string? Author = null, string? AuthorFingerprint = null,
-    long? AvailablePackageSize = null, long? InstalledPackageSize = null);
+    long? AvailablePackageSize = null, long? InstalledPackageSize = null)
+{
+    internal bool ManualOnly { get; init; }
+}
 
 internal sealed record DesktopPluginImportResult(DesktopPluginInfo Plugin, string Version);
 
@@ -78,9 +81,11 @@ internal static partial class DesktopPlugins
         string? Author = null, string? AuthorFingerprint = null, string? AuthorBindingSignature = null)
     {
         internal bool IsCommunity => Format == CommunityModulePackage.Format;
+        // Manual releases have a separate signature domain. They never grant privileged worker or session bindings.
+        internal bool IsManual => Format == CommunityModulePackage.ManualFormat;
         internal CommunityModulePackage.AuthorIdentity? AuthorIdentity => Author != null && AuthorFingerprint != null
             ? new(Author, AuthorFingerprint) : null;
-        internal bool IsOfficial => !IsCommunity && CommunityModulePackage.IsReservedId(Id);
+        internal bool IsOfficial => Format == null && CommunityModulePackage.IsReservedId(Id);
     }
     private sealed record Catalog(Offer[] Plugins);
     private sealed record CatalogSnapshot(object Session, RepositoryOffers Repository, DateTimeOffset CheckedAt,
@@ -185,6 +190,13 @@ internal static partial class DesktopPlugins
     private static PluginSlot? FindSlot(string id) => FindIntegratedSlot(id) ?? InstalledModules.GetValueOrDefault(id);
     internal static bool OpensInRepository(string id) => id != SoulLinkRdpModule.Id && FindIntegratedSlot(id) == null;
     internal static bool IsModuleRunning(string id) => GetActive(id) != null;
+    // Install records can outlive the active session. Observe one slot and reject a switch mid-read.
+    internal static bool IsModuleRunning(string id, bool requireManual) =>
+        IsPluginId(id) && FindSlot(id) is { } slot && slot.CurrentPlugin is { } running &&
+        (!requireManual || running.Bundle.Offer.IsManual) && slot.IsEnabledOffer(running.Bundle.Offer) &&
+        ReferenceEquals(running, slot.CurrentPlugin);
+    internal static bool IsModuleInstalled(string id, bool requireManual) =>
+        IsPluginId(id) && FindSlot(id)?.InstalledOffer is { } installed && (!requireManual || installed.IsManual);
     internal static ISoulLinkDesktopPlugin? Mojan => GetActive(MojanId);
     internal static object? Activation => FindSlot(MojanId)!.CurrentPlugin;
     internal static ISoulLinkDesktopPlugin? GetActive(string id) => id == SoulLinkRdpModule.Id
@@ -349,6 +361,7 @@ internal static partial class DesktopPlugins
     }
 
     internal static bool IsAutoUpdateSelected(string id) => App.Config.Settings.AutoUpdateDesktopModules &&
+        FindSlot(id)?.InstalledOffer?.IsManual != true &&
         (App.Config.Settings.AutoUpdateDesktopModuleIds?.Contains(id, StringComparer.Ordinal) ?? true);
 
     internal static async Task UpdateSelectedAtStartupAsync(CancellationToken ct)
@@ -543,7 +556,7 @@ internal static partial class DesktopPlugins
         if (local != null)
             return isInstalled || repository != null && IsCurrentSession(repository.Session) &&
                 CanReadRepositoryOffer(offer, preview) ? local : null;
-        if (repository == null || !IsCurrentSession(repository.Session)) return null;
+        if (offer.IsManual || repository == null || !IsCurrentSession(repository.Session)) return null;
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, RemoteLink.DesktopPluginAccountLifetime);
         timeout.CancelAfter(TimeSpan.FromSeconds(90));
@@ -605,6 +618,7 @@ internal static partial class DesktopPlugins
 
     internal static async Task<DesktopPluginImportResult> ImportAsync(string path, CancellationToken cancellationToken)
     {
+        var session = RemoteLink.DesktopPluginSession;
         (Offer Offer, byte[] Bytes) package;
         try
         {
@@ -627,7 +641,12 @@ internal static partial class DesktopPlugins
             cancellationToken.ThrowIfCancellationRequested();
             if (stopping) throw new InvalidOperationException("SoulLink 正在退出，请重启后再导入模块。");
             slot = InstalledModules.GetOrAdd(offer.Id, _ => new PluginSlot(new(offer.Id, offer.Name)));
-            await slot.ImportAsync(offer, package.Bytes);
+            if (offer.IsManual)
+            {
+                if (session == null || !IsCurrentSession(session)) throw LoginRequired();
+                await slot.ImportManualAsync(offer, package.Bytes, session);
+            }
+            else await slot.ImportAsync(offer, package.Bytes);
             return new(slot.Snapshot(available: null), offer.Version);
         }
         catch (Exception ex) when (ex is not OperationCanceledException)
@@ -745,7 +764,7 @@ internal static partial class DesktopPlugins
 
     private sealed partial class PluginSlot(Definition definition)
     {
-        private Settings? state;
+        private volatile Settings? state;
         private Bundle? loaded;
         private volatile ActivePlugin? active;
         private string? error;
@@ -755,6 +774,8 @@ internal static partial class DesktopPlugins
         internal bool IsGeneric => definition.EntryPoint == null;
         internal bool HasInstalledModule => ReadState().Installed != null;
         internal Offer? InstalledOffer => ReadState().Installed;
+        internal bool IsEnabledOffer(Offer offer) =>
+            state is { Enabled: true, Installed: { } installed } && installed == offer;
         internal Offer? KnownAuthor => GetKnownAuthor(ReadState());
         internal bool WantsRestoration => ReadState() is { Installed: not null, Enabled: true };
         internal bool Replacing { get; private set; }
@@ -803,6 +824,7 @@ internal static partial class DesktopPlugins
         internal DesktopPluginInfo Snapshot(Offer? available, bool catalogOnly = false)
         {
             var settings = catalogOnly ? new Settings(null, false) : ReadState();
+            if (settings.Installed?.IsManual == true) available = null;
             var running = CurrentPlugin?.Bundle;
             string? runtimeFailure = active is { Bundle.Instance: CommunityDesktopModule community } plugin &&
                 IsCurrentActivation(plugin.Session) ? community.RuntimeFailure : null;
@@ -836,7 +858,7 @@ internal static partial class DesktopPlugins
                 (running?.Offer ?? settings.Installed ?? available)?.IsCommunity == true,
                 presentation?.Author ?? (presentation?.IsOfficial == true ? "SoulLink" : null),
                 presentation?.AuthorFingerprint ?? (presentation?.IsOfficial == true ? OfficialSigningFingerprint : null),
-                available?.Size, installed?.Size);
+                available?.Size, installed?.Size) { ManualOnly = settings.Installed?.IsManual == true };
         }
 
         internal string? ReadInstalledCommunityEntrance()
@@ -869,6 +891,8 @@ internal static partial class DesktopPlugins
             {
                 case DesktopPluginAction.Download:
                 case DesktopPluginAction.Update:
+                    if (settings.Installed?.IsManual == true)
+                        throw new InvalidOperationException("此模块只能从文件导入新版本。");
                     if (session == null) throw LoginRequired();
                     if (action == DesktopPluginAction.Download && settings.Installed != null) return;
                     if (action == DesktopPluginAction.Update && settings.Installed == null)
@@ -931,7 +955,7 @@ internal static partial class DesktopPlugins
         {
             var settings = ReadState();
             var current = settings.Pending ?? settings.Installed;
-            if (current == null || settings.Pending != null || current.IsCommunity != offer.IsCommunity
+            if (current == null || current.IsManual || offer.IsManual || settings.Pending != null || current.IsCommunity != offer.IsCommunity
                 || !IsCompatible(offer) || failedAutoUpdate == offer || settings.SkippedAutoVersion == offer.Version
                 || Version.Parse(current.Version) >= Version.Parse(offer.Version)) return;
 
@@ -944,7 +968,7 @@ internal static partial class DesktopPlugins
             if (!IsCompatible(offer))
                 throw new InvalidOperationException($"此插件需要 SoulLink {offer.MinimumHostVersion} 或更高版本。");
             var current = settings.Pending ?? settings.Installed;
-            if (current != null && current.IsCommunity != offer.IsCommunity)
+            if (offer.IsManual || current?.IsManual == true || current != null && current.IsCommunity != offer.IsCommunity)
                 throw new InvalidDataException("该发布与已安装模块的包格式不同。");
             if (current != null && Version.Parse(current.Version) >= Version.Parse(offer.Version)) return;
             ValidateAuthorForInstall(offer, settings);
@@ -962,6 +986,7 @@ internal static partial class DesktopPlugins
 
         internal async Task ImportAsync(Offer offer, byte[] bytes)
         {
+            if (!offer.IsCommunity) throw new InvalidDataException("此导入方式仅支持社区模块。");
             var settings = ReadState();
             ValidateAuthorForInstall(offer, settings);
             var current = settings.Pending ?? settings.Installed;
@@ -1000,6 +1025,51 @@ internal static partial class DesktopPlugins
                 if (ReadState().AllowsOffline && active is { } running && !ReferenceEquals(running.Session, OfflineActivation))
                     active = running with { Session = OfflineActivation };
             }
+        }
+
+        internal async Task ImportManualAsync(Offer offer, byte[] bytes, object session)
+        {
+            var settings = DiscardExpiredLocalUpdate(ReadState());
+            if (!offer.IsManual || !IsGeneric || offer.Id != Id || settings.AllowsOffline ||
+                settings.Installed is { IsManual: false } ||
+                settings.Installed == null && File.Exists(SettingsPath))
+                throw new InvalidDataException("已有模块的格式或安装记录与手动发布不符。");
+            ValidateAuthorForInstall(offer, settings);
+            var current = settings.Pending ?? settings.Installed;
+            if (current != null)
+            {
+                int comparison = Version.Parse(offer.Version).CompareTo(Version.Parse(current.Version));
+                if (comparison < 0)
+                    throw new InvalidOperationException($"已安装或暂存版本为 {current.Version}，请导入相同或更高版本。");
+                if (comparison == 0 && current.Sha256 != offer.Sha256)
+                    throw new InvalidDataException("同版本模块内容不一致，已停止导入。");
+            }
+
+            if (!IsCurrentSession(session) || active is { } running && !ReferenceEquals(running.Session, session))
+                throw LoginRequired();
+            try
+            {
+                WriteAtomically(BundlePath(offer), bytes);
+                if (!IsCurrentSession(session)) throw LoginRequired();
+                if (current?.Version != offer.Version)
+                    await InstallAsync(settings, offer, session, pendingLocalSession: settings.Enabled ? session : null);
+                else if (settings.Enabled && active == null)
+                    await EnsureEnabledAsync(settings, session);
+                if (!IsCurrentSession(session))
+                {
+                    // First activation writes the enabled state before loading the assembly.
+                    // A login change during that await must not enable it for the next login.
+                    if (settings.Installed == null && ReadState().Installed == offer)
+                    {
+                        WriteState(settings);
+                        DeleteModuleState();
+                        await StopAndUnloadAsync();
+                    }
+                    else DiscardExpiredLocalUpdate(ReadState());
+                    throw LoginRequired();
+                }
+            }
+            finally { RemoveUnusedBundles(); }
         }
 
         internal async Task ImportOfficialCoopAsync(Offer offer, byte[] bytes, object session, bool ignoreOlder)
@@ -1387,7 +1457,7 @@ internal static partial class DesktopPlugins
                     if (result.AuthorAnchor is { } anchor)
                     {
                         ValidateStateOffer(anchor);
-                        if (installed.IsCommunity != anchor.IsCommunity || anchor.AuthorIdentity == null)
+                        if (installed.Format != anchor.Format || anchor.AuthorIdentity == null)
                             throw new InvalidDataException("本地插件设置包含无效的作者登记。");
                     }
                     if (result.AllowsOffline && !installed.IsCommunity)
@@ -1395,14 +1465,14 @@ internal static partial class DesktopPlugins
                     if (result.Pending is { } pending)
                     {
                         ValidateStateOffer(pending);
-                        if (pending.IsCommunity != installed.IsCommunity || pending.IsCommunity &&
+                        if (pending.Format != installed.Format || (pending.IsCommunity || pending.IsManual) &&
                             Version.Parse(pending.Version) <= Version.Parse(installed.Version))
                             throw new InvalidDataException("本地插件设置包含无效的待更新版本。");
                     }
                     if (result.Previous is { } previous)
                     {
                         ValidateStateOffer(previous);
-                        if (installed.IsCommunity != previous.IsCommunity || Version.Parse(previous.Version) >= Version.Parse(installed.Version))
+                        if (installed.Format != previous.Format || Version.Parse(previous.Version) >= Version.Parse(installed.Version))
                             throw new InvalidDataException("本地插件设置包含无效的回退版本。");
                     }
                     if (GetKnownAuthor(result)?.AuthorIdentity is { } author)
@@ -1454,7 +1524,7 @@ internal static partial class DesktopPlugins
         private void WriteState(Settings next)
         {
             if (next.Pending == null) next = next with { PendingLocalSession = null };
-            // A queued DEV delivery is authorized only by the current login. Keep its pending pointer in memory.
+            // A queued local switch is authorized only by the current login. Keep its pending pointer in memory.
             var persisted = next.PendingLocalSession == null ? next : next with { Pending = null };
             WriteAtomically(SettingsPath, JsonSerializer.SerializeToUtf8Bytes(persisted, Json));
             state = next;
@@ -1523,6 +1593,7 @@ internal static partial class DesktopPlugins
         {
             if (offer == null) throw new InvalidDataException("插件目录包含空条目。");
             if (offer.Id == SoulLinkRdpModule.Id) continue;
+            if (offer.IsManual) throw new InvalidDataException("手动发布的模块不能通过在线仓库提供。");
             VerifyOffer(offer, requireCompatibility: false);
             if (!offers.TryAdd(offer.Id, offer))
                 throw new InvalidDataException("插件目录包含重复条目。");
@@ -1584,8 +1655,8 @@ internal static partial class DesktopPlugins
         byte[] releaseBytes = await ReadOfflineEntryAsync(release, CommunityModulePackage.OfflineReleaseLimit, ct)
             .ConfigureAwait(false);
         var offer = JsonSerializer.Deserialize<Offer>(releaseBytes, Json);
-        if (offer == null || (officialCoop ? offer is not { Id: CoopDogfoodId, IsOfficial: true } : !offer.IsCommunity))
-            throw new InvalidDataException(officialCoop ? "独立客户端只支持导入官方签名的联机狗粮模块。" : "离线导入仅支持经审核的社区模块。");
+        if (offer == null || (officialCoop ? offer is not { Id: CoopDogfoodId, IsOfficial: true } : !offer.IsCommunity && !offer.IsManual))
+            throw new InvalidDataException(officialCoop ? "独立客户端只支持导入官方签名的联机狗粮模块。" : "请选择经审核的社区模块或官方手动发布包。");
         VerifyOffer(offer);
         if (module.Length != offer.Size) throw new InvalidDataException("插件包校验失败。");
         byte[] bytes = await ReadOfflineEntryAsync(module, PackageLimit, ct).ConfigureAwait(false);
@@ -1594,11 +1665,13 @@ internal static partial class DesktopPlugins
         return (offer, bytes);
     }
 
+    private static bool IsRegularPackageFile(ZipArchiveEntry entry) =>
+        ((entry.ExternalAttributes >> 16) & 0xf000) is (0 or 0x8000) &&
+        (entry.ExternalAttributes & (int)(FileAttributes.Directory | FileAttributes.ReparsePoint)) == 0;
+
     private static async Task<byte[]> ReadOfflineEntryAsync(ZipArchiveEntry entry, int limit, CancellationToken ct)
     {
-        int unixType = (entry.ExternalAttributes >> 16) & 0xf000;
-        if (entry.Length <= 0 || entry.Length > limit || unixType is not (0 or 0x8000) ||
-            (entry.ExternalAttributes & (int)(FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+        if (entry.Length <= 0 || entry.Length > limit || !IsRegularPackageFile(entry))
             throw new InvalidDataException("离线模块包包含无效内容。");
         using var stream = entry.Open();
         byte[] bytes = new byte[(int)entry.Length];
@@ -1672,7 +1745,18 @@ internal static partial class DesktopPlugins
             throw new InvalidDataException("插件目录包含无效的发布信息。");
         if (item.Size > CommunityModulePackage.PackageLimit && (item.IsCommunity || !item.IsOfficial || item.AuthorIdentity == null))
             throw new InvalidDataException("插件包超过大小限制。");
-        if (item.Format != null && (!item.IsCommunity || CommunityModulePackage.IsReservedId(item.Id) ||
+        if (item.IsManual)
+        {
+            if (!item.Id.StartsWith(CommunityModulePackage.ManualPrefix, StringComparison.Ordinal) ||
+                item.Id.Length == CommunityModulePackage.ManualPrefix.Length || CommunityModulePackage.IsReservedId(item.Id) ||
+                !CommunityModulePackage.IsReleaseVersion(item.Version, out _) ||
+                !CommunityModulePackage.IsReleaseVersion(item.MinimumHostVersion, out _) ||
+                item.Author != "SoulLink" || string.IsNullOrWhiteSpace(item.Description))
+                throw new InvalidDataException("官方手动发布信息无效。");
+        }
+        else if (item.Format == null && item.Id.StartsWith(CommunityModulePackage.ManualPrefix, StringComparison.Ordinal))
+            throw new InvalidDataException("手动发布编号不能用于普通桌面模块。");
+        else if (item.Format != null && (!item.IsCommunity || CommunityModulePackage.IsReservedId(item.Id) ||
             !CommunityModulePackage.IsReleaseVersion(item.Version, out _) ||
             !CommunityModulePackage.IsReleaseVersion(item.MinimumHostVersion, out _) ||
             minimum < Version.Parse(CommunityModulePackage.MinimumHostVersion)))
@@ -1680,6 +1764,7 @@ internal static partial class DesktopPlugins
         var message = string.Join('\n', item.Id, item.Name, item.Version, item.MinimumHostVersion,
             item.Size.ToString(CultureInfo.InvariantCulture), item.Sha256, item.DownloadPath);
         if (item.IsCommunity) message = CommunityModulePackage.BundleMessage(message);
+        if (item.IsManual) message = CommunityModulePackage.ManualBundleMessage(message);
         using var key = ECDsa.Create();
         key.ImportSubjectPublicKeyInfo(Convert.FromBase64String(item.IsCommunity ? CommunitySigningKey : SigningKey), out _);
         Span<byte> signature = stackalloc byte[64];
@@ -1687,7 +1772,7 @@ internal static partial class DesktopPlugins
             !key.VerifyData(Encoding.UTF8.GetBytes(message), signature,
                 HashAlgorithmName.SHA256, DSASignatureFormat.IeeeP1363FixedFieldConcatenation))
             throw new InvalidDataException("插件发布签名验证失败。");
-        if (item.IsCommunity || item.Category != null || item.Description != null || item.PresentationSignature != null)
+        if (item.IsCommunity || item.IsManual || item.Category != null || item.Description != null || item.PresentationSignature != null)
         {
             if (item.Category is not ("soullink" or "official-data" or "bgi" or "executor" or "communications") ||
                 item.Description is not { Length: > 0 and <= 240 } || item.Description.Any(char.IsControl) ||
@@ -1712,7 +1797,7 @@ internal static partial class DesktopPlugins
             throw new InvalidDataException("BGI 任务编辑需要带展示签名的官方 BGI 功能拓展。");
         if (item.Id == SoulLinkRdpModule.Id && (!item.IsOfficial || item.Category != "soullink"))
             throw new InvalidDataException("SoulLink RDP 模块需要带展示签名的官方发布。");
-        bool officialAuthor = item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
+        bool officialAuthor = item.IsManual || item.IsOfficial && (requiresOfficialAuthor || declaresAuthor);
         bool devFreeRdp = item.Id == ExperimentalModule.FreeRdpId && item.Author == DevFreeRdpAuthor
             && AllowsDevFreeRdpPreview(AppIdentity.ExeDir);
         if (officialAuthor && item.Author != "SoulLink" && !devFreeRdp)
@@ -1783,6 +1868,9 @@ internal static partial class DesktopPlugins
         if (offer.Id == SoulLinkRdpModule.Id)
             throw new InvalidOperationException("不再加载下载的 SoulLink RDP 模块。");
         using var zip = new ZipArchive(new MemoryStream(bytes), ZipArchiveMode.Read);
+        if (offer.IsManual && (offer.AuthorIdentity == null || zip.Entries.Count != 2 ||
+            zip.Entries.Any(entry => !IsRegularPackageFile(entry))))
+            throw new InvalidDataException("官方手动发布包只允许模块程序集和作者签名。");
         if (bytes.Length > CommunityModulePackage.PackageLimit && !CommunityModulePackage.ValidWorkerArchive(zip) ||
             zip.GetEntry("plugin.dll") is not { Length: > 0 and <= CommunityModulePackage.PackageLimit } plugin)
             throw new InvalidDataException("插件包内容无效。");

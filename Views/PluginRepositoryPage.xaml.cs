@@ -204,21 +204,21 @@ namespace SoulLink.Views
 
         private void ModuleUpdate_Click(object sender, RoutedEventArgs e)
         {
-            if (sender is CheckBox { DataContext: PluginRow { Installed: true } row } box)
+            if (sender is CheckBox { DataContext: PluginRow { CanAutoUpdate: true } row } box)
                 SetUpdates(new[] { row }, box.IsChecked == true);
         }
 
         private void SelectAllAutoUpdates_Click(object sender, RoutedEventArgs e)
         {
             if (!ShowingClients && Query.Length == 0)
-                SetUpdates(_categoryRows.Where(r => r.Installed), CategoryUpdates.IsChecked == true);
+                SetUpdates(_categoryRows.Where(r => r.CanAutoUpdate), CategoryUpdates.IsChecked == true);
         }
 
         private void SetUpdates(IEnumerable<PluginRow> rows, bool on)
         {
             var settings = App.Config.Settings;
             var selected = (settings.AutoUpdateDesktopModuleIds ??
-                DesktopPlugins.Snapshot().Where(p => p.InstalledVersion != null).Select(p => p.Id).ToList())
+                DesktopPlugins.Snapshot().Where(p => p.InstalledVersion != null && !p.ManualOnly).Select(p => p.Id).ToList())
                 .ToHashSet(StringComparer.Ordinal);
             foreach (var row in rows)
                 if (on) selected.Add(row.Id); else selected.Remove(row.Id);
@@ -238,7 +238,7 @@ namespace SoulLink.Views
         private void RefreshAutoUpdateButton()
         {
             AutoUpdateButton.IsChecked = App.Config.Settings.AutoUpdateDesktopModules;
-            var rows = _categoryRows.Where(r => r.Installed).ToArray();
+            var rows = _categoryRows.Where(r => r.CanAutoUpdate).ToArray();
             CategoryUpdates.IsEnabled = rows.Length > 0;
             int count = rows.Count(r => r.UpdateSelected);
             CategoryUpdates.IsChecked = count == 0 ? false : count == rows.Length ? true : null;
@@ -322,7 +322,7 @@ namespace SoulLink.Views
             if (!_active || _operation != null) return;
             var dialog = new Microsoft.Win32.OpenFileDialog
             {
-                Title = "导入经审核的社区模块",
+                Title = "导入经审核的社区模块或官方手动发布包",
                 Filter = $"SoulLink 模块包 (*{CommunityModulePackage.OfflineExtension})|*{CommunityModulePackage.OfflineExtension}",
             };
             if (dialog.ShowDialog(Window.GetWindow(this)) == true)
@@ -815,9 +815,10 @@ namespace SoulLink.Views
             public bool HasDescription => Description.Length != 0;
             public Visibility FeedbackNoticeVisibility => Id == DesktopPlugins.MojanId ? Visibility.Visible : Visibility.Collapsed;
             public bool Installed => plugin.InstalledVersion != null;
+            public bool CanAutoUpdate => Installed && !plugin.ManualOnly;
             public string AutoUpdateLabel => Name + (Installed ? " 自动更新" : " 安装后可自动更新");
-            public bool UpdateSelected => Installed && (App.Config.Settings.AutoUpdateDesktopModuleIds?.Contains(Id, StringComparer.Ordinal) ?? true);
-            public bool AutoUpdatesEnabled => Installed && DesktopPlugins.IsAutoUpdateSelected(Id);
+            public bool UpdateSelected => CanAutoUpdate && (App.Config.Settings.AutoUpdateDesktopModuleIds?.Contains(Id, StringComparer.Ordinal) ?? true);
+            public bool AutoUpdatesEnabled => CanAutoUpdate && DesktopPlugins.IsAutoUpdateSelected(Id);
             public bool Running => plugin.Running;
             public bool UpdatePending => plugin.UpdatePending;
             public string? StatusDetail => plugin.StatusDetail;
@@ -825,7 +826,7 @@ namespace SoulLink.Views
             public string? Error => plugin.Error;
             public bool HasError => !string.IsNullOrWhiteSpace(Error);
 
-            public bool HasDownloadOrUpdate => signedIn && plugin.Version != null &&
+            public bool HasDownloadOrUpdate => !plugin.ManualOnly && signedIn && plugin.Version != null &&
                 (!Installed || (Version.TryParse(plugin.Version, out var latest) &&
                     Version.TryParse(plugin.InstalledVersion, out var installed) && latest > installed));
             public bool CanDownloadOrUpdate => HasDownloadOrUpdate && plugin.Compatible;
@@ -869,6 +870,7 @@ namespace SoulLink.Views
                         ? $"包大小 {DataMigration.FormatSize(bytes.Value)}" : "包大小未知";
 
                     var versions = new List<string>(3);
+                    if (plugin.ManualOnly) versions.Add("仅从文件更新");
                     if (plugin.InstalledVersion is { } installed)
                         versions.Add($"已安装 {installed}（{PackageSize(plugin.InstalledPackageSize)}）");
                     if (plugin.RunningVersion is { } running) versions.Add($"运行版本 {running}");

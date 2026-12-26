@@ -14,6 +14,8 @@ namespace SoulLink.Services;
 internal static class CommunityModulePackage
 {
     internal const string Format = "community-v1";
+    internal const string ManualFormat = "official-manual-v1";
+    internal const string ManualPrefix = "manual-";
     internal const string MinimumHostVersion = "5.4.12";
     internal const string AuthoredMinimumHostVersion = "5.5.4";
     internal const string AuthorProofEntry = "author-signature.json";
@@ -78,6 +80,8 @@ internal static class CommunityModulePackage
     }
 
     internal static string BundleMessage(string legacyFields) => string.Join('\n', Format, legacyFields);
+
+    internal static string ManualBundleMessage(string legacyFields) => string.Join('\n', ManualFormat, legacyFields);
 
     internal static string AuthorBindingMessage(string signedRelease, string author, string fingerprint)
         => string.Join('\n', "soullink-author-binding-v1", signedRelease, author, fingerprint);

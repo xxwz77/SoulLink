@@ -170,7 +170,7 @@
                     <DockPanel>
                         <Button DockPanel.Dock="Right" Content="前往设置" Style="{StaticResource GhostButton}"
                                 Margin="12,0,0,0" Click="LoginSettings_Click" />
-                        <TextBlock Text="登录 SoulLink 账号后可从在线仓库下载和更新模块。经审核的社区模块包可以从文件导入并离线使用。"
+                        <TextBlock Text="登录 SoulLink 后可从在线仓库下载和更新模块，或从文件导入官方手动发布包。经审核的社区模块包可以从文件导入并离线使用。"
                                    Foreground="{DynamicResource TextSecondary}" VerticalAlignment="Center" TextWrapping="Wrap" />
                     </DockPanel>
                 </Border>
@@ -250,9 +250,9 @@
                                             BorderBrush="{DynamicResource StrokeSoft}" BorderThickness="0,1,0,0">
                                         <WrapPanel VerticalAlignment="Center">
                                             <CheckBox Style="{StaticResource StoreSwitch}" Content="自动更新" VerticalAlignment="Center" Margin="0,4,8,0"
-                                                      Visibility="{Binding Installed, Converter={StaticResource ShowWhenTrue}}"
+                                                      Visibility="{Binding CanAutoUpdate, Converter={StaticResource ShowWhenTrue}}"
                                                       AutomationProperties.Name="{Binding AutoUpdateLabel}" ToolTip="{Binding AutoUpdateLabel}"
-                                                      IsEnabled="{Binding Installed}" IsChecked="{Binding UpdateSelected, Mode=OneWay}"
+                                                      IsEnabled="{Binding CanAutoUpdate}" IsChecked="{Binding UpdateSelected, Mode=OneWay}"
                                                       Click="ModuleUpdate_Click" />
                                             <Button x:Name="CardDetailsButton" Content="详情" Style="{StaticResource DesktopLink}"
                                                     Padding="6,5" Margin="0,3,0,0" Click="ModuleDetails_Click" />

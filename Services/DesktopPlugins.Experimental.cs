@@ -119,6 +119,7 @@ internal static partial class DesktopPlugins
     private static async Task<byte[]> ReadRepositoryPackageAsync(Offer offer, BundledOffer? preview, CancellationToken ct)
     {
         ct.ThrowIfCancellationRequested();
+        if (offer.IsManual) throw new InvalidOperationException("此模块只能从文件导入。");
         if (preview?.Offer == offer)
         {
             if (!CanReadRepositoryOffer(offer, preview))
