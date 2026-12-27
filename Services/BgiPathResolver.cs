@@ -56,7 +56,7 @@ namespace SoulLink.Services
     ///   2. 同一会话有多个 BGI 时全部返回，按启动时间排序，不静默覆盖。
     ///   3. 路径一律 Path.GetFullPath 规范化后比较，避免等价路径被当成两个。
     /// </summary>
-    public static class BgiPathResolver
+    public static partial class BgiPathResolver
     {
         private static readonly Lock _sync = new();
 

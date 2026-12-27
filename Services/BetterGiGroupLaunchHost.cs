@@ -67,7 +67,7 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
             phase = "bgi_path";
             var primary = !App.IsCoopClient && AccountScope.IsPrimaryUser(account, cfg)
                 ? QuickActionPlan.ResolveCurrentPrimarySession() : null;
-            string ReadPath() => primary == null ? BgiPathResolver.GetPath(account.UserName) : BgiPathResolver.GetBoundPath(account.UserName);
+            string ReadPath() => primary == null ? BgiPathResolver.GetTaskPath(account.UserName) : BgiPathResolver.GetBoundPath(account.UserName);
             string exe = ReadPath();
             if (!SoulLink.Relay.BgiSessionLaunch.TryExecutable(exe, out var fullExe) || !File.Exists(fullExe))
                 return Fail("未找到该会话配置的 BetterGI.exe。");
@@ -111,9 +111,10 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                 if (!CoopRideLaunch.ValidPath(root, file)) return Fail("配置组路径无法安全核验。");
 
                 phase = "shared_installation";
-                if (cfg.Accounts.Any(other => other.Id != accountId && AccountScope.UsesLocalDelivery(other) &&
-                    string.Equals(BgiPathResolver.GetPath(other.UserName), exe, StringComparison.OrdinalIgnoreCase)))
-                    return Fail("多个账号绑定了同一套 BetterGI，无法安全修改配置组。");
+                string? DirectoryConflict(bool refresh = false) =>
+                    BgiPathResolver.FindTaskDirectoryConflict(cfg, accountId, fullExe,
+                        writableData: true, refresh: refresh, sessionId: session.Id);
+                if (DirectoryConflict(refresh: true) is { } conflict) return Fail(conflict);
 
                 // Validate the configuration before interrupting the current task.
                 phase = "configuration_content";
@@ -139,10 +140,16 @@ internal sealed class BetterGiGroupLaunchHost : IBetterGiGroupLaunchHost
                 {
                     blocked = !owns() ? "车次授权或会话归属已变化。"
                         : !CoopRideLaunch.ValidPath(root, file) ? "配置组路径无法安全核验。"
+#if !COOP_DOGFOOD_MODULE
+                        : DirectoryConflict() is { } changed ? changed
+#endif
                         : BgiTaskPreparer.HasRunningProcess(session.Id, fullExe) ? "检测到 BetterGI 正在运行，已停止写入配置组。"
                         : null;
                     return blocked == null;
                 }
+#if !COOP_DOGFOOD_MODULE
+                if (stopped.Ok && DirectoryConflict(refresh: true) is { } afterStop) return Fail(afterStop);
+#endif
                 if (!stopped.Ok || !CanWrite()) return Fail("未确认原 BetterGI 退出，或准备期间的会话授权已变化。");
 
 #if COOP_DOGFOOD_MODULE

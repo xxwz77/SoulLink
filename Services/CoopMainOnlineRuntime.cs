@@ -48,6 +48,17 @@ internal static partial class CoopMainOnlineRuntime
     internal static AutomationFlow? FindFlow(CoopMainOnlineKey key) =>
         FlowRunner.SnapshotScheduleFlows(App.Config, []).SingleOrDefault(flow => flow.Id == key.FlowId);
 
+    internal static bool HasUnconfirmedActions(CoopMainOnlineKey key, string accountId)
+    {
+        if (!key.IsValid || string.IsNullOrEmpty(accountId)) return false;
+        bool pending = false;
+        return FlowRunner.TryEditIdleFlow(key.FlowId, () =>
+        {
+            if (FindFlow(key) is { } flow && flow.AccountId == accountId)
+                pending = flow.RunningActions.Values.Any(result => result.IsUnconfirmed);
+        }) && pending;
+    }
+
     internal static CoopMainOnlineSettings Settings(CoopMainOnlineKey key, string accountId, string defaultGroup)
         => FindFlow(key) is { } flow && flow.AccountId == accountId
             ? CoopMainOnlinePlan.ReadSettings(flow) : ReadLegacyTiming(key) with { SoloGroup = defaultGroup };
@@ -170,7 +181,9 @@ internal static partial class CoopMainOnlineRuntime
                     saved = previous;
                     return;
                 }
-                saved = CoopMainOnlinePlan.Update(draft, previous);
+                saved = PendingClockEdit(draft, previous) ?? CoopMainOnlinePlan.Update(draft, previous);
+                if (previous?.CoopSoloRetry is { } retry)
+                    saved.CoopSoloRetry = retry.Edit(previous, saved, DateTime.Now);
                 Persist(cfg, previous, saved);
             })) throw new InvalidOperationException("该自动化正在执行，请稍后再保存。");
             return saved!;
@@ -182,6 +195,40 @@ internal static partial class CoopMainOnlineRuntime
                 _ => true,
             };
         });
+
+    // Called inside the same idle-flow lock and binding checks as regeneration. Rebuilding
+    // the graph or resetting its path would lose evidence needed to resolve the previous run.
+    private static AutomationFlow? PendingClockEdit(AutomationFlow draft, AutomationFlow? previous)
+    {
+        const string id = CoopMainOnlinePlan.Schedule;
+        if (previous == null || previous.Id != draft.Id || previous.AccountId != draft.AccountId ||
+            previous.EngineVersion != draft.EngineVersion ||
+            !previous.RunningActions.Values.Any(result => result.IsUnconfirmed) ||
+            previous.FindNode(id) is not { Type: FlowNodeType.TrigSchedule } old ||
+            draft.FindNode(id) is not { } requested || !old.GetBool("singleLocalDay", false) ||
+            !PlcSchedule.TryReadClock(PlcSchedule.ClockText(old), out var before) ||
+            !PlcSchedule.TryReadClock(PlcSchedule.ClockText(requested), out var after) || before == after)
+            return null;
+
+        var candidate = FlowEdits.DraftOf(previous);
+        // DraftOf also normalizes legacy wiring. Never admit that as a clock-only change.
+        if (FlowEdits.DefinitionOf(candidate) != FlowEdits.DefinitionOf(previous)) return null;
+        var timer = candidate.FindNode(id)!;
+        timer.Set("time", requested.Get("time"));
+        if (FlowEdits.DefinitionOf(candidate) != FlowEdits.DefinitionOf(draft)) return null;
+
+        var saved = previous.CopyCurrentState();
+        saved.Nodes = [.. previous.Nodes];
+        saved.Nodes[previous.Nodes.IndexOf(old)] = timer;
+        // Match the editor's timing reset, retaining the single-local-day deduplication
+        // markers and every pending receipt, action result and in-flight branch.
+        saved.ScheduleFireCount = new(previous.ScheduleFireCount, StringComparer.OrdinalIgnoreCase);
+        saved.ScheduleCycleDay = new(previous.ScheduleCycleDay, StringComparer.OrdinalIgnoreCase);
+        saved.ScheduleFireCount.Remove(id);
+        saved.ScheduleCycleDay.Remove(id);
+        saved.ResetScheduleScan();
+        return saved;
+    }
 
     internal static Task<bool> ClearDelayAsync(CoopMainOnlineKey key) => Task.Run(() =>
     {

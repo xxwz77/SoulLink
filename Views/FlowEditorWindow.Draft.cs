@@ -293,6 +293,9 @@ public partial class FlowEditorWindow
         if (IsCoopSchedule && live != null)
         {
             saved.Enabled = live.Enabled;
+            if (live.CoopSoloRetry is { } retry)
+                saved.CoopSoloRetry = merge == null && _coopRunEdit == null && _draftBgiPaths.Count == 0
+                    ? retry.Edit(live, saved, now) : null;
             if (_coopRunEdit is { } enabled)
             {
                 saved.Enabled = saved.Nodes.Count > 0;

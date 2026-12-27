@@ -42,6 +42,8 @@ namespace SoulLink.Models
         public string LastRunAction { get; set; } = "";
         /// <summary>最近一次动作执行时刻（与 LastRunAt 区分：后者只在整轮收尾时更新）。</summary>
         public DateTime? LastActionResultAt { get; set; }
+        [JsonInclude, JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+        internal CoopSoloRetry? CoopSoloRetry { get; set; }
 
         // ── 今日执行成功/失败次数（2.17.31）──────────────────────────────
         //
@@ -505,6 +507,25 @@ namespace SoulLink.Models
     internal readonly record struct FlowTriggerEvidence(FlowTriggerTime Time, LogLatchEvent? Log);
     internal readonly record struct FlowTriggerCause(bool HasLogTrigger, IReadOnlyList<LogLatchEvent> Logs,
         IReadOnlyList<FlowTriggerTime> TriggerTimes);
+
+    // A receipt describes one rejected attempt, never a generic failed action.
+    // Both daily markers stay in place, including when an older client reads this file.
+    internal sealed record CoopSoloRetry(string FlowId, string AccountId, string UserName, string ProfileKey,
+        DateTime AttemptAt, string Definition, string Inputs, TimeOnly Clock, DateTime? RetryAt = null)
+    {
+        internal bool SameAttempt(AutomationFlow flow, DateTime now)
+            => AttemptAt.Date == now.Date && AttemptAt <= now && flow.Id == FlowId && flow.AccountId == AccountId &&
+                flow.Enabled && !flow.Paused && flow.LastRunOk == false && flow.LastActionResultAt == AttemptAt &&
+                flow.ContactPulseAt.GetValueOrDefault("coop-schedule") == AttemptAt &&
+                flow.ScheduleLastTriggeredDay.GetValueOrDefault("coop-schedule") == AttemptAt.Date &&
+                flow.RunningActions.Count == 0 && flow.ActionResults.All(p => p.Key == "coop-solo" &&
+                    !p.Value.Ok && !p.Value.IsUnconfirmed && !p.Value.ReceiptVerifiedExecuted &&
+                    p.Value.BgiRun == null && p.Value.At == AttemptAt);
+
+        internal DateTime? Next(AutomationFlow flow, FlowNode node, DateTime now)
+            => RetryAt is { } at && node.Id == "coop-schedule" && node.Type == FlowNodeType.TrigSchedule &&
+                at == now.Date + Clock.ToTimeSpan() && at > AttemptAt && SameAttempt(flow, now) ? at : null;
+    }
 
     public sealed class FlowActionResult
     {

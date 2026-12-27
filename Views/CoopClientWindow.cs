@@ -25,10 +25,13 @@ internal sealed class CoopClientWindow : Window
     private readonly TextBox _relay = new() { MaxLength = 250 };
     private readonly TextBox _username = new() { MaxLength = 128 };
     private readonly PasswordBox _password = new() { MaxLength = 256 };
-    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(0, 5, 0, 8) };
+    private readonly TextBlock _status = new() { TextWrapping = TextWrapping.Wrap, Margin = new(10, 5, 10, 8) };
     private readonly DockPanel _layout = new() { Margin = new(14), UseLayoutRounding = true };
     private readonly StackPanel _login = new();
     private readonly StackPanel _toolbar = new();
+    private readonly Border _toolbarCard = new();
+    private readonly Border _emptyCard = new() { IsHitTestVisible = false };
+    private ResourceDictionary? _moonWorkspace;
     private readonly ScrollViewer _loginScroll = new()
     {
         HorizontalContentAlignment = HorizontalAlignment.Stretch,
@@ -73,9 +76,12 @@ internal sealed class CoopClientWindow : Window
     private bool _commandRunning;
     private bool _sidecarChecked;
     private bool _closingForExit;
+    private readonly DockPanel _saveProblem = new() { Visibility = Visibility.Collapsed, Margin = new(0, 0, 0, 8) };
+    private bool _savingBeforeClose;
+    private bool _explicitExit;
     private bool _exitReady;
 
-    internal const string BuildVersion = "1.10.0";
+    internal const string BuildVersion = "1.12.0";
 
     internal CoopClientWindow(CoopClientWindowSettings settings, bool showOnLoginFailure)
     {
@@ -102,11 +108,35 @@ internal sealed class CoopClientWindow : Window
         var appearance = BuildAppearance();
         DockPanel.SetDock(appearance, Dock.Top);
         _layout.Children.Add(appearance);
+        var discard = new Button { Content = "放弃未保存的更改并退出", Margin = new(6, 0, 0, 0) };
+        var edit = new Button { Content = "返回编辑", Margin = new(6, 0, 0, 0) };
+        edit.Click += (_, _) => _saveProblem.Visibility = Visibility.Collapsed;
+        discard.Click += (_, _) =>
+        {
+            if (_saveProblem.IsVisible && !_savingBeforeClose && !_closingForExit && !_sessionEnding)
+                StartConfirmedExit();
+        };
+        DockPanel.SetDock(discard, Dock.Right);
+        DockPanel.SetDock(edit, Dock.Right);
+        _saveProblem.Children.Add(discard);
+        _saveProblem.Children.Add(edit);
+        _saveProblem.Children.Add(new TextBlock
+        {
+            Text = "排程尚未确认保存，请检查时间、配置组和登录状态。",
+            VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap
+        });
+        DockPanel.SetDock(_saveProblem, Dock.Top);
+        _layout.Children.Add(_saveProblem);
 
         BuildLogin();
         _workspace.Children.Add(_room);
         _moduleStatus.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
-        _workspace.Children.Add(_moduleStatus);
+        var empty = new StackPanel();
+        empty.Children.Add(Artwork("sleep", 90, new Thickness(0, 6, 0, 0)));
+        empty.Children.Add(_moduleStatus);
+        _emptyCard.Child = empty;
+        _emptyCard.SetBinding(VisibilityProperty, new System.Windows.Data.Binding(nameof(Visibility)) { Source = _moduleStatus });
+        _workspace.Children.Add(_emptyCard);
         var body = new Grid();
         _loginHost.Children.Add(_stage);
         _loginHost.Children.Add(_loginScroll);
@@ -139,7 +169,10 @@ internal sealed class CoopClientWindow : Window
         path.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         pathLabel.Margin = new Thickness(0, 0, 8, 0);
         pathLabel.VerticalAlignment = VerticalAlignment.Center;
-        path.Children.Add(pathLabel);
+        var pathTitle = new StackPanel { Orientation = Orientation.Horizontal };
+        pathTitle.Children.Add(Artwork("book", 22, new Thickness(0, 0, 6, 0)));
+        pathTitle.Children.Add(pathLabel);
+        path.Children.Add(pathTitle);
         Grid.SetColumn(_betterGiPath, 1);
         path.Children.Add(_betterGiPath);
         Grid.SetColumn(pathHint, 1);
@@ -147,7 +180,8 @@ internal sealed class CoopClientWindow : Window
         _chooseBetterGi.Margin = new Thickness(8, 0, 0, 0);
         Grid.SetColumn(_chooseBetterGi, 2);
         path.Children.Add(_chooseBetterGi);
-        _toolbar.Children.Add(path);
+        var tools = new StackPanel();
+        tools.Children.Add(path);
         _betterGiPath.ToolTip = pathHint.Text;
         _betterGiPath.TextChanged += (_, _) =>
         {
@@ -159,7 +193,7 @@ internal sealed class CoopClientWindow : Window
         var actions = new WrapPanel();
         actions.Children.Add(Action("更新狗粮模块", UpdateModuleAsync));
         actions.Children.Add(Action("导入本地狗粮模块", ImportModuleAsync));
-        ComboBox Choice(string caption, string[] choices, int index, string hint)
+        ComboBox Choice(string caption, string[] choices, int index, string hint, string icon)
         {
             var box = new ComboBox
             {
@@ -170,15 +204,16 @@ internal sealed class CoopClientWindow : Window
             label.VerticalAlignment = VerticalAlignment.Center;
             label.Padding = new Thickness(0, 0, 6, 0);
             var pair = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(4, 0, 12, 4) };
+            pair.Children.Add(Artwork(icon, 19, new Thickness(0, 0, 4, 0)));
             pair.Children.Add(label);
             pair.Children.Add(box);
             actions.Children.Add(pair);
             return box;
         }
         var startup = Choice("启动时", ["正常显示", "最小化到任务栏", "隐藏到系统托盘"], (int)_windowSettings.Startup,
-            "下次启动时生效。需要重新登录时会显示登录窗口。");
+            "下次启动时生效。需要重新登录时会显示登录窗口。", "win");
         var closing = Choice("关闭窗口时", ["退出客户端", "隐藏到系统托盘"], _windowSettings.CloseToTray ? 1 : 0,
-            "隐藏后继续运行。双击托盘图标恢复，右键选择「退出」可下线并关闭客户端。");
+            "隐藏后继续运行。双击托盘图标恢复，右键选择「退出」可下线并关闭客户端。", "crescent");
         void SaveChoice(object sender, SelectionChangedEventArgs args)
         {
             if (startup.SelectedIndex < 0 || closing.SelectedIndex < 0) return;
@@ -200,7 +235,9 @@ internal sealed class CoopClientWindow : Window
         startup.SelectionChanged += SaveChoice;
         closing.SelectionChanged += SaveChoice;
         actions.Children.Add(Action("退出登录", LogoutAsync));
-        _toolbar.Children.Add(actions);
+        tools.Children.Add(actions);
+        _toolbarCard.Child = tools;
+        _toolbar.Children.Add(_toolbarCard);
     }
 
     private void BuildLogin()
@@ -245,7 +282,8 @@ internal sealed class CoopClientWindow : Window
         var mark = new Image { Width = 32, Height = 36, Margin = new Thickness(3, 0, 10, 0), IsHitTestVisible = false };
         mark.SetResourceReference(Image.SourceProperty, "MoonArt.knot");
         mark.SetResourceReference(VisibilityProperty, "MoonVisible");
-        row.Children.Add(mark);
+        var identity = new StackPanel { Orientation = Orientation.Horizontal };
+        identity.Children.Add(mark);
         var brand = new TextBlock
         {
             Text = "SoulLink  ·  联机狗粮", FontWeight = FontWeights.SemiBold, FontSize = 15,
@@ -253,7 +291,12 @@ internal sealed class CoopClientWindow : Window
         };
         brand.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
         brand.SetResourceReference(VisibilityProperty, "MoonVisible");
-        row.Children.Add(brand);
+        identity.Children.Add(brand);
+        var artwork = new MoonPageArt { Scene = 2, Portrait = "girl2", Height = 38, Width = 0 };
+        row.SizeChanged += (_, e) => artwork.Width = e.NewSize.Width >= 980 ? 420 : 0;
+        var ribbon = new Border { Child = artwork, IsHitTestVisible = false };
+        ribbon.SetBinding(VisibilityProperty, new System.Windows.Data.Binding(nameof(Visibility)) { Source = _toolbar });
+        row.Children.Add(new Grid { Children = { ribbon, identity } });
         var settings = App.Config.Settings;
         var lite = new CheckBox
         {
@@ -308,9 +351,57 @@ internal sealed class CoopClientWindow : Window
         return row;
     }
 
+    private static Image Artwork(string name, double size, Thickness margin)
+    {
+        var image = new Image
+        {
+            Width = size, Height = size, Margin = margin, IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        image.SetResourceReference(Image.SourceProperty, "MoonArt." + name);
+        image.SetResourceReference(VisibilityProperty, "MoonVisible");
+        return image;
+    }
+
+    private void StyleWorkspace(bool moon)
+    {
+        // Scope this to the module host. Replacing a theme must never rebuild a live
+        // module view or reset its selected account, current page or unsaved edits.
+        if (moon)
+        {
+            _moonWorkspace ??= new ResourceDictionary
+            {
+                Source = new Uri("/SoulLink;component/Views/CoopClientMoon.xaml", UriKind.Relative)
+            };
+            _room.Resources["GlassListBox"] = _moonWorkspace["RoomList"];
+            _room.Resources["NavItem"] = _moonWorkspace["RoomMember"];
+            _room.Resources[typeof(TabItem)] = _moonWorkspace["RoomTab"];
+            _room.Resources[typeof(Expander)] = _room.Resources["DesktopExpander"] = _moonWorkspace["RoomExpander"];
+            _room.Resources["ThemeBadge"] = MoonArt.Get("compass");
+            _room.Resources["ThemeBadgeVisibility"] = Visibility.Visible;
+            SetResourceReference(BackgroundProperty, "V8PagePattern");
+            _toolbarCard.SetResourceReference(StyleProperty, "DesktopCard");
+            _emptyCard.SetResourceReference(StyleProperty, "DesktopCard");
+        }
+        else
+        {
+            foreach (object key in new object[] { "GlassListBox", "NavItem", typeof(TabItem), typeof(Expander), "DesktopExpander", "ThemeBadge", "ThemeBadgeVisibility" })
+                _room.Resources.Remove(key);
+            SetResourceReference(BackgroundProperty, "WindowBackground");
+            _toolbarCard.ClearValue(StyleProperty);
+            _emptyCard.ClearValue(StyleProperty);
+        }
+        _toolbarCard.Padding = moon ? new Thickness(14, 8, 14, 4) : new Thickness();
+        _toolbarCard.Margin = moon ? new Thickness(0, 0, 0, 6) : new Thickness();
+        _emptyCard.VerticalAlignment = moon ? VerticalAlignment.Center : VerticalAlignment.Top;
+        _emptyCard.MaxWidth = moon ? 480 : double.PositiveInfinity;
+        _moduleStatus.TextAlignment = moon ? TextAlignment.Center : TextAlignment.Left;
+    }
+
     private void ApplyAppearance()
     {
         bool moon = ThemeManager.Palette.IsMoon;
+        StyleWorkspace(moon);
         _stage.SetAppearance(moon, ThemeManager.IsDark, ThemeManager.AnimationsDisabled);
         _frame.Visibility = moon ? Visibility.Visible : Visibility.Collapsed;
         _loginCard.CornerRadius = new CornerRadius(moon ? 23 : 12);
@@ -619,7 +710,7 @@ internal sealed class CoopClientWindow : Window
 
     internal async Task<IpcResponse> ExecuteCommandAsync(InvokeRequest request)
     {
-        if (_closingForExit) return new IpcResponse { ExitCode = 1, Message = "客户端正在退出。" };
+        if (_closingForExit || _savingBeforeClose) return new IpcResponse { ExitCode = 1, Message = "客户端正在退出。" };
         if (request.Show)
         {
             OpenWindow();
@@ -701,6 +792,7 @@ internal sealed class CoopClientWindow : Window
     private void DetachModuleView()
     {
         if (_view != null) _plugin?.SetLobbyViewActive(_view, false);
+        _saveProblem.Visibility = Visibility.Collapsed;
         _room.Content = null;
         _moduleStatus.Visibility = Visibility.Visible;
         _plugin = null;
@@ -715,14 +807,7 @@ internal sealed class CoopClientWindow : Window
         base.OnClosing(e);
         if (e.Cancel || _exitReady || _sessionEnding || Dispatcher.HasShutdownStarted) return;
         e.Cancel = true;
-        if (_closingForExit) return;
-        if (_windowSettings.CloseToTray)
-        {
-            _showOnLoginFailure = false;
-            Hide();
-            return;
-        }
-        RequestExit();
+        CloseAfterSaving(!_windowSettings.CloseToTray);
     }
 
     internal void BeginSessionEnd()
@@ -731,11 +816,68 @@ internal sealed class CoopClientWindow : Window
         CoopPresenceAccess.BeginStandaloneExit();
     }
 
-    // The explicit tray command always follows the signed offline path, even
-    // while the window is hidden or its ordinary Close action is set to hide.
-    internal void RequestExit()
+    internal void RequestExit() => CloseAfterSaving(true);
+
+    // Earlier signed modules did not provide this optional entry point. Only
+    // invoke it on the currently authorized instance attached to this window.
+    private async Task<bool> SaveScheduleBeforeCloseAsync()
     {
-        if (_closingForExit || _sessionEnding) return;
+        var module = _plugin;
+        if (module == null) return true;
+        var method = module.GetType().GetMethod("FlushPendingScheduleAsync",
+            System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance, Type.EmptyTypes);
+        if (method == null) return true;
+        object? owner = RemoteLink.CoopOwnerSession;
+        bool Current() => owner != null && ReferenceEquals(owner, RemoteLink.CoopOwnerSession)
+            && _authorized && App.CoopClientAuthorized && ReferenceEquals(_plugin, module)
+            && ReferenceEquals(module, DesktopPlugins.GetActive(DesktopPlugins.CoopDogfoodId))
+            && !_lifetime.IsCancellationRequested && !_sessionEnding && !Dispatcher.HasShutdownStarted;
+        if (!Current() || method.ReturnType != typeof(Task<bool>)) return false;
+        if (method.Invoke(module, null) is not Task<bool> save) return false;
+        return await save && Current();
+    }
+
+    private async void CloseAfterSaving(bool exit)
+    {
+        if (_closingForExit || _sessionEnding || _exitReady || Dispatcher.HasShutdownStarted) return;
+        _explicitExit |= exit;
+        if (_savingBeforeClose) return;
+        _saveProblem.Visibility = Visibility.Collapsed;
+        _savingBeforeClose = true;
+        bool enabled = _layout.IsEnabled;
+        bool saved = false;
+        try
+        {
+            _layout.IsEnabled = false;
+            saved = await SaveScheduleBeforeCloseAsync();
+        }
+        catch (Exception error) { AppendError(error); }
+        finally
+        {
+            exit = _explicitExit;
+            _explicitExit = false;
+            _savingBeforeClose = false;
+            if (!saved || !exit) _layout.IsEnabled = enabled;
+        }
+        if (_sessionEnding || Dispatcher.HasShutdownStarted) return;
+        if (!saved)
+        {
+            _saveProblem.Visibility = Visibility.Visible;
+            if (!IsVisible) _ = Dispatcher.InvokeAsync(OpenWindow);
+            return;
+        }
+        if (!exit)
+        {
+            _showOnLoginFailure = false;
+            Hide();
+            return;
+        }
+        StartConfirmedExit();
+    }
+
+    private void StartConfirmedExit()
+    {
+        _saveProblem.Visibility = Visibility.Collapsed;
         _closingForExit = true;
         CoopPresenceAccess.BeginStandaloneExit();
         _ = Dispatcher.InvokeAsync(CompleteExit);

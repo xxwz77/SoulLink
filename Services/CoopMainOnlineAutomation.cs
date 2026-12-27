@@ -16,6 +16,80 @@ using SoulLink.Views;
 
 namespace SoulLink.Services;
 
+internal static class CoopSoloRetryGuard
+{
+    private const string Schedule = CoopMainOnlinePlan.Schedule;
+    private const string Solo = CoopMainOnlinePlan.Solo;
+
+    private static string? Fingerprint(AutomationFlow flow)
+    {
+        if (!CoopMainOnlinePlan.IsStandaloneSupported(flow)) return null;
+        var plan = FlowEdits.DraftOf(flow);
+        plan.FindNode(Schedule)!.Set("time", "00:00:00");
+        plan.EditorPlanId = null;
+        plan.EditorTrees = null;
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(FlowEdits.DefinitionOf(plan))));
+    }
+
+    // A replacement installation or a different file with the same name is not the original job.
+    private static string? Inputs(AutomationFlow flow, string exe)
+    {
+        try
+        {
+            var settings = CoopMainOnlinePlan.ReadSettings(flow);
+            if (!CoopRideLaunch.TryReadSoloGroup(exe, settings.SoloGroup, out var group, out var bytes, out _)) return null;
+            using var hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+            hash.AppendData(Encoding.UTF8.GetBytes(Path.GetFullPath(group)));
+            hash.AppendData(SHA256.HashData(bytes));
+            if (settings.SoloDragon.Length != 0)
+            {
+                string root = Path.GetDirectoryName(exe)!;
+                var path = Path.Combine(root, "User", "OneDragon", settings.SoloDragon + ".json");
+                if (!File.Exists(path) || !CoopRideLaunch.ValidPath(root, path)) return null;
+                using var file = File.OpenRead(path);
+                hash.AppendData(SHA256.HashData(file));
+            }
+            return Convert.ToHexString(hash.GetHashAndReset());
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException or ArgumentException) { return null; }
+    }
+
+    internal static CoopSoloRetry? Rejected(AutomationFlow flow, Account account, string exe)
+    {
+        if (!flow.RunningActions.TryGetValue(Solo, out var attempt) || !attempt.IsUnconfirmed ||
+            !flow.ContactPulseAt.TryGetValue(Schedule, out var pulse) || pulse != attempt.At || pulse.Date != DateTime.Today ||
+            flow.ScheduleLastTriggeredDay.GetValueOrDefault(Schedule) != pulse.Date ||
+            flow.RunningActions.Count != 1 || flow.ActionResults.Count != 0 || !flow.Enabled || flow.Paused ||
+            !RemoteLink.State.SignedIn || Fingerprint(flow) is not { } definition || Inputs(flow, exe) is not { } inputs) return null;
+        return new(flow.Id, account.Id, account.UserName, ModuleMessaging.ProfileKey, pulse, definition, inputs,
+            CoopMainOnlinePlan.ReadSettings(flow).Time);
+    }
+
+    internal static bool Current(this CoopSoloRetry retry, AutomationFlow flow)
+    {
+        if (ScheduleRunnerHost.IsShuttingDown || RemoteLink.DesktopPluginAccountLifetime.IsCancellationRequested ||
+            !RemoteLink.State.SignedIn || retry.ProfileKey != ModuleMessaging.ProfileKey ||
+            flow.Id != retry.FlowId || flow.AccountId != retry.AccountId ||
+            !App.Config.Accounts.Any(a => a.Id == retry.AccountId && a.UserName == retry.UserName) ||
+            !CoopMainOnlineRuntime.FlowAvailable(flow) || Fingerprint(flow) != retry.Definition ||
+            CoopMainOnlinePlan.ReadSettings(flow).Time != retry.Clock) return false;
+        string exe = App.IsCoopClient ? BgiPathResolver.GetBoundPath(retry.UserName) : BgiPathResolver.GetTaskPath(retry.UserName);
+        return retry.Inputs is { Length: 64 } && Inputs(flow, exe) == retry.Inputs;
+    }
+
+    internal static CoopSoloRetry? Edit(this CoopSoloRetry retry, AutomationFlow previous, AutomationFlow saved, DateTime now)
+    {
+        if (!retry.SameAttempt(previous, now) || !retry.Current(previous) ||
+            previous.Id != saved.Id || previous.AccountId != saved.AccountId ||
+            !saved.Enabled || saved.Paused || Fingerprint(saved) != retry.Definition) return null;
+        var next = CoopMainOnlinePlan.ReadSettings(saved).Time;
+        if (next == retry.Clock) return retry;
+        var at = now.Date + next.ToTimeSpan();
+        return at > now && (retry.RetryAt == null || retry.RetryAt > now)
+            ? retry with { Clock = next, RetryAt = at } : null;
+    }
+}
+
 internal static partial class CoopMainOnlineRuntime
 {
     private static readonly ConditionalWeakTable<AutomationFlow, Dictionary<string, DateTime>> NextReceiptRead = new();
@@ -172,56 +246,74 @@ internal static partial class CoopMainOnlineRuntime
         access.HasCompletedHostedRide(selection, access.CurrentOwnedHostedOnlineCommand(selection, command));
 
     internal static async Task<FlowActionResult> RunTaskAsync(AutomationFlow flow, FlowNode node, int sessionId,
-        AppConfig cfg, Func<bool> allowed)
+        AppConfig cfg, Func<bool> allowed, bool scheduled)
     {
+        bool first = node.Id == CoopMainOnlinePlan.Solo;
+        var retry = first && flow.CoopSoloRetry?.RetryAt?.Date == DateTime.Today ? flow.CoopSoloRetry : null;
+        if (first) flow.CoopSoloRetry = null;
         if (node.Id == CoopMainOnlinePlan.RunAfterHostedRideFailure) return Fail("炸车后任务由联机狗粮模块处理。");
         if (!CoopMainOnlineKey.TryFrom(flow, out var key) || TakeRun() is not { } run) return Fail("联机狗粮模块未运行。");
         try
         {
             if (!TryTarget(run, key, flow.AccountId, SoloGroup(flow), out var selection, out var account))
                 return Fail("大号绑定已变更，请重新生成自动化。");
-            string exe = BgiPathResolver.GetPath(account.UserName);
+            string exe = BgiPathResolver.GetTaskPath(account.UserName);
+            var lifetime = RemoteLink.DesktopPluginAccountLifetime;
+            if (retry != null && (!scheduled || !retry.Current(flow))) return Fail("重排的账号或任务已变化，本次未启动。");
+            FlowActionResult Rejected(string message)
+            {
+                if (first && scheduled && retry == null && allowed() && !run.Lifetime.IsCancellationRequested &&
+                    !lifetime.IsCancellationRequested && ReferenceEquals(cfg, App.Config) && FlowAvailable(flow))
+                    flow.CoopSoloRetry = CoopSoloRetryGuard.Rejected(flow, account, exe);
+                return Fail(message);
+            }
             if (!BgiSessionLaunch.TryExecutable(exe, out var fullExe) || !File.Exists(fullExe))
-                return Fail("目标账号找不到 BetterGI.exe。");
-            if (cfg.Accounts.Any(other => other.Id != account.Id && AccountScope.UsesLocalDelivery(other) && string.Equals(
-                DogfoodRecordReader.InstallDirectory(BgiPathResolver.GetPath(other.UserName)),
-                DogfoodRecordReader.InstallDirectory(exe), StringComparison.OrdinalIgnoreCase)))
-                return Fail("大号自动化需要与其他账号独立的 BetterGI 日志目录。");
+                return Rejected("目标账号找不到 BetterGI.exe。");
+            if (App.IsCoopClient && sessionId <= 0) sessionId = SessionService.CurrentSessionId;
+            string? DirectoryConflict(bool refresh = false) =>
+                BgiPathResolver.FindTaskDirectoryConflict(cfg, account.Id, fullExe,
+                    writableData: node.Id == CoopMainOnlinePlan.Solo, refresh: refresh, sessionId: sessionId);
+            if (await BgiPathResolver.CheckInitialTaskDirectoryAsync(cfg, account, fullExe,
+                node.Id == CoopMainOnlinePlan.Solo, sessionId).ConfigureAwait(false) is { } conflict)
+                return Rejected(conflict);
 
             bool BindingCurrent() => allowed() && ReferenceEquals(Volatile.Read(ref _current), run) && ReferenceEquals(App.Config, cfg) &&
                 TryTarget(run, key, flow.AccountId, SoloGroup(flow), out var matched, out var target) && matched == selection &&
-                ReferenceEquals(target, account) && string.Equals(BgiPathResolver.GetPath(account.UserName), exe, StringComparison.OrdinalIgnoreCase);
+                ReferenceEquals(target, account) && string.Equals(BgiPathResolver.GetTaskPath(account.UserName), exe, StringComparison.OrdinalIgnoreCase);
+            if (!BindingCurrent()) return Fail("大号会话或任务授权已变化。");
             if (node.Id == CoopMainOnlinePlan.Solo && run.Access is CoopPresenceAccess presence && presence.ScheduledSessionRules is { } rules)
             {
                 var confirmed = await rules.PrepareScheduledSessionAsync(account.Id, selection.Seat, BindingCurrent,
                     run.Lifetime.Token).ConfigureAwait(false);
-                if (confirmed is not { } current) return Fail("未确认目标 Windows 会话已登录，未启动狗粮排程。");
+                if (confirmed is not { } current) return Rejected("未确认目标 Windows 会话已登录，未启动狗粮排程。");
                 sessionId = current;
             }
             string name = CoopMainOnlinePlan.TaskName(node);
             bool dragon = node.Type == FlowNodeType.ActStartOneDragon;
             if (!BgiEditorRuntime.SafeName(name) || !BgiDataCenter.ListConfigs(account.UserName,
                 dragon ? "OneDragon" : "ScriptGroup").Contains(name, StringComparer.Ordinal))
-                return Fail("目标账号的配置组或一条龙已变更。");
+                return Rejected("目标账号的配置组或一条龙已变更。");
             var owns = FlowRunner.BindLocalSession(flow.AccountId, sessionId, cfg, BindingCurrent, out string ownerSid);
-            if (owns == null || !owns()) return Fail("无法确认大号 Windows 会话。");
+            if (owns == null || !owns()) return Rejected("无法确认大号 Windows 会话。");
 
             var gate = CoopRideLaunch.InstallationGate(fullExe);
             var ct = run.Lifetime.Token;
             await gate.WaitAsync(ct).ConfigureAwait(false);
             try
             {
-                if (!owns()) return Fail("大号 Windows 会话已变更。");
+                if (!owns()) return Rejected("大号 Windows 会话已变更。");
+                if (DirectoryConflict(refresh: true) is { } changed) return Rejected(changed);
                 bool solo = node.Id == CoopMainOnlinePlan.Solo;
                 if (solo)
                 {
                     if (!CoopRideLaunch.TryReadSoloGroup(fullExe, SoloGroup(flow), out _, out _, out _))
-                        return Fail("无法核实单人批发配置组。");
+                        return Rejected("无法核实单人批发配置组。");
                     if (!await EndPreviousWaitAsync(run, flow, selection, owns).ConfigureAwait(false))
-                        return Fail("大号仍在线或有当前联机任务，暂未启动单人批发。");
+                        return Rejected("大号仍在线或有当前联机任务，暂未启动单人批发。");
                 }
-                var dispatch = new CoopTaskDispatch(() => owns()
+                var dispatch = new CoopTaskDispatch(() => owns() && DirectoryConflict() == null
                     ? CheckPhase(run, flow, node, selection) : CoopTaskPermission.Denied);
+                if (retry != null && (lifetime.IsCancellationRequested || !retry.Current(flow))) return Fail("重排的账号或任务已变化，本次未启动。");
                 if (!dispatch.MayLaunch()) return dispatch.Refused("无法确认大号 Windows 会话或当前路线。");
                 bool needsCompletion = node.Id is CoopMainOnlinePlan.Solo or CoopMainOnlinePlan.BeforeJoin;
                 bool afterRide = node.Id == CoopMainOnlinePlan.RunAfterHostedRide;
@@ -230,7 +322,8 @@ internal static partial class CoopMainOnlineRuntime
                 string args = (dragon ? "--startOneDragon " : "--startGroups ") + BgiTaskArguments.QuoteName(name);
                 var launched = await SystemLauncher.LaunchRoleBgiAsync(sessionId, ownerSid, fullExe, args,
                     Path.GetDirectoryName(fullExe)!, closeGame: false, waitSeconds: 0, dispatch.MayLaunch, ct,
-                    prepareAfterStop: solo ? current => CoopRideLaunch.TryApplySoloGroup(fullExe, SoloGroup(flow), sessionId, current) : null)
+                    prepareAfterStop: solo ? current => DirectoryConflict(refresh: true) == null &&
+                        CoopRideLaunch.TryApplySoloGroup(fullExe, SoloGroup(flow), sessionId, current) : null)
                     .ConfigureAwait(false);
                 // Window readiness alone must not consume the after-ride execution receipt.
                 if (afterRide && (!launched.Ok || launched.BgiForegroundConfirmed != true) && launched.Pid > 0)
@@ -475,7 +568,7 @@ internal static partial class CoopMainOnlineRuntime
             flow.RunningActions.TryGetValue(after.Id, out var attempt) && attempt.IsUnconfirmed &&
             attempt.BgiRun is { } binding && allowed(after) && account(after) == flow.AccountId &&
             TryAccount(flow.AccountId, out var local) &&
-            string.Equals(BgiPathResolver.GetPath(local.UserName), binding.Exe, StringComparison.OrdinalIgnoreCase) &&
+            string.Equals(BgiPathResolver.GetTaskPath(local.UserName), binding.Exe, StringComparison.OrdinalIgnoreCase) &&
             binding.OneDragon == (after.Type == FlowNodeType.ActStartOneDragon) &&
             binding.TaskName == CoopMainOnlinePlan.TaskName(after) &&
             BgiDataCenter.HasVerifiedExecution(binding) && allowed(after))

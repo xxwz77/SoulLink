@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <OutputType>Exe</OutputType>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="BgiTaskDirectoryCheck.cs"/>
+    <Compile Include="../../Services/BgiPathResolver.cs"/>
+    <Compile Include="../../Services/BgiPathResolver.TaskDirectory.cs"/>
+    <Compile Include="../../Services/AccountScope.cs"/>
+    <Compile Include="../../Services/BgiInstallation.cs"/>
+  </ItemGroup>
+</Project>

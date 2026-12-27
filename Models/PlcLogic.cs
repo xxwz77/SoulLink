@@ -311,7 +311,8 @@ namespace SoulLink.Models
         }
 
         public static Occurrence? Next(AutomationFlow flow, FlowNode node, DateTime now)
-            => Read(node, out var period) == null ? Find(flow, node, period, NextSample(flow, node, now), includeFuture: true) : null;
+            => flow.CoopSoloRetry?.Next(flow, node, now) is { } at ? new Occurrence(at.Date, at, 0) :
+                (Read(node, out var period) == null ? Find(flow, node, period, NextSample(flow, node, now), includeFuture: true) : null);
 
         private static DateTime NextSample(AutomationFlow flow, FlowNode node, DateTime now)
             => node.GetBool("singleLocalDay", false) && flow.ContactPulseAt.TryGetValue(node.Id, out var last) && last.Date >= now.Date

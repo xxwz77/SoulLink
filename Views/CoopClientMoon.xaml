@@ -1,0 +1,72 @@
+<ResourceDictionary xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    <!-- Scoped to the standalone workspace. The loaded module owns its pages, actions and data. -->
+    <DataTemplate x:Key="SectionLabel">
+        <DockPanel LastChildFill="True">
+            <Image x:Name="Art" Width="23" Height="23" Margin="0,0,7,0"
+                   Source="{DynamicResource MoonArt.compass}" IsHitTestVisible="False"/>
+            <TextBlock Text="{Binding}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+        </DockPanel>
+        <DataTemplate.Triggers>
+            <DataTrigger Binding="{Binding}" Value="状态与联机控制"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.home}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="狗粮排程"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.calendar}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="发车记录"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.book}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="日志"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.crescent}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="角色与配置组"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.peek}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="房间管理"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.knot}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="收益榜"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.mora3}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="妈妈榜"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.luna}"/></DataTrigger>
+            <DataTrigger Binding="{Binding}" Value="炸弹榜"><Setter TargetName="Art" Property="Source" Value="{DynamicResource MoonArt.mora5}"/></DataTrigger>
+        </DataTemplate.Triggers>
+    </DataTemplate>
+    <Style x:Key="RoomMember" TargetType="ListBoxItem" BasedOn="{StaticResource NavItem}">
+        <Setter Property="Template">
+            <Setter.Value>
+                <ControlTemplate TargetType="ListBoxItem">
+                    <Border x:Name="Tile" CornerRadius="10" Padding="7,6" BorderThickness="1"
+                            BorderBrush="Transparent" Background="Transparent">
+                        <DockPanel>
+                            <Image x:Name="Badge" Width="19" Height="19" Margin="0,0,6,0" Opacity=".75"
+                                   Source="{DynamicResource MoonArt.crescent}" IsHitTestVisible="False"/>
+                            <ContentPresenter VerticalAlignment="Center"/>
+                        </DockPanel>
+                    </Border>
+                    <ControlTemplate.Triggers>
+                        <Trigger Property="IsMouseOver" Value="True"><Setter TargetName="Tile" Property="Background" Value="{DynamicResource HoverFill}"/></Trigger>
+                        <Trigger Property="IsSelected" Value="True">
+                            <Setter TargetName="Tile" Property="Background" Value="{DynamicResource DesktopMenuSelection}"/>
+                            <Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource DesktopGlassEdge}"/>
+                            <Setter Property="Foreground" Value="{DynamicResource TextPrimary}"/>
+                            <Setter TargetName="Badge" Property="Opacity" Value="1"/>
+                        </Trigger>
+                        <Trigger Property="IsKeyboardFocused" Value="True"><Setter TargetName="Tile" Property="BorderBrush" Value="{DynamicResource DesktopAccent}"/></Trigger>
+                        <Trigger Property="IsEnabled" Value="False"><Setter TargetName="Tile" Property="Opacity" Value=".56"/></Trigger>
+                        <DataTrigger Binding="{Binding Path=(AutomationProperties.Name), RelativeSource={RelativeSource AncestorType=ListBox}}" Value="联机狗粮功能">
+                            <Setter TargetName="Badge" Property="Visibility" Value="Collapsed"/>
+                        </DataTrigger>
+                    </ControlTemplate.Triggers>
+                </ControlTemplate>
+            </Setter.Value>
+        </Setter>
+    </Style>
+    <Style x:Key="RoomList" TargetType="ListBox" BasedOn="{StaticResource GlassListBox}">
+        <Setter Property="ItemContainerStyle" Value="{StaticResource RoomMember}"/>
+        <Style.Triggers>
+            <Trigger Property="AutomationProperties.Name" Value="联机狗粮功能">
+                <Setter Property="ItemTemplate" Value="{StaticResource SectionLabel}"/>
+            </Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="RoomTab" TargetType="TabItem" BasedOn="{StaticResource {x:Type TabItem}}">
+        <Setter Property="Padding" Value="7,5"/>
+        <Style.Triggers>
+            <Trigger Property="Header" Value="发车记录"><Setter Property="HeaderTemplate" Value="{StaticResource SectionLabel}"/></Trigger>
+            <Trigger Property="Header" Value="炸弹榜"><Setter Property="HeaderTemplate" Value="{StaticResource SectionLabel}"/></Trigger>
+            <Trigger Property="Header" Value="妈妈榜"><Setter Property="HeaderTemplate" Value="{StaticResource SectionLabel}"/></Trigger>
+            <Trigger Property="Header" Value="收益榜"><Setter Property="HeaderTemplate" Value="{StaticResource SectionLabel}"/></Trigger>
+        </Style.Triggers>
+    </Style>
+    <Style x:Key="RoomExpander" TargetType="Expander" BasedOn="{StaticResource DesktopExpander}">
+        <Setter Property="HeaderTemplate" Value="{StaticResource SectionLabel}"/>
+    </Style>
+</ResourceDictionary>

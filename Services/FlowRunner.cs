@@ -165,13 +165,14 @@ namespace SoulLink.Services
                 var flow = config.Automations.SingleOrDefault(item => item.Id == flowId && item.AccountId == accountId)
                     ?? throw new InvalidOperationException("对应的自动化任务已删除或改绑。");
                 if ((flow.Enabled && !flow.Paused) == enabled) return;
-                var previous = (flow.Enabled, flow.Paused, flow.PauseReason);
+                var previous = (flow.Enabled, flow.Paused, flow.PauseReason, flow.CoopSoloRetry);
                 flow.ToggleAutomaticRun();
+                flow.CoopSoloRetry = null;
                 if (enabled) flow.PauseReason = "";
                 try { ConfigStore.SaveConfirmed(config); }
                 catch
                 {
-                    (flow.Enabled, flow.Paused, flow.PauseReason) = previous;
+                    (flow.Enabled, flow.Paused, flow.PauseReason, flow.CoopSoloRetry) = previous;
                     flow.ResetScheduleScan();
                     ConfigStore.NotifyConfigurationChanged(config);
                     throw;
@@ -400,10 +401,20 @@ namespace SoulLink.Services
                 var notificationAccounts = (graph?.Ordered ?? flow.Nodes).Where(SendsRawLog)
                     .Select(node => TargetAccountId(node, flow.AccountId, cfg)).Where(id => id.Length > 0)
                     .Distinct(StringComparer.OrdinalIgnoreCase).ToArray();
+                DateTime? retryAt = null;
+                if (scheduled && coopPlan && flow.CoopSoloRetry is { } retry &&
+                    flow.FindNode(CoopMainOnlinePlan.Schedule) is { } timer &&
+                    retry.Next(flow, timer, time) is { } requested && requested <= time)
+                {
+                    if (retry.Current(flow)) retryAt = requested;
+                    else flow.CoopSoloRetry = null;
+                }
                 var r = await PlcScanEngine.ScanWithCausesAsync(flow,
-                    n => ReadContactAsync(n, flow, sessionId, cfg, manual, time, mutable: true, previousScheduleScan,
+                    n => retryAt is { } at && n.Id == CoopMainOnlinePlan.Schedule
+                        ? Task.FromResult(new PlcSignal(true) { ScheduleDay = at.Date, TriggerAt = at })
+                        : ReadContactAsync(n, flow, sessionId, cfg, manual, time, mutable: true, previousScheduleScan,
                         retainOriginal: notificationAccounts.Length > 0),
-                    (n, cause) => WriteOutputAsync(n, flow, sessionId, cfg, cause, bringToForeground, manual), notificationAccounts.Length > 0, manual,
+                    (n, cause) => WriteOutputAsync(n, flow, sessionId, cfg, cause, bringToForeground, manual, scheduled), notificationAccounts.Length > 0, manual,
                     now: time, checkpoint: _ =>
                     {
                         if (!cfg.Automations.Contains(flow)) throw new InvalidOperationException("流程已删除，不能保存本次执行检查点。");
@@ -429,6 +440,18 @@ namespace SoulLink.Services
             }
             catch
             {
+                if (scheduled && flow.CoopSoloRetry is { } receipt)
+                {
+                    flow.CoopSoloRetry = null;
+                    // A failed pre-launch checkpoint rolls back the action but leaves its
+                    // clock contact latched. Do not let that latch bypass the spent slot.
+                    const string schedule = CoopMainOnlinePlan.Schedule;
+                    if (receipt.RetryAt != null && flow.SatisfiedContacts.Contains(schedule) &&
+                        flow.ContactPulseAt.GetValueOrDefault(schedule) != receipt.AttemptAt &&
+                        flow.RunningActions.Count == 0 && flow.ActionResults.Count == 0 &&
+                        PlcLogic.ConnectedPaths(flow).TryGetValue(schedule, out var path))
+                        FlowRunLifecycle.ClearPath(flow, path);
+                }
                 // A failed checkpoint can end the scan before the normal path callback.
                 await DesktopRecording.FinishPathAsync(flow, null, failed: true).ConfigureAwait(false);
                 throw;
@@ -806,7 +829,7 @@ namespace SoulLink.Services
         }
 
         private static async Task<FlowActionResult> WriteOutputAsync(FlowNode n, AutomationFlow flow, int sid, AppConfig cfg,
-            FlowTriggerCause cause, bool bringToForeground, bool manual)
+            FlowTriggerCause cause, bool bringToForeground, bool manual, bool scheduled)
         {
             var ct = ScheduleRunnerHost.ShutdownCts.Token;
             ct.ThrowIfCancellationRequested();
@@ -836,7 +859,7 @@ namespace SoulLink.Services
                     Message = n.Id == CoopMainOnlinePlan.RunAfterHostedRide ? "本车正常结束。" : "B 线本轮处理结束。",
                 };
             if (CoopMainOnlineRuntime.IsGenerated(flow) && CoopMainOnlinePlan.IsTask(n))
-                return await CoopMainOnlineRuntime.RunTaskAsync(flow, n, sid, cfg, Allowed).ConfigureAwait(false);
+                return await CoopMainOnlineRuntime.RunTaskAsync(flow, n, sid, cfg, Allowed, scheduled).ConfigureAwait(false);
             Func<bool> authorize = Allowed;
             if (FlowNodeCatalog.IsRecording(n.Type) ||
                 n.Type is FlowNodeType.ActCoopWaitRoomOffline or FlowNodeType.ActSessionLogin or FlowNodeType.ActSessionLogoff or FlowNodeType.ActSessionReconnect

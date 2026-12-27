@@ -1,5 +1,6 @@
 using System;
 using System.ComponentModel;
+using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Threading;
@@ -29,23 +30,24 @@ internal static partial class CoopGroupTemplates
         var cfg = App.Config;
         var account = AccountScope.Accounts(cfg).SingleOrDefault(a => a.Id == accountId && AccountScope.UsesLocalDelivery(a))
             ?? throw new InvalidOperationException("须选择一个可管理的本机 Windows 账号。");
-        var target = BgiEditorRuntime.Resolve(account.UserName);
+        var target = TemplateTarget(account);
         string root = Path.GetDirectoryName(target.Exe)!;
         string groupIdentity = ReadGroupIdentity(target.Exe);
         var gate = CoopRideLaunch.InstallationGate(target.Exe);
         await gate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            bool SameAccount() => ReferenceEquals(cfg, App.Config) &&
+            bool SameAccount() => CheckTarget(refresh: false);
+            bool CheckTarget(bool refresh) => ReferenceEquals(cfg, App.Config) &&
                 AccountScope.Accounts(cfg).Any(candidate => ReferenceEquals(candidate, account) && AccountScope.UsesLocalDelivery(candidate)) &&
-                BgiEditorRuntime.Resolve(account.UserName) == target && BgiEditorRuntime.Equal(ReadGroupIdentity(target.Exe), groupIdentity) &&
-                HasSeparateGroups(cfg, account.UserName, groupIdentity);
-            if (!SameAccount()) throw BgiEditorRuntime.Unknown();
+                TemplateTarget(account) == target && BgiEditorRuntime.Equal(ReadGroupIdentity(target.Exe), groupIdentity) &&
+                HasSeparateGroups(cfg, account, target, groupIdentity, refresh);
+            if (!CheckTarget(refresh: true)) throw BgiEditorRuntime.Unknown();
             using var lease = target.Lock();
             var prepared = Build(root, templates);
             if (prepared.All(group => group.Content == null)) return prepared.Select(group => group.Path).ToArray();
 
-            using var previous = target.Inspect();
+            using var previous = InspectTemplate(target);
             var ownsLogin = previous == null ? null : FlowRunner.BindLocalSession(accountId, target.SessionId, cfg,
                 SameAccount, out _);
             if (previous != null && ownsLogin?.Invoke() != true) throw BgiEditorRuntime.Unknown();
@@ -55,7 +57,7 @@ internal static partial class CoopGroupTemplates
                 ct.ThrowIfCancellationRequested();
                 if (previous != null)
                 {
-                    using var current = target.Inspect();
+                    using var current = InspectTemplate(target);
                     if (current?.Id != previous.Id || ownsLogin?.Invoke() != true) throw BgiEditorRuntime.Unknown();
                     previous.Kill(entireProcessTree: false);
                     restart = true;
@@ -65,8 +67,8 @@ internal static partial class CoopGroupTemplates
                 void RequireClosed()
                 {
                     ct.ThrowIfCancellationRequested();
-                    if (!SameAccount() || ownsLogin?.Invoke() == false) throw BgiEditorRuntime.Unknown();
-                    using var live = target.Inspect();
+                    if (!CheckTarget(refresh: true) || ownsLogin?.Invoke() == false) throw BgiEditorRuntime.Unknown();
+                    using var live = InspectTemplate(target);
                     if (live != null) throw new InvalidOperationException("BetterGI 已重新启动，未继续写入配置组。");
                 }
 
@@ -85,7 +87,7 @@ internal static partial class CoopGroupTemplates
             async Task RestoreAsync(Func<bool> owns)
             {
                 if (!owns()) throw new InvalidOperationException("原 BetterGI 已退出，但登录会话发生变化，无法自动恢复。");
-                using var running = target.Inspect();
+                using var running = InspectTemplate(target);
                 if (running != null) return;
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(30));
                 var restored = await SystemLauncher.LaunchQuickActionAsync(target.SessionId, target.OwnerSid, false,
@@ -93,7 +95,7 @@ internal static partial class CoopGroupTemplates
                 var deadline = DateTime.UtcNow.AddSeconds(10);
                 do
                 {
-                    using var process = target.Inspect();
+                    using var process = InspectTemplate(target);
                     if (process != null)
                     {
                         ApplicationLog.Write("app", $"feature=coop_group_templates session={target.SessionId} result=restored");
@@ -108,12 +110,65 @@ internal static partial class CoopGroupTemplates
         finally { gate.Release(); }
     }
 
-    private static bool HasSeparateGroups(AppConfig cfg, string user, string groupIdentity)
+    // The independent client manages only its own Windows login. Keep the
+    // desktop editor's checks for explicitly saved, even removed, accounts.
+    private static BgiEditorRuntime.Target TemplateTarget(Account account)
     {
-        var bound = cfg.Settings.BgiPaths.Where(path => !BgiEditorRuntime.Equal(path.Key, user)).Select(path => path.Value);
-        var discovered = cfg.Accounts.Where(other => AccountScope.UsesLocalDelivery(other) &&
-            !BgiEditorRuntime.Equal(other.UserName, user)).Select(other => BgiPathResolver.GetPath(other.UserName));
-        foreach (string path in bound.Concat(discovered).Select(BgiPathResolver.Normalize).Distinct(StringComparer.OrdinalIgnoreCase))
+        if (!App.IsCoopClient) return BgiEditorRuntime.Resolve(account.UserName);
+        int session = SessionService.CurrentSessionId;
+        string user = account.UserName;
+        string exe = BgiPathResolver.GetBoundPath(user);
+        if (session <= 0 || App.Config.Accounts.Count != 1 ||
+            !BgiEditorRuntime.Equal(SessionService.BareName(user), SessionService.BareName(SessionService.CurrentUser)) ||
+            SessionExplorer.InspectLoggedOn(session) is not { } login ||
+            login.OwnerSid != RdpSessionOperation.ResolveOwner(user) ||
+            !BgiEditorRuntime.Equal(BgiInstallation.Resolve(exe), exe)) throw BgiEditorRuntime.Unknown();
+        BgiEditorRuntime.CheckLocalPath(exe);
+        return new(user, exe, session, login.OwnerSid);
+    }
+
+    private static Process? InspectTemplate(BgiEditorRuntime.Target target)
+    {
+        if (!App.IsCoopClient) return target.Inspect();
+        if (target.SessionId <= 0 || target.SessionId != SessionService.CurrentSessionId)
+            throw BgiEditorRuntime.Unknown();
+        var processes = Process.GetProcessesByName("BetterGI");
+        Process? found = null;
+        try
+        {
+            foreach (var process in processes)
+            {
+                // Never open another login's image or token.
+                if (process.SessionId != target.SessionId) continue;
+                if (!BgiProcessProbe.TryRead(process, handle =>
+                {
+                    var owner = BrokerSecurity.InspectProcess(process.Id);
+                    if (owner.SessionId != target.SessionId || owner.Sid != target.OwnerSid ||
+                        !BgiEditorRuntime.Equal(Path.GetFullPath(BgiProcessProbe.ReadImage(handle)), target.Exe))
+                        return false;
+                    _ = process.SafeHandle;
+                    return true;
+                }, out bool matches)) continue;
+                if (!matches || found != null && !BgiProcessProbe.HasExited(found)) throw BgiEditorRuntime.Unknown();
+                found = process;
+            }
+            if (found != null && BgiProcessProbe.HasExited(found)) found = null;
+            return found;
+        }
+        catch { found = null; throw; }
+        finally { foreach (var process in processes) if (process != found) process.Dispose(); }
+    }
+
+    private static bool HasSeparateGroups(AppConfig cfg, Account account, BgiEditorRuntime.Target target,
+        string groupIdentity, bool refresh)
+    {
+        // Keep checking the physical identity of every saved binding, including hidden or removed users.
+        // A discovered path alone is not proof that another account owns this installation.
+        if (BgiPathResolver.FindTaskDirectoryConflict(cfg, account.Id, target.Exe, writableData: true,
+                refresh: refresh, sessionId: target.SessionId) != null) return false;
+        if (App.IsCoopClient) return true;
+        var bound = cfg.Settings.BgiPaths.Where(path => !BgiEditorRuntime.Equal(path.Key, account.UserName)).Select(path => path.Value);
+        foreach (string path in bound.Select(BgiPathResolver.Normalize).Distinct(StringComparer.OrdinalIgnoreCase))
         {
             if (!Path.IsPathFullyQualified(path) || !Directory.Exists(Path.Combine(Path.GetDirectoryName(path)!, "User", "ScriptGroup"))) continue;
             if (BgiEditorRuntime.Equal(ReadGroupIdentity(path), groupIdentity)) return false;

@@ -121,7 +121,8 @@ internal static partial class CoopGroupTemplates
                 throw Conflict(name);
             var desired = CreateGroup(name, existingIndex, project, settings);
             KeepUnmanagedSettings(desired, existing, project);
-            if (JsonNode.DeepEquals(desired, existing)) groups[i] = new(path);
+            if (JsonNode.DeepEquals(desired, existing) || SameDispatchedGroup(desired, existing, project))
+                groups[i] = new(path);
             else
             {
                 if (previousSettings == null) throw Conflict(name);
@@ -132,6 +133,31 @@ internal static partial class CoopGroupTemplates
             }
         }
         return groups;
+    }
+
+    // The launch path fills a complete four-seat roster into a previously generated
+    // group. Compare only a disposable copy; never copy any previous roster into
+    // a fresh template, an upgrade, another role or a different run.
+    private static bool SameDispatchedGroup(JsonObject desired, JsonObject existing, Project project)
+    {
+        if (project.Folder != CoopFolder || existing["projects"] is not JsonArray { Count: 1 } items ||
+            items[0] is not JsonObject item || item["jsScriptSettingsObject"] is not JsonObject current ||
+            current["yourIndex"] is not JsonValue slot || !slot.TryGetValue<string>(out var position) ||
+            position is not ("1" or "2" or "3" or "4")) return false;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
+        var copy = (JsonObject)existing.DeepClone();
+        var stripped = copy["projects"]![0]!["jsScriptSettingsObject"]!.AsObject();
+        stripped["yourIndex"] = "";
+        for (int i = 1; i <= 4; i++)
+        {
+            if (current[$"p{i}UID"] is not JsonValue uid || !uid.TryGetValue<string>(out var id) ||
+                id.Length is < 9 or > 10 || !id.All(char.IsAsciiDigit) || !seen.Add(id) ||
+                current[$"p{i}Name"] is not JsonValue name || !name.TryGetValue<string>(out var label) ||
+                string.IsNullOrWhiteSpace(label) || label.Length > 40 || label.Any(char.IsControl)) return false;
+            stripped[$"p{i}UID"] = "";
+            stripped[$"p{i}Name"] = "";
+        }
+        return JsonNode.DeepEquals(desired, copy);
     }
 
     private static InvalidOperationException Conflict(string name) =>
