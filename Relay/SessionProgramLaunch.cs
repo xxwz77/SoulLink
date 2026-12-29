@@ -31,7 +31,7 @@ internal static partial class SessionProgramLaunch
     internal const string BgiForegroundSuccess = "已确认 BetterGI 窗口在前台。";
 
     internal sealed record Request(SessionExplorer.Binding Session, string Exe, string Arguments, string WorkingDirectory,
-        bool HiddenBat, int ExistingBgiPid = 0);
+        bool HiddenBat, int ExistingBgiPid = 0, string? FlowMode = null);
     internal sealed record Reply(bool Ok, string Message, bool? BgiForegroundConfirmed = null, int Pid = 0);
     internal enum ConsentCheck
     {
@@ -64,6 +64,11 @@ internal static partial class SessionProgramLaunch
             if (!BgiQueuePipe.GetNamedPipeServerProcessId(pipe.SafePipeHandle, out uint peer) || peer != host) return 5;
             var request = BgiQueuePipe.ReadAsync<Request>(pipe, deadline.Token).GetAwaiter().GetResult();
             bool Authorized() => !deadline.IsCancellationRequested && request.Session == binding && MatchesCurrentUser(binding);
+            if (request.FlowMode != null)
+            {
+                deadline.CancelAfter(Timeout.Infinite);
+                _ = WatchCommandPipeAsync(pipe, deadline);
+            }
             var result = Execute(request, Authorized, deadline.Token);
             BgiQueuePipe.WriteAsync(pipe, result, deadline.Token).GetAwaiter().GetResult();
             return result.Ok ? 0 : 5;
@@ -78,6 +83,13 @@ internal static partial class SessionProgramLaunch
     internal static Reply Execute(Request request, Func<bool> authorize, CancellationToken ct = default)
     {
         if (request.Session == null || !authorize()) return new(false, NoDesktop);
+        if (request.FlowMode != null)
+        {
+            using var identity = WindowsIdentity.GetCurrent();
+            if (!SessionExplorer.IsOrdinary(identity) || request.HiddenBat || request.ExistingBgiPid != 0 || request.Exe != "")
+                return new(false, "此动作仅支持目标用户的普通权限会话。");
+            return ExecuteFlowCommand(request.FlowMode, request.Arguments, request.WorkingDirectory, authorize, ct, RunCommandProcess);
+        }
         if (!TryPrepare(request, out string exe, out string directory))
             return new(false, "请选择本机磁盘上的 EXE 文件及有效的工作目录。");
         try

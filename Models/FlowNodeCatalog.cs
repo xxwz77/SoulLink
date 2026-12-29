@@ -64,6 +64,33 @@ namespace SoulLink.Models
     {
         internal const string MainPlanPrefix = "coop-main-online-";
         internal const string AlternatePlanPrefix = "coop-alt-online-";
+        internal static bool IsSystemCommand(FlowNodeType type) => type is FlowNodeType.ActShell or FlowNodeType.ActPowerOptions;
+        internal static bool DesktopOnly(FlowNodeType type) => type == FlowNodeType.ActModuleAction || IsSystemCommand(type);
+
+        internal static (string Key, string Message)? CommandIssue(FlowNode node)
+        {
+            if (Get(node.Type) == null) return ("", "当前构建未提供此动作。");
+            if (node.Kind != FlowNodeKind.Action) return ("", "请从动作列表重新添加此节点。");
+            if (node.Type == FlowNodeType.ActPowerOptions)
+                return node.Get("power") is "shutdown" or "restart" ? null : ("power", "请选择关机或重启。");
+            string mode = node.Get("shellMode", "powershell");
+            if (node.Type != FlowNodeType.ActShell || mode is not ("powershell" or "cmd" or "bat" or "file"))
+                return ("shellMode", "请选择 Shell 类型。");
+            if (mode == "file")
+            {
+                string path = node.Get("path").Trim().Trim('"');
+                if (!System.IO.Path.IsPathFullyQualified(path) || !path.EndsWith(".bat", StringComparison.OrdinalIgnoreCase))
+                    return ("path", "请选择本机 .bat 文件的完整路径。");
+                return null;
+            }
+            string command = node.Get("command");
+            if (string.IsNullOrWhiteSpace(command) || command.Contains('\0'))
+                return ("command", "请填写有效的命令或脚本。");
+            if (mode == "cmd" && command.Trim().IndexOfAny(['\r', '\n']) >= 0)
+                return ("command", "CMD 仅执行单行命令，多行请改选 BAT 脚本。");
+            return null;
+        }
+
         internal static bool PlanOnly(FlowNodeType type) => type is FlowNodeType.CondBgiTaskCompleted
             or FlowNodeType.CondCoopLogAfterBulk or FlowNodeType.CondCoopHostFinished or FlowNodeType.CondCoopHostFailed
             or FlowNodeType.ActCoopFinish;
@@ -187,7 +214,9 @@ namespace SoulLink.Models
                 bool needsUser = type != FlowNodeType.TrigManual && type != FlowNodeType.CondTimeRange
                     && type != FlowNodeType.CondCompare && type != FlowNodeType.CondChoice && type != FlowNodeType.ActEndFlow && type != FlowNodeType.ActDelay;
                 var list = ps.ToList();
-                if (needsUser) list.Insert(0,P("user",type == FlowNodeType.ActCoopWaitRoomOffline ? "目标会话" : "目标用户",
+                if (type == FlowNodeType.ActPowerOptions)
+                    list.Insert(0, P("user", "执行身份", "", FlowParamKind.UserPicker, "以所选 Windows 用户的普通权限向本机提交请求。", false));
+                else if (needsUser) list.Insert(0,P("user",type == FlowNodeType.ActCoopWaitRoomOffline ? "目标会话" : "目标用户",
                     "",FlowParamKind.UserPicker,"严格作用于所选账号",false));
                 Map[type] = new FlowNodeDef { Type=type,Kind=kind,Title=title,Desc=desc,Glyph=glyph,Params=list };
             }
@@ -292,6 +321,20 @@ namespace SoulLink.Models
                 P("path","程序或脚本","",FlowParamKind.FilePath,"选择 EXE、BAT、CMD，也可填写 cmd、powershell 或其他解释器的完整路径。"),
                 P("args","启动参数","",required:false),
                 P(WorkingDirectoryKey,"工作目录（可选）","",hint:"留空时使用程序或脚本所在的文件夹。",required:false), LaunchModeOption());
+            // Only hosts enforcing local-only access on both editing paths can expose these actions.
+            if (SoulLink.Services.DesktopCommandScope.Ready)
+            {
+                D(FlowNodeType.ActShell, FlowNodeKind.Action, "Shell", "在目标会话执行 PowerShell、CMD 或 BAT，按退出码判断结果", "\uE756",
+                    P("shellMode", "命令类型", "powershell", FlowParamKind.Select, "", true,
+                        "PowerShell|powershell", "CMD 单行命令|cmd", "BAT 多行脚本|bat", "BAT 文件|file"),
+                    P("command", "命令或脚本", "", hint:"以普通权限执行，退出码 0 表示成功。命令随流程保存，请勿填写密码或令牌。", required:false),
+                    P("path", "BAT 文件", "", FlowParamKind.FilePath, "请选择目标用户可访问的本机 .bat 文件。", false),
+                    P(WorkingDirectoryKey, "工作目录（可选）", "", hint:"留空时使用目标用户目录，BAT 文件使用脚本所在目录。", required:false));
+                D(FlowNodeType.ActPowerOptions, FlowNodeKind.Action, "电源选项", "关闭或重启整台电脑，影响所有登录用户", "\uE7E8",
+                    P("power", "电源操作", "", FlowParamKind.Select,
+                        "执行时立即请求整台电脑关机或重启，所有用户和远程会话都会受影响。请先保存工作。", false,
+                        "请选择操作|", "关机|shutdown", "重启|restart"));
+            }
             D(FlowNodeType.ActKillProcess,FlowNodeKind.Action,"关闭进程","只操作目标账号；不存在目标进程属于幂等成功","\uE711",P("process","进程名","",FlowParamKind.ProcessName),P("force","强制结束","true",FlowParamKind.Bool));
             D(FlowNodeType.ActJoinRoom,FlowNodeKind.Action,"上线房间","调用房间服务；成功以服务端响应为准","\uE8FA",P("code","房间码"));
             D(FlowNodeType.ActCoopWaitRoomJoin,FlowNodeKind.Action,"上线联机狗粮","让所选角色上线候车，以联机大厅回执为准",
@@ -367,5 +410,27 @@ namespace SoulLink.Models
                 .OrderBy(d => d.Kind == FlowNodeKind.Condition ? 0 : 1).ThenBy(d=>(int)d.Type).ToList();
         }
         public static List<FlowNodeDef> All() => Map.Select(kv => new FlowNodeDef{Type=kv.Key,Kind=kv.Value.Kind,Title=kv.Value.Title,Desc=kv.Value.Desc,Glyph=kv.Value.Glyph,Params=kv.Value.Params}).OrderBy(d=>(int)d.Type).ToList();
+    }
+}
+
+namespace SoulLink.Services
+{
+    // Source distributions can omit private integrations. Missing policy hooks
+    // must never turn a local command into a remotely editable action.
+    internal static partial class DesktopCommandScope
+    {
+        internal static bool Ready
+        {
+            get
+            {
+                bool edit = false, delegation = false;
+                CheckEditing(ref edit);
+                CheckDelegation(ref delegation);
+                return edit && delegation;
+            }
+        }
+
+        static partial void CheckEditing(ref bool covered);
+        static partial void CheckDelegation(ref bool covered);
     }
 }

@@ -672,6 +672,7 @@ namespace SoulLink.Views
                         && ShouldShowScheduleParameter(node, p.Key))
                     .OrderBy(p => p.Key == "user" ? 0 : p.Kind == FlowParamKind.BgiQueueMode ? 1 : 2))
                     AddParamEditor(node, p);
+                if (node.Type == FlowNodeType.ActShell) UpdateShellFields(node);
                 if (activeDefinition?.ModuleChoiceLabel is { } label)
                     AddModuleSelector(node, label);
             }
@@ -737,6 +738,14 @@ namespace SoulLink.Views
             FlowNodeType.ActStartOneDragon => key == "name",
             _ => false,
         };
+
+        private void UpdateShellFields(FlowNode node)
+        {
+            bool file = node.Get("shellMode") == "file";
+            foreach (var key in new[] { "command", "path" })
+                if (_fieldTargets.TryGetValue(key, out var field) && FindAncestor<StackPanel>(field) is { } block)
+                    block.Visibility = (key == "path") == file ? Visibility.Visible : Visibility.Collapsed;
+        }
 
         private void AddParamEditor(FlowNode node, FlowParamDef p)
         {
@@ -1286,8 +1295,8 @@ namespace SoulLink.Views
                     {
                         var dlg = new Microsoft.Win32.OpenFileDialog
                         {
-                            Title = "选择程序或脚本",
-                            Filter = "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd",
+                            Title = node.Type == FlowNodeType.ActShell ? "选择 BAT 文件" : "选择程序或脚本",
+                            Filter = node.Type == FlowNodeType.ActShell ? "批处理 (*.bat)|*.bat" : "程序和批处理 (*.exe;*.bat;*.cmd)|*.exe;*.bat;*.cmd",
                             CheckFileExists = true
                         };
                         try
@@ -1303,6 +1312,7 @@ namespace SoulLink.Views
                     };
                     Grid.SetColumn(browse, 1);
                     row.Children.Add(box); row.Children.Add(browse);
+                    if (node.Type == FlowNodeType.ActShell) RegisterField(p.Key, box);
                     block.Children.Add(row);
                     _propUi.Add(box); _propUi.Add(browse);
                     break;
@@ -1418,12 +1428,18 @@ namespace SoulLink.Views
                         if (combo.SelectedItem is ComboBoxItem it)
                         {
                             node.Set(p.Key, it.Tag as string ?? "");
+                            if (node.Type == FlowNodeType.ActShell && p.Key == "shellMode") UpdateShellFields(node);
                             if (node.Type == FlowNodeType.TrigSchedule && p.Key == "recurrence")
                                 OnScheduleRecurrenceChanged(node, combo);
                             MarkDirty();
                             Canvas.Redraw();
                         }
                     };
+                    if (FlowNodeCatalog.IsSystemCommand(node.Type))
+                    {
+                        AutomationProperties.SetLabeledBy(combo, label);
+                        RegisterField(p.Key, combo);
+                    }
                     if (node.Type == FlowNodeType.TrigSchedule || launchMode) RegisterField(p.Key, combo);
                     if (launchMode) System.Windows.Automation.AutomationProperties.SetName(combo, p.Label);
                     block.Children.Add(combo);
@@ -1695,6 +1711,16 @@ namespace SoulLink.Views
                         // ★ 2.17.38：把参数名挂在 Tag 上，图片点选后要回来刷新 X/Y 显示
                         Tag = p.Key
                     };
+                    if (node.Type == FlowNodeType.ActShell && p.Key == "command")
+                    {
+                        tb.Height = 140;
+                        tb.AcceptsReturn = true;
+                        tb.VerticalContentAlignment = VerticalAlignment.Top;
+                        tb.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+                        tb.HorizontalScrollBarVisibility = ScrollBarVisibility.Auto;
+                        tb.Padding = new Thickness(8);
+                        RegisterField(p.Key, tb);
+                    }
                     AutomationProperties.SetLabeledBy(tb, label);
                     tb.TextChanged += (_, __) =>
                     {

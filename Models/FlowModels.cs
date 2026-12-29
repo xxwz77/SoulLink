@@ -414,7 +414,8 @@ namespace SoulLink.Models
         CondBgiTaskCompleted = 52, CondCoopLogAfterBulk = 53, ActCoopWaitRoomJoin = 54, ActCoopFinish = 55,
         ActCoopWaitRoomOffline = 56, CondCoopHostFinished = 57, CondCoopHostFailed = 58,
         ActModuleAction = 59,
-        ActStartRecording = 60, ActStopRecording = 61
+        ActStartRecording = 60, ActStopRecording = 61,
+        ActShell = 62, ActPowerOptions = 63
     }
 
     /// <summary>Editor workflow-tree identity and optional remark; ignored by execution.</summary>

@@ -33,7 +33,8 @@ public partial class FlowEditorWindow
     [
         new("BetterGI 操作", [FlowNodeType.ActStartBgi, FlowNodeType.ActStopBgi, FlowNodeType.ActStartOneDragon, FlowNodeType.ActStartGroups]),
         new("会话和程序", [FlowNodeType.ActSessionLogin, FlowNodeType.ActSessionReconnect, FlowNodeType.ActSessionLogoff,
-            FlowNodeType.ActLaunchProcess, FlowNodeType.ActKillProcess, FlowNodeType.ActCloseGenshin]),
+            FlowNodeType.ActLaunchProcess, FlowNodeType.ActShell, FlowNodeType.ActKillProcess,
+            FlowNodeType.ActCloseGenshin, FlowNodeType.ActPowerOptions]),
         new("键盘和鼠标", [FlowNodeType.ActKeyPress, FlowNodeType.ActMouseClick, FlowNodeType.ActMouseMove, FlowNodeType.ActMouseWheel]),
         new("截图和录像", [FlowNodeType.ActScreenshot, FlowNodeType.ActSendQqScreenshot,
             FlowNodeType.ActSaveRecording, FlowNodeType.ActStartRecording, FlowNodeType.ActStopRecording]),

@@ -21,10 +21,17 @@ internal static class SessionProgramDispatch
     internal static Version? RequestedMinimum => App.Config.Settings.DeliveryMode == AgentDeliveryMode.SystemTask
         ? AgentSync.ScheduledAgentMinimum : null;
 
-    internal static Version? MinimumFor(SessionProgramLaunch.Request request) =>
-        string.Equals(Path.GetFileName(request.Exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase) &&
-        (RequestedMinimum == null || RequestedMinimum < FirstBgiForegroundHelper)
-            ? FirstBgiForegroundHelper : RequestedMinimum;
+    private static readonly Version FirstCommandHelper = new(1, 0, 61);
+    internal const string MissingCommandReceipt = "请求已发送，未收到执行回执。请核实目标会话中的执行结果。";
+
+    internal static Version? MinimumFor(SessionProgramLaunch.Request request)
+    {
+        Version? minimum = RequestedMinimum;
+        Version? feature = request.FlowMode != null ? FirstCommandHelper :
+            string.Equals(Path.GetFileName(request.Exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase)
+                ? FirstBgiForegroundHelper : null;
+        return minimum == null || feature > minimum ? feature : minimum;
+    }
 
     internal static SessionProgramLaunch.Request? Prepare(int sessionId, string expectedOwnerSid, string exe,
         string arguments, string workingDirectory, ProgramLaunchMode mode)
@@ -53,7 +60,8 @@ internal static class SessionProgramDispatch
     internal static async Task<SystemLauncher.Result> RunAsync(SessionProgramLaunch.Request request,
         Func<bool> authorized, CancellationToken ct)
     {
-        string route = request.HiddenBat ? "隐藏 BAT" : "资源管理器";
+        bool command = request.FlowMode != null;
+        string route = command ? "自动化命令" : request.HiddenBat ? "隐藏 BAT" : "资源管理器";
         var elapsed = Stopwatch.StartNew();
         bool isBgi = string.Equals(Path.GetFileName(request.Exe), "BetterGI.exe", StringComparison.OrdinalIgnoreCase);
         SystemLauncher.Result Result(bool ok, string message, int pid = 0, bool? bgiForeground = null) => new()
@@ -85,20 +93,26 @@ internal static class SessionProgramDispatch
             string helperArgs = FormattableString.Invariant($"{SessionProgramLaunch.HelperArgument} {key} {Environment.ProcessId}");
             await Task.Run(() => BgiSessionHelperBootstrap.RegisterDesktopTask(task, helper, helperArgs,
                 binding.SessionId, account, () => registered = true, () => !connect.IsCancellationRequested && CheckSession() == null,
-                "PT2M"), connect.Token).ConfigureAwait(false);
+                command ? "PT0S" : "PT2M"), connect.Token).ConfigureAwait(false);
             if (CheckSession() is { } registrationRejection) return Result(false, registrationRejection);
             if (!registered) return Result(false, "未能登记目标会话的程序启动助手。");
             await pipe.WaitForConnectionAsync(connect.Token).ConfigureAwait(false);
             if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint pid))
                 return Result(false, "无法读取会话启动助手的进程标识。");
-            using var peer = BgiSessionHelperBootstrap.OpenPeer(pid, helper, binding, createdAfter, isWorker: false,
+            using var peer = BgiSessionHelperBootstrap.OpenPeer(pid, helper, binding, createdAfter, isWorker: command,
                 runAsAdmin: false, out rejection);
             if (peer == null) return Result(false, DescribeRejection(rejection));
             if (BgiSessionLaunch.TryExecutable(request.Exe, out _))
                 await App.PrepareRdpForBgiAsync(binding, () => CheckSession() == null, ct).ConfigureAwait(false);
             if (CheckSession() is { } dispatchRejection) return Result(false, dispatchRejection);
             using var receipt = CancellationTokenSource.CreateLinkedTokenSource(ct);
-            receipt.CancelAfter(TimeSpan.FromSeconds(80));
+            if (!command) receipt.CancelAfter(TimeSpan.FromSeconds(80));
+            using var watch = command ? TickHub.RegisterBackground("自动化命令授权", 1, () =>
+            {
+                try { if (CheckSession() == null) return; }
+                catch (Exception) { /* 身份校验不可用时终止本次命令。 */ }
+                try { receipt.Cancel(); } catch (ObjectDisposedException) { }
+            }) : null;
             sent = true;
             await BgiQueuePipe.WriteAsync(pipe, request, receipt.Token).ConfigureAwait(false);
             var reply = await BgiQueuePipe.ReadAsync<SessionProgramLaunch.Reply>(pipe, receipt.Token).ConfigureAwait(false);
@@ -110,6 +124,7 @@ internal static class SessionProgramDispatch
             OperationCanceledException or SecurityException or ArgumentException or InvalidOperationException or
             JsonException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
         {
+            if (command && sent) return Result(false, MissingCommandReceipt);
             return Result(false, sent ? "启动已提交，未收到执行回执。请查看目标桌面。" : DescribeRejection(rejection));
         }
         finally

@@ -58,6 +58,17 @@ internal static class FlowCanvasNodePresentation
 
     internal static NodeText? Describe(FlowNode node, string accountId, PlcNodeState? predicate, GroupEvidence? observed, long now)
     {
+        if (FlowNodeCatalog.IsSystemCommand(node.Type))
+        {
+            string commandMode = node.Type == FlowNodeType.ActPowerOptions
+                ? node.Get("power") switch { "shutdown" => "整机关机", "restart" => "整机重启", _ => "未选择操作" }
+                : node.Get("shellMode", "powershell") switch
+                {
+                    "powershell" => "PowerShell", "cmd" => "CMD", "bat" => "BAT 脚本", "file" => "BAT 文件", _ => "未知类型"
+                };
+            string commandUser = node.Get("user").Trim();
+            return new(node.Title, $"{commandMode}\n{(commandUser.Length == 0 ? "所属会话" : commandUser)}", FlowNodeCatalog.Get(node.Type)?.Desc ?? "当前构建不支持此动作。");
+        }
         if (node.Type == FlowNodeType.ActCoopWaitRoomOffline)
         {
             string user = node.Get("user").Trim();

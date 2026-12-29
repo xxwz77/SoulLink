@@ -74,6 +74,8 @@ namespace SoulLink.Services
                     r.Issues.Add(new Issue { Node=n,Message="条件「"+n.Title+"」后面还没有连接动作" });
                 var def = FlowNodeCatalog.Get(n.Type);
                 if (def == null) { Error(n,"未知模块："+n.Type); continue; }
+                if (FlowNodeCatalog.IsSystemCommand(n.Type) && FlowNodeCatalog.CommandIssue(n) is { } commandIssue)
+                    Field(n, commandIssue.Key, "「" + n.Title + "」" + commandIssue.Message);
                 if (n.ModuleAction is { } binding && (n.Kind != FlowNodeKind.Action ||
                     !FlowNodeCatalog.ValidModuleActionId(binding.ModuleId) ||
                     !FlowNodeCatalog.ValidModuleActionId(binding.ActionId)))

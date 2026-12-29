@@ -836,6 +836,8 @@ namespace SoulLink.Services
             bool Allowed() => !ct.IsCancellationRequested && cfg.Automations.Contains(flow) && flow.Nodes.Contains(n)
                 && (manual || flow.Enabled && !flow.Paused);
             if (!Allowed()) return new FlowActionResult { Ok = false, Message = "流程已停用或更改，动作已取消。" };
+            if (FlowNodeCatalog.IsSystemCommand(n.Type) && (!bringToForeground || App.IsCoopClient))
+                return new FlowActionResult { Message = "请从电脑端或本机自动化调度执行 Shell 和电源选项。" };
             if (n.Type == FlowNodeType.ActModuleAction)
             {
                 if (!bringToForeground)
@@ -861,7 +863,7 @@ namespace SoulLink.Services
             if (CoopMainOnlineRuntime.IsGenerated(flow) && CoopMainOnlinePlan.IsTask(n))
                 return await CoopMainOnlineRuntime.RunTaskAsync(flow, n, sid, cfg, Allowed, scheduled).ConfigureAwait(false);
             Func<bool> authorize = Allowed;
-            if (FlowNodeCatalog.IsRecording(n.Type) ||
+            if (FlowNodeCatalog.IsRecording(n.Type) || FlowNodeCatalog.IsSystemCommand(n.Type) ||
                 n.Type is FlowNodeType.ActCoopWaitRoomOffline or FlowNodeType.ActSessionLogin or FlowNodeType.ActSessionLogoff or FlowNodeType.ActSessionReconnect
                 or FlowNodeType.ActStartBgi or FlowNodeType.ActStopBgi or FlowNodeType.ActStartOneDragon or FlowNodeType.ActStartGroups
                 or FlowNodeType.ActCloseGenshin or FlowNodeType.ActLaunchProcess or FlowNodeType.ActKillProcess)
@@ -1105,6 +1107,28 @@ namespace SoulLink.Services
                         if (string.IsNullOrWhiteSpace(display)) display = userName;
                         var r = await LobbyApi.JoinAsync(code, display, "").ConfigureAwait(false);
                         return (r.Ok, r.Message + (r.Room != null ? "（" + r.Room.Title + "）" : ""));
+                    }
+                    case FlowNodeType.ActShell:
+                    case FlowNodeType.ActPowerOptions:
+                    {
+                        if (FlowNodeCatalog.CommandIssue(a) is { } issue) return (false, issue.Message);
+                        if (BindLocalSession(accountId, sessionId, cfg, MayLaunch, out string ownerSid) is not { } ownsSession ||
+                            SessionExplorer.InspectLoggedOn(sessionId) is not { } session || session.OwnerSid != ownerSid)
+                            return (false, "无法核实本机的目标 Windows 用户和会话。");
+                        var type = a.Type;
+                        bool power = type == FlowNodeType.ActPowerOptions;
+                        string Mode() => power ? a.Get("power") : a.Get("shellMode", "powershell");
+                        string mode = Mode();
+                        string Content() => power ? "" : a.Get(mode == "file" ? "path" : "command");
+                        string DirectoryValue() => power ? "" : a.Get(FlowNodeCatalog.WorkingDirectoryKey);
+                        string content = Content(), directory = DirectoryValue();
+                        bool Authorized() => ReferenceEquals(App.Config, cfg) && a.Type == type && Mode() == mode &&
+                            Content() == content && DirectoryValue() == directory && ownsSession();
+                        if (!Authorized() || FlowNodeCatalog.CommandIssue(a) != null)
+                            return (false, "动作或登录会话已变化。");
+                        var request = new SessionProgramLaunch.Request(session, "", content, directory, false, FlowMode: mode);
+                        var result = await SessionProgramDispatch.RunAsync(request, Authorized, ct).ConfigureAwait(false);
+                        return new ActionOutcome(result.Ok, result.Message, result.Message == SessionProgramDispatch.MissingCommandReceipt);
                     }
                     case FlowNodeType.ActLaunchProcess:
                     {

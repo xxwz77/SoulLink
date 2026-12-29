@@ -6,6 +6,7 @@ public static class FlowEditorCheck
  {
   _=new Application();Application.Current.Resources.MergedDictionaries.Add(new ResourceDictionary{Source=new Uri("pack://application:,,,/SoulLink;component/Theme/Styles.xaml",UriKind.Absolute)});
   var cfg=new AppConfig();var account=new Account{Id="a",UserName="tester"};cfg.Accounts.Add(account);
+  if (args is ["system-commands"]) return CheckSystemCommands(cfg, account);
   if (args is ["notifications"]) return CheckNotifications(cfg, account);
   if (args is ["launch-modes"]) return CheckLaunchModes(cfg, account);
   var loop=new AutomationFlow{AccountId="a"};var c1=new FlowNode{Id="c1",Kind=FlowNodeKind.Condition,Type=FlowNodeType.CondTimeRange};loop.Nodes.Add(c1);
@@ -46,6 +47,113 @@ public static class FlowEditorCheck
   }
   catch(Exception ex){Console.WriteLine("FAIL "+ex);fails++;}
   Console.WriteLine(fails==0?"ALL PASSED":"FAILURES="+fails);return fails;
+ }
+
+ private static int CheckSystemCommands(AppConfig config, Account account)
+ {
+     var flow = new AutomationFlow { AccountId = account.Id };
+     var trigger = new FlowNode { Type = FlowNodeType.TrigManual, Kind = FlowNodeKind.Condition };
+     var shell = new FlowNode { Type = FlowNodeType.ActShell, Kind = FlowNodeKind.Action };
+     var power = new FlowNode { Type = FlowNodeType.ActPowerOptions, Kind = FlowNodeKind.Action };
+     flow.Nodes.AddRange([trigger, shell, power]);
+     flow.Edges.AddRange([new() { From = trigger.Id, To = shell.Id }, new() { From = shell.Id, To = power.Id }]);
+     if (FlowNodeCatalog.Get(shell.Type) == null)
+     {
+         Check(FlowNodeCatalog.Get(power.Type) == null && SoulLink.Services.FlowValidator.Validate(flow).HasError,
+             "缺少桌面专属动作权限检查时不能启用命令或电源节点");
+         return fails;
+     }
+     var editor = new FlowEditorWindow(flow, account, config);
+     try
+     {
+         T Field<T>(string name) => (T)typeof(FlowEditorWindow).GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(editor)!;
+         var draft = Field<AutomationFlow>("_flow");
+         var canvas = Field<SoulLink.Controls.FlowCanvas>("Canvas");
+         var panel = Field<StackPanel>("PropPanel");
+         T Control<T>(string key) where T : FrameworkElement => Descendants(panel).OfType<T>().Single(x => Equals(x.Tag, key));
+         var blank = SoulLink.Services.FlowValidator.Validate(draft);
+         Check(blank.Issues.Any(i => i.IsError && i.ParamKey == "power") && blank.Issues.Any(i => i.IsError && i.ParamKey == "command"),
+             "空脚本和未选电源操作无法运行");
+         canvas.Select(draft.FindNode(shell.Id)!);
+         var mode = Control<ComboBox>("shellMode");
+         var text = Control<TextBox>("command");
+         var path = Control<TextBox>("path");
+         Check(mode.Items.OfType<ComboBoxItem>().Select(x => x.Tag).SequenceEqual(["powershell","cmd","bat","file"]) &&
+             mode.SelectedIndex == 0 && text.AcceptsReturn && text.IsTabStop && mode.IsTabStop, "四种 Shell 模式和可键盘编辑的多行输入框");
+         mode.SelectedIndex = 3;
+         Check(((StackPanel)text.Parent).Visibility == Visibility.Collapsed &&
+             ((StackPanel)((Grid)path.Parent).Parent).Visibility == Visibility.Visible, "选择 BAT 文件显示路径输入框");
+         mode.SelectedIndex = 1;
+         text.Text = "echo first\r\nexit /b 0";
+         Check(SoulLink.Services.FlowValidator.Validate(draft).Issues.Any(i => i.IsError && i.ParamKey == "command"), "多行 CMD 提示改选 BAT");
+         mode.SelectedIndex = 2;
+         canvas.Select(draft.FindNode(power.Id)!);
+         var option = Control<ComboBox>("power");
+         Check(option.SelectedIndex == 0 && option.IsTabStop && Descendants(panel).OfType<TextBlock>().Any(x => x.Text.Contains("整台电脑")),
+             "电源默认未选择且标明整机影响范围");
+         option.SelectedIndex = 1;
+         Check(draft.FindNode(power.Id)!.Get("power") == "shutdown", "关机配置");
+         option.SelectedIndex = 2;
+         var saved = System.Text.Json.JsonSerializer.Deserialize<AutomationFlow>(System.Text.Json.JsonSerializer.Serialize(draft))!;
+         Check(!SoulLink.Services.FlowValidator.Validate(saved).HasError && saved.FindNode(shell.Id)!.Get("command") == text.Text &&
+             saved.FindNode(power.Id)!.Get("power") == "restart" && power.Get("power") == "", "草稿独立，多行脚本与重启选项可保存重读");
+         saved.FindNode(shell.Id)!.Set("shellMode", "shutdown");
+         saved.FindNode(power.Id)!.Set("power", "unknown");
+         Check(SoulLink.Services.FlowValidator.Validate(saved).Issues.Count(i => i.IsError) == 2, "拒绝跨类型及未知选项");
+         var guard = typeof(FlowNodeCatalog).GetMethod("DesktopOnly", BindingFlags.Static | BindingFlags.NonPublic)!;
+         Check(new[]{shell.Type,power.Type}.All(kind => (bool)guard.Invoke(null,[kind])!),
+             "系统命令仅供桌面端使用");
+     }
+     finally
+     {
+         typeof(FlowEditorWindow).GetField("_closeWithoutPrompt", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(editor, true);
+         editor.Close();
+     }
+
+     const BindingFlags flags = BindingFlags.Static | BindingFlags.NonPublic;
+     var helper = typeof(FlowNode).Assembly.GetType("SoulLink.Relay.SessionProgramLaunch")!;
+     var execute = helper.GetMethod("ExecuteFlowCommand", flags)!;
+     var launch = helper.GetMethod("RunCommandProcess", flags)!.CreateDelegate<Func<System.Diagnostics.ProcessStartInfo, CancellationToken, int>>();
+     var temp = System.IO.Directory.CreateTempSubdirectory("sl-flow-check-");
+     try
+     {
+         (bool Ok, string Message) Run(string mode, string content, Func<bool>? authorize = null, CancellationToken ct = default)
+         {
+             bool power = mode is "shutdown" or "restart";
+             int Dispatch(System.Diagnostics.ProcessStartInfo start, CancellationToken token)
+             {
+                 if (power)
+                 {
+                     Check(start.FileName == System.IO.Path.Combine(Environment.SystemDirectory, "shutdown.exe") &&
+                         start.Arguments == (mode == "shutdown" ? "/s /t 0" : "/r /t 0"), $"仅模拟 {mode}，无强制关闭参数");
+                     return 0;
+                 }
+                 if (start.FileName != System.IO.Path.Combine(Environment.SystemDirectory, "cmd.exe") &&
+                     start.FileName != System.IO.Path.Combine(Environment.SystemDirectory, @"WindowsPowerShell\v1.0\powershell.exe"))
+                     throw new Exception("拒绝启动非测试解释器");
+                 return launch(start, token);
+             }
+             var result = execute.Invoke(null, [mode, content, power ? "" : temp.FullName, authorize ?? (() => true), ct,
+                 (Func<System.Diagnostics.ProcessStartInfo, CancellationToken, int>)Dispatch])!;
+             return ((bool)result.GetType().GetProperty("Ok")!.GetValue(result)!, (string)result.GetType().GetProperty("Message")!.GetValue(result)!);
+         }
+         Check(Run("shutdown", "").Ok && Run("restart", "").Ok && !Run("shutdown", "extra").Ok, "两项电源操作模拟回执及额外参数拒绝");
+         Check(Run("powershell", "$x = '中文'\nif ($x -ne '中文') { exit 2 }\nexit 0").Ok, "PowerShell 多行与中文");
+         var failure = Run("powershell", "$test = 'sentinel'\nexit 23");
+         Check(!failure.Ok && failure.Message.Contains("23") && !failure.Message.Contains("sentinel"), "PowerShell 非零退出码及命令脱敏");
+         Check(Run("cmd", "echo ok > \"cmd file.txt\"").Ok && System.IO.File.Exists(System.IO.Path.Combine(temp.FullName, "cmd file.txt")),
+             "CMD 单行引号与工作目录");
+         Check(Run("bat", "@echo off\nset x=中文\nif not \"%x%\"==\"中文\" exit /b 11\necho %x%>out.txt\nexit /b 0").Ok &&
+             System.IO.File.ReadAllText(System.IO.Path.Combine(temp.FullName, "out.txt")).Trim() == "中文", "BAT 多行与中文");
+         string bat = System.IO.Path.Combine(temp.FullName, "file & %temp%.bat");
+         System.IO.File.WriteAllText(bat, "@exit /b 37\r\n");
+         var file = Run("file", bat);
+         Check(!file.Ok && file.Message.Contains("37"), "BAT 文件路径中特殊字符与退出码");
+         Check(!Run("file", bat + ".missing").Ok && !Run("cmd", "exit 0", () => false).Ok &&
+             !Run("bat", "exit /b 0", ct: new CancellationToken(true)).Ok, "无效文件、撤权和预取消均拒绝执行");
+     }
+     finally { temp.Delete(recursive: true); }
+     return fails;
  }
 
  private static int CheckLaunchModes(AppConfig config, Account account)
