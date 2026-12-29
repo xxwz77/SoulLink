@@ -31,6 +31,12 @@ namespace SoulLink.Services
         private const uint RID_INPUT = 0x10000003;
         private const int RIM_TYPEMOUSE = 0;
         private const ushort MOUSE_MOVE_ABSOLUTE = 0x0001;
+        private const ushort MOUSE_VIRTUAL_DESKTOP = 0x0002;
+        private const ushort MOUSE_ATTRIBUTES_CHANGED = 0x0004;
+        private const int SM_CXSCREEN = 0, SM_CYSCREEN = 1, SM_CXVIRTUALSCREEN = 78, SM_CYVIRTUALSCREEN = 79;
+
+        [DllImport("user32.dll")]
+        private static extern int GetSystemMetrics(int index);
         private static readonly object RegistrationSync = new();
         private static RawMouseInput? _movement;
         private static HwndSource? _receiver;
@@ -82,9 +88,16 @@ namespace SoulLink.Services
         private static readonly uint RawInputSize = (uint)Marshal.SizeOf<RAWINPUT>();
         private static readonly uint RawInputHeaderSize = (uint)Marshal.SizeOf<RAWINPUTHEADER>();
         public Action<int, int>? Moved { get; set; }
+        internal Action<int, int>? AbsoluteMoved { get; set; }
         public Action<string>? Diagnostic { get; set; }
         internal Func<string, bool>? SidePressed { get; set; }
         public bool IsActive { get; private set; }
+
+        // Only the Windows RDP viewport opts into absolute pointing devices.
+        internal bool WindowsRdpMotion { get; set; }
+        internal long AbsolutePackets { get; private set; }
+        internal long RelativePackets { get; private set; }
+        private (IntPtr Device, bool Virtual, int Width, int Height, int X, int Y)? _lastAbsolute;
 
         private RawMouseInput() { }
 
@@ -116,7 +129,12 @@ namespace SoulLink.Services
                     }
                     _receiver = source;
                 }
-                if (Moved != null) _movement = this;
+                if (Moved != null)
+                {
+                    _lastAbsolute = null;
+                    AbsolutePackets = RelativePackets = 0;
+                    _movement = this;
+                }
                 Listeners.Add(this);
                 IsActive = true;
                 return true;
@@ -139,6 +157,15 @@ namespace SoulLink.Services
                 // A recorder may finish inside WM_INPUT. Destroy its message window after dispatch.
                 if (source != null) source.Dispatcher.BeginInvoke(new Action(source.Dispose));
             }
+        }
+
+        // Raw Input has one mouse receiver per process. An existing side-button
+        // listener alone does not prove that the ActiveX focus transition kept it.
+        internal bool RefreshMotionReceiver()
+        {
+            lock (RegistrationSync)
+                return IsActive && WindowsRdpMotion && ReferenceEquals(this, _movement) &&
+                    _receiver is { IsDisposed: false } source && RegisterMouse(RIDEV_INPUTSINK, source.Handle);
         }
 
         private static bool RegisterMouse(uint flags, IntPtr target)
@@ -176,8 +203,42 @@ namespace SoulLink.Services
                 if ((buttons & 0x0040) != 0) DispatchSide("X1"); // RI_MOUSE_BUTTON_4_DOWN
                 if ((buttons & 0x0100) != 0) DispatchSide("X2"); // RI_MOUSE_BUTTON_5_DOWN
             }
-            if ((motionFlags & MOUSE_MOVE_ABSOLUTE) == 0 && (dx != 0 || dy != 0))
-                _movement?.Moved?.Invoke(dx, dy);
+            _movement?.DispatchMotion(device, motionFlags, dx, dy);
+        }
+
+        private void DispatchMotion(IntPtr device, ushort flags, int x, int y)
+        {
+            if ((flags & MOUSE_MOVE_ABSOLUTE) == 0)
+            {
+                // Button-only packets may have zero coordinates between absolute samples.
+                if (x == 0 && y == 0) return;
+                _lastAbsolute = null;
+                RelativePackets++;
+                Moved?.Invoke(x, y);
+                return;
+            }
+            if (!WindowsRdpMotion) return;
+            AbsolutePackets++;
+            if ((uint)x > ushort.MaxValue || (uint)y > ushort.MaxValue)
+            {
+                _lastAbsolute = null;
+                return;
+            }
+
+            // RAWMOUSE absolute coordinates span 0..65535. Difference the mapped
+            // endpoints, not rounded deltas, so small movements accumulate correctly.
+            bool desktop = (flags & MOUSE_VIRTUAL_DESKTOP) != 0;
+            int width = GetSystemMetrics(desktop ? SM_CXVIRTUALSCREEN : SM_CXSCREEN);
+            int height = GetSystemMetrics(desktop ? SM_CYVIRTUALSCREEN : SM_CYSCREEN);
+            int px = Pixel(x, width), py = Pixel(y, height);
+            var previous = _lastAbsolute;
+            _lastAbsolute = (device, desktop, width, height, px, py);
+            if (previous is not { } last || last.Device != device || last.Virtual != desktop ||
+                last.Width != width || last.Height != height || (flags & MOUSE_ATTRIBUTES_CHANGED) != 0) return;
+            if (px != last.X || py != last.Y) (AbsoluteMoved ?? Moved)?.Invoke(px - last.X, py - last.Y);
+
+            static int Pixel(int value, int size) =>
+                (int)(((long)value * (size - 1) + ushort.MaxValue / 2) / ushort.MaxValue);
         }
 
         private static void DispatchSide(string button)

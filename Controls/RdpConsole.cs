@@ -603,6 +603,9 @@ namespace SoulLink.Controls
         /// <summary>锁定期间补焦点的重试次数（避免无限制调用 Focus）。</summary>
         private int _keyboardFocusRetry = 20;
         private RawMouseInput? _rawInput;
+        private WindowsRdpLookMotion? _softwareMotion;
+        private int _softwareBatches;
+        private long _injectedMotionUntil;
         private SessionInput? _captureInput;
         private int _captureConnectionGeneration;
         private LookInputQueue? _lookQueue;
@@ -693,6 +696,7 @@ namespace SoulLink.Controls
             }
             Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
             _lastInputAt = DateTime.UtcNow;
+            state.Software?.Raw(Environment.TickCount64);
             _lookQueue?.EnqueueMove(dx, dy);
         }
 
@@ -1478,7 +1482,7 @@ namespace SoulLink.Controls
         // checks this short-lived grant, the current HWND and generation counters.
         private sealed record HookState(HotkeyWindows Windows, int Generation, int Context, int Capture,
             bool Looking, bool NativeRelative, bool RelayReady, bool WatchPointer, bool FreeRdp,
-            HotkeySpec? Toggle);
+            HotkeySpec? Toggle, WindowsRdpLookMotion? Software);
         private readonly InputSnapshot<HookState> _hookState = new();
         private IDisposable? _hookPulse;
         private string? _parsedToggle;
@@ -1508,9 +1512,10 @@ namespace SoulLink.Controls
             if (state == null || !ReferenceEquals(state.Windows, windows) || state.Generation != ConnectionGeneration ||
                 state.Context != HotkeyContext || state.Capture != FreeLookCaptureId || state.Looking != _captured ||
                 state.NativeRelative != _nativeRelativeMouse || state.RelayReady != relay ||
-                state.WatchPointer != watch || state.FreeRdp != UsesFreeRdp || state.Toggle != _hookToggle)
+                state.WatchPointer != watch || state.FreeRdp != UsesFreeRdp || state.Toggle != _hookToggle ||
+                state.Software != _softwareMotion)
                 state = new(windows, ConnectionGeneration, HotkeyContext, FreeLookCaptureId, _captured,
-                    _nativeRelativeMouse, relay, watch, UsesFreeRdp, _hookToggle);
+                    _nativeRelativeMouse, relay, watch, UsesFreeRdp, _hookToggle, _softwareMotion);
             _hookState.Publish(state);
         }
 
@@ -1541,6 +1546,13 @@ namespace SoulLink.Controls
             {
                 string? failure = Volatile.Read(ref _hotkeyWindows) is { } windows
                     ? windows.WindowsInputLoss() : "远程画面句柄丢失";
+                if (failure == null && !_nativeRelativeMouse)
+                {
+                    if (_lookQueue == null || _lookQueue.Completion.IsCompleted)
+                        failure = "相对位移发送队列已停止";
+                    else if (_lookQueue.ConsecutiveMoveFailures >= 3)
+                        failure = "相对位移连续发送失败";
+                }
                 if (failure == null && !_nativeRelativeMouse &&
                     (_clipOwner is not { } owner || !CursorClip.Clip.StillOwns(owner)))
                     failure = "系统光标限制已改变";
@@ -1805,7 +1817,15 @@ namespace SoulLink.Controls
                     if (_rawInput != null)
                     {
                         _rawInput.Diagnostic = Debug;
+                        _rawInput.WindowsRdpMotion = !UsesFreeRdp;
                         _rawInput.Moved = OnRawDelta;
+                        _rawInput.AbsoluteMoved = (dx, dy) =>
+                        {
+                            // A remote mouse can deliver the same move through both the
+                            // injected hook and WM_INPUT. ActiveX already owns its cursor.
+                            if (Environment.TickCount64 >= Volatile.Read(ref _injectedMotionUntil))
+                                OnRawDelta(dx, dy);
+                        };
                         if (_rawInput.Start())
                             _lookQueue = new LookInputQueue(() => input, () => LookSensitivity, Debug, _previousLookCapture);
                     }
@@ -1823,6 +1843,10 @@ namespace SoulLink.Controls
             Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
             _lastInputAt = DateTime.UtcNow;
             _captureInput = input;
+            _softwareBatches = 0;
+            Volatile.Write(ref _injectedMotionUntil, 0);
+            _softwareMotion = !UsesFreeRdp && !_nativeRelativeMouse && input.Relay.SoftwareLookSupported
+                ? new WindowsRdpLookMotion() : null;
             _captureConnectionGeneration = ConnectionGeneration;
             _captured = true;
             InputMode = ConsoleInputMode.FreeLook;
@@ -1853,7 +1877,14 @@ namespace SoulLink.Controls
             Dispatcher.InvokeAsync(() =>
             {
                 if (_captured && request == FreeLookCaptureId && !_captureReleasePending &&
-                    Volatile.Read(ref _releasePosted) == null && HasFreeLookForeground) GiveKeyboardFocus();
+                    Volatile.Read(ref _releasePosted) == null && HasFreeLookForeground)
+                {
+                    GiveKeyboardFocus();
+                    // Focus can move the process-wide mouse registration to the ActiveX control.
+                    if (_captured && request == FreeLookCaptureId && !_captureReleasePending &&
+                        _rawInput is { WindowsRdpMotion: true } raw && !raw.RefreshMotionReceiver())
+                        DeferCaptureRelease("无法恢复 Windows RDP 的鼠标位移接收");
+                }
             },
                 System.Windows.Threading.DispatcherPriority.Input);
 
@@ -2024,6 +2055,15 @@ namespace SoulLink.Controls
         {
             var rawInput = _rawInput;
             _rawInput = null;
+            if (rawInput is { WindowsRdpMotion: true } && _lookQueue is { } queue)
+            {
+                var stats = queue.Statistics;
+                ApplicationLog.Write("rdp-debug", $"Windows RDP 自由视角 · 会话 {CurrentSessionId} · " +
+                    $"相对输入 {rawInput.RelativePackets} 绝对输入 {rawInput.AbsolutePackets} " +
+                    $"模拟移动批次 {_softwareBatches} 代理支持 {_softwareMotion != null} " +
+                    $"已写入位移 {stats.moves} 连续失败 {queue.ConsecutiveMoveFailures} 排队 {stats.queued}");
+            }
+            _softwareMotion = null;
             try { rawInput?.Dispose(); } catch { }
         }
 
@@ -2139,11 +2179,21 @@ namespace SoulLink.Controls
             if (ev.IsInjected)
             {
                 if (_injectedButtons.Count != 0) return true;
+                // Leave the software cursor, its buttons and wheel on the original
+                // ActiveX route. Only supplement movement while the game hides its cursor.
+                if (ev.IsMove)
+                {
+                    long now = Environment.TickCount64;
+                    Volatile.Write(ref _injectedMotionUntil, now + WindowsRdpLookMotion.RawPriorityMs);
+                    if (state.Software is { } motion && motion.Move(ev.X, ev.Y, now))
+                        _ = FlushSoftwareMotionAsync(state, motion);
+                }
                 Interlocked.Exchange(ref _movementWithoutRawInputSince, 0);
                 return false;
             }
             if (ev.IsMove)
             {
+                Volatile.Write(ref _injectedMotionUntil, 0);
                 // WM_INPUT delivers movement separately and clears this timestamp.
                 long now = Environment.TickCount64;
                 long since = Volatile.Read(ref _movementWithoutRawInputSince);
@@ -2186,6 +2236,25 @@ namespace SoulLink.Controls
                 else _lookQueue.EnqueueWheel(delta);
             }));
             return true;
+        }
+
+        private async Task FlushSoftwareMotionAsync(HookState state, WindowsRdpLookMotion motion)
+        {
+            // Let a matching raw packet win before sending any supplemental movement.
+            await Task.Delay(WindowsRdpLookMotion.BatchMs).ConfigureAwait(false);
+            if (Dispatcher.HasShutdownStarted) return;
+            _ = Dispatcher.BeginInvoke(DispatcherPriority.Input, new Action(() =>
+            {
+                var (dx, dy) = motion.Take(Environment.TickCount64);
+                if ((dx == 0 && dy == 0) || !ReferenceEquals(_hookState.Read(), state) ||
+                    !CurrentGrant(state) || !OwnsForegroundFreeLook || _captureReleasePending ||
+                    Volatile.Read(ref _releasePosted) != null || state.Windows.WindowsInputLoss() != null ||
+                    !ReferenceEquals(Input, _captureInput) || !IsRelativeInputReady || _lookQueue == null ||
+                    !_hookState.Touch(state)) return;
+                _lastInputAt = DateTime.UtcNow;
+                _softwareBatches++;
+                _lookQueue.EnqueueSoftwareMove(dx, dy);
+            }));
         }
 
         // Only pair the two reports of a side-button press. Two presses from the same

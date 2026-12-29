@@ -17,13 +17,16 @@ namespace SoulLink.Services
         private readonly Queue<Command> _commands = new();
         private readonly HashSet<string> _queuedDowns = new(StringComparer.OrdinalIgnoreCase);
         private long _dx, _dy;
+        private bool _software;
         private int _queuedButtons;
         private bool _disposed;
         private long _buttonsSent, _movesSent;
+        private int _moveFailures;
+        internal int ConsecutiveMoveFailures => Volatile.Read(ref _moveFailures);
 
         private const int MaxQueuedButtons = 64;
         private readonly record struct Command(long Dx, long Dy, string? Button = null, bool Down = false, int Wheel = 0,
-            Relay.LookPointerTarget? LookTarget = null);
+            Relay.LookPointerTarget? LookTarget = null, bool Software = false);
 
         public LookInputQueue(Func<SessionInput> input, Func<double> sensitivity, Action<string>? diagnostic = null,
             Task? previousCapture = null)
@@ -36,11 +39,21 @@ namespace SoulLink.Services
 
         public Task Completion { get; }
 
-        public void EnqueueMove(int dx, int dy)
+        public void EnqueueMove(int dx, int dy) => Move(dx, dy, false);
+        internal void EnqueueSoftwareMove(int dx, int dy) => Move(dx, dy, true);
+
+        private void Move(int dx, int dy, bool software)
         {
             lock (_sync)
             {
                 if (_disposed) return;
+                if (_software != software && (_dx != 0 || _dy != 0))
+                {
+                    // A real raw sample supersedes a still-pending software copy.
+                    if (software) return;
+                    _dx = _dy = 0;
+                }
+                _software = software;
                 _dx += dx;
                 _dy += dy;
                 Wake();
@@ -81,7 +94,7 @@ namespace SoulLink.Services
 
         private Command TakeMove()
         {
-            var move = new Command(_dx, _dy);
+            var move = new Command(_dx, _dy, Software: _software);
             _dx = _dy = 0;
             return move;
         }
@@ -107,6 +120,7 @@ namespace SoulLink.Services
             var heldButtons = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             var token = _cts.Token;
             double remainderX = 0, remainderY = 0;
+            bool lastSoftware = false;
             try
             {
                 // 快速重新进入时，先等上次捕获释放按住的按钮。
@@ -141,6 +155,8 @@ namespace SoulLink.Services
                         }
                         else
                         {
+                            if (lastSoftware != command.Software) remainderX = remainderY = 0;
+                            lastSoftware = command.Software;
                             double sensitivity = _sensitivity();
                             double x = command.Dx * sensitivity + remainderX;
                             double y = command.Dy * sensitivity + remainderY;
@@ -148,9 +164,17 @@ namespace SoulLink.Services
                             int dy = (int)Math.Round(y);
                             remainderX = x - dx;
                             remainderY = y - dy;
-                            if ((dx != 0 || dy != 0) &&
-                                await input.LookRawNoReplyAsync(dx, dy, token).ConfigureAwait(false))
+                            if (dx == 0 && dy == 0) continue;
+                            bool sent = command.Software
+                                ? input.Relay.SoftwareLookSupported && await input.Relay.SendAsyncNoReply(
+                                    new { Cmd = "lookrel", Dx = dx, Dy = dy }, cancellationToken: token).ConfigureAwait(false)
+                                : await input.LookRawNoReplyAsync(dx, dy, token).ConfigureAwait(false);
+                            if (sent)
+                            {
+                                Volatile.Write(ref _moveFailures, 0);
                                 Interlocked.Increment(ref _movesSent);
+                            }
+                            else if (!token.IsCancellationRequested) Interlocked.Increment(ref _moveFailures);
                         }
                     }
                 }

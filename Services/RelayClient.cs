@@ -91,6 +91,7 @@ namespace SoulLink.Services
         private long _agentSessionLogon;
         internal long AgentSessionLogon => _agentSessionLogon;
         private bool _brokerProgramSupported;
+        internal bool SoftwareLookSupported { get; private set; }
         internal bool BgiSessionLaunchSupported { get; private set; }
         internal bool BgiSessionRunAsAdminSupported { get; private set; }
         internal bool RemoteMaskSupported { get; private set; }
@@ -648,6 +649,7 @@ namespace SoulLink.Services
                 ScreenWidth = pong.ScreenWidth;
                 ScreenHeight = pong.ScreenHeight;
                 _brokerProgramSupported = BrokerBacked && brokerProgramRegistered && pong.ProgramLaunch;
+                SoftwareLookSupported = pong.SoftwareLookSupported;
                 BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
                 RemoteMaskSupported = pong.RemoteMaskSupported && deploymentNonce is { Length: 32 };
@@ -701,6 +703,7 @@ namespace SoulLink.Services
                 AgentInfo = pong.Info;
                 ScreenWidth = pong.ScreenWidth;
                 ScreenHeight = pong.ScreenHeight;
+                SoftwareLookSupported = pong.SoftwareLookSupported;
                 BgiSessionLaunchSupported = pong.BgiSessionLaunchSupported;
                 BgiSessionRunAsAdminSupported = pong.BgiSessionRunAsAdminSupported;
                 AcceptRecordingCapabilities(pong);
@@ -965,6 +968,7 @@ namespace SoulLink.Services
             public int SessionId { get; set; }
             public bool Elevated { get; set; }
             public bool DesktopOk { get; set; }
+            public bool SoftwareLookSupported { get; set; }
             public string Nonce { get; set; } = "";
             public string? AppVersion { get; set; }
             public bool StillCapture { get; set; }

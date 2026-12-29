@@ -817,6 +817,7 @@ namespace SoulLink.Relay
             public int SessionId { get; set; }
             public bool Elevated { get; set; }
             public bool DesktopOk { get; set; }
+            public bool SoftwareLookSupported { get; set; }
             public string Nonce { get; set; } = "";
             [System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
             public string? AppVersion { get; set; }
@@ -1377,6 +1378,10 @@ namespace SoulLink.Relay
 
         // ── 指令实现 ─────────────────────────────────────────────────────────
 
+        // Only a confirmed hidden pointer needs a supplemental game delta.
+        // Visible, suppressed and unreadable pointers stay on Windows RDP's native path.
+        internal static bool NeedsSoftwareLook(bool known, int flags) => known && flags == 0;
+
         private static bool AlignLookPointer(Request req)
         {
             if (req.WebInput || req.LookTarget is not { } target) return true;
@@ -1415,6 +1420,7 @@ namespace SoulLink.Relay
                         DesktopOk = AgentSecurity.Validate(Process.GetCurrentProcess().SessionId, _deploymentNonce) == null,
                         Nonce = _deploymentNonce ?? "",
                         AppVersion = typeof(RelayAgent).Assembly.GetName().Version?.ToString(3),
+                        SoftwareLookSupported = true,
                         StillCapture = true,
                         RecordingJobs = true,
                         ProgramLaunch = Environment.IsPrivilegedProcess && !string.IsNullOrEmpty(_deploymentNonce),
@@ -1466,6 +1472,15 @@ namespace SoulLink.Relay
                     }
 
                 // 相对位移：转游戏视角（游戏读 Raw Input，只有这个有用）
+                case "lookrel":
+                    {
+                        if (req.WebInput || !req.NoReply) return Fail("仅支持本机会话的单向视角输入");
+                        var cursor = new BitBltCapture.CURSORINFO { cbSize = Marshal.SizeOf<BitBltCapture.CURSORINFO>() };
+                        if (!NeedsSoftwareLook(BitBltCapture.GetCursorInfo(ref cursor), cursor.flags))
+                            return RelativeMoveSent;
+                        goto case "moverel";
+                    }
+
                 case "moverel":
                     {
                         // ★ 原注释「大位移一次性给会被系统截断」经查证**不成立**：

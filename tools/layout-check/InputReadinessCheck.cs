@@ -11,14 +11,17 @@ static void Check(bool condition, string name)
 {
     if (!condition) throw new Exception(name);
 }
-const int session = 7114;
+// Both pipe endpoints run in this process. Use its actual login for the
+// handshake; the mismatched reply below still tests rejection independently.
+int session = Process.GetCurrentProcess().SessionId;
 using var lifetime = new CancellationTokenSource(TimeSpan.FromSeconds(12));
 var ct = lifetime.Token;
 var commands = new ConcurrentQueue<string>();
+var moves = new ConcurrentQueue<(int X, int Y)>();
 var programs = new ConcurrentQueue<string>();
 var claimedSession = session;
 string startCode = "UNCONFIRMED";
-using var relay = new RelayClient("synthetic", session);
+using var relay = new RelayClient(Environment.UserName, session);
 using var input = new SessionInput(relay);
 var listening = relay.ListenAsync(timeoutMs: 3000);
 using var device = new NamedPipeClientStream(".", relay.PipeName, PipeDirection.InOut, PipeOptions.Asynchronous);
@@ -34,6 +37,12 @@ async Task MockAgent()
         using var json = JsonDocument.Parse(raw);
         string command = json.RootElement.GetProperty("Cmd").GetString()!;
         commands.Enqueue(command);
+        if (command is "moverel" or "lookrel")
+        {
+            Check(json.RootElement.GetProperty("NoReply").GetBoolean(), "relative moves are one-way");
+            moves.Enqueue((json.RootElement.GetProperty("Dx").GetInt32(), json.RootElement.GetProperty("Dy").GetInt32()));
+            continue;
+        }
         if (command == "launchProgram")
         {
             var item = json.RootElement.GetProperty("Program");
@@ -51,7 +60,8 @@ async Task MockAgent()
         {
             bool ready = command is "inputready" or "ping";
             await writer.WriteLineAsync(JsonSerializer.Serialize(new
-                { Ok = true, DesktopOk = ready, SessionId = claimedSession, ScreenWidth = 1920, ScreenHeight = 1080 }));
+                { Ok = true, DesktopOk = ready, SessionId = claimedSession, ScreenWidth = 1920, ScreenHeight = 1080,
+                    SoftwareLookSupported = command == "ping" }));
         }
     }
 }
@@ -64,6 +74,28 @@ while (commands.TryDequeue(out _)) { }
 claimedSession++;
 Check(!(await input.CheckUsableAsync()).usable && commands.SequenceEqual(new[] { "inputready" }), "mismatched session fails, no movement or secondary probes");
 claimedSession--;
+while (commands.TryDequeue(out _)) { }
+
+// Wait for an opposite-direction movement on the other side of the actual
+// pipe. The peer only records commands; it never submits input to Windows.
+using (var queue = new LookInputQueue(() => input, () => 1.0))
+{
+    for (int n = 1; n <= 32; n++)
+    {
+        queue.EnqueueMove(n, -n);
+        while (moves.Count < n) await Task.Delay(1, ct);
+    }
+    Check(moves.SequenceEqual(Enumerable.Range(1,32).Select(n => (n,-n))), "relative motion arrived in order");
+    Check((await input.CheckUsableAsync()).usable, "one-way moves do not displace the following reply");
+    var software = typeof(LookInputQueue).GetMethod("EnqueueSoftwareMove", BindingFlags.Instance | BindingFlags.NonPublic)!;
+    software.Invoke(queue,[37,-12]);
+    while (moves.Count < 33) await Task.Delay(1, ct);
+    Check(moves.Last() == (37,-12) && commands.Last() == "lookrel", "software motion uses cursor-aware command");
+    Check((await input.CheckUsableAsync()).usable, "software movement does not consume a reply");
+    Check(!commands.Any(c=>c is "move" or "click" or "down" or "up"), "motion never replays pointer clicks");
+    Console.WriteLine("Verified cursor-aware motion without additional click or positioning commands.");
+}
+Console.WriteLine("32 relative movements verified at the receiving end of the isolated named pipe.");
 while (commands.TryDequeue(out _)) { }
 
 var one = new double[200];
