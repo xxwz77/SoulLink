@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0-windows</TargetFramework>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../Services/RdpRemoteMaskLease.cs" />
+    <Compile Include="../../Services/RdpRemoteMaskRole.cs" />
+    <Compile Include="../../Services/RdpRemoteMaskRetry.cs" />
+    <Compile Include="../../Services/RdpRemoteMaskSession.cs" />
+    <Compile Include="../../Models/RdpPauseMaskOptions.cs" />
+    <Compile Include="../rdp-remote-mask/RdpMaskAppearance.cs" />
+    <Compile Include="RdpMaskRetirementCheck.cs" />
+  </ItemGroup>
+</Project>

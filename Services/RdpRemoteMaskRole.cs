@@ -68,14 +68,35 @@ internal sealed class SelectedRdpMaskRole(Account account, RdpSessionOperation.S
     public bool RelayChanged(RdpRemoteMaskBinding binding) =>
         binding.Relay != null && !ReferenceEquals(binding.Relay, RelayClient.FindLiveBySession(login.Id));
 
-    private bool IsCurrentLogin(CancellationToken ct) =>
-        !ct.IsCancellationRequested && !dispatcher.HasShutdownStarted &&
-        RdpSessionOperation.Inspect(login.Id, requireActualDisconnectedState: true) is { State: "Active" } current &&
-        SameLogin(login, current) && login.Id != SessionService.CurrentSessionId &&
-        RdpSessionOperation.IsSafeRdp(current, WtsSessionQuery.WTSGetActiveConsoleSessionId()) &&
-        dispatcher.Invoke(() => isCurrent() && AccountScope.UsesLocalDelivery(account) &&
-            AccountScope.IsAllowed(account) && App.Config.Accounts.Contains(account) &&
-            ModuleMessaging.RdpTarget.From(account) == _address, DispatcherPriority.Send, ct);
+    private bool IsCurrentLogin(CancellationToken ct)
+    {
+        if (ct.IsCancellationRequested || dispatcher.HasShutdownStarted ||
+            RdpSessionOperation.Inspect(login.Id, requireActualDisconnectedState: true) is not { State: "Active" } current ||
+            !SameLogin(login, current) || login.Id == SessionService.CurrentSessionId ||
+            !RdpSessionOperation.IsSafeRdp(current, WtsSessionQuery.WTSGetActiveConsoleSessionId())) return false;
+
+        // Cancellation can abort dispatch before the callback returns a value. Default to denied.
+        bool authorized = false;
+        dispatcher.Invoke(() =>
+        {
+            authorized = !ct.IsCancellationRequested && isCurrent() && AccountScope.UsesLocalDelivery(account) &&
+                AccountScope.IsAllowed(account) && App.Config.Accounts.Contains(account) &&
+                ModuleMessaging.RdpTarget.From(account) == _address;
+        }, DispatcherPriority.Send, ct);
+        return authorized && !ct.IsCancellationRequested;
+    }
+
+    // A different, verified Windows logon must not inherit a previous logon's input guard.
+    // An absent owner or an old, provisional or unauthorized picture proves nothing.
+    internal static bool IsNewLogin(RdpSessionOperation.Session expected, RdpSessionOperation.Session? current,
+        bool retained) => retained && current is { Id: > 0, State: "Active", Protocol: 2 } &&
+        expected.LogonTime > 0 && current.LogonTime > expected.LogonTime && current.OwnerSid == expected.OwnerSid;
+
+    internal static bool CanReleaseInput(RdpSessionOperation.Session expected, RdpSessionOperation.Session? current,
+        bool retained, bool removed, bool sameView) =>
+        (removed || sameView) && IsNewLogin(expected, current, retained) ||
+        removed && retained && current is { Id: > 0, State: "Active", Protocol: 2, LogonTime: > 0 } &&
+        SameLogin(expected, current);
 
     internal static bool SameLogin(RdpSessionOperation.Session expected, RdpSessionOperation.Session current) =>
         current.Id == expected.Id && current.OwnerSid == expected.OwnerSid && current.LogonTime == expected.LogonTime;

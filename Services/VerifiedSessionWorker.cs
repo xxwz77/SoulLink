@@ -122,14 +122,23 @@ internal sealed class VerifiedSessionWorker : IDesktopSessionWorker, IServicePro
         var exe = Path.Combine(directory, Entry[7..]);
         using var startup = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
         startup.CancelAfter(TimeSpan.FromSeconds(35));
-        var result = await SystemLauncher.LaunchQuickActionAsync(session.Id, sid, AccountScope.IsPrimaryUser(account, cfg),
-            exe, $"--session-worker {endpoint} {Environment.ProcessId}", directory, startup.Token, owns).ConfigureAwait(false);
-        if (!result.Ok || result.Pid <= 0) throw new InvalidOperationException("目标会话未确认工作进程启动。");
+        var bootstrap = new SessionWorkerBootstrap();
+        var result = await SystemLauncher.LaunchSessionWorkerAsync(session.Id, sid, AccountScope.IsPrimaryUser(account, cfg),
+            directory, endpoint, startup.Token, owns, bootstrap).ConfigureAwait(false);
+        if (!result.Ok || result.Pid <= 0)
+        {
+            ApplicationLog.Write("app", $"module={module.Id} session={session.Id} worker=launch-failed {bootstrap.Diagnostic}");
+            // Keep the original exception contract for installed modules.
+            var failure = new InvalidOperationException("目标会话未确认工作进程启动。");
+            failure.Data["SoulLink.SessionWorker.Stage"] = bootstrap.Stage;
+            failure.Data["SoulLink.SessionWorker.UserMessage"] = bootstrap.Hint;
+            throw failure;
+        }
         using var peer = BgiProcessProbe.TryOpenLive(result.Pid) ?? throw new InvalidOperationException("工作进程已退出。");
         await pipe.WaitForConnectionAsync(startup.Token).ConfigureAwait(false);
         var identity = BrokerSecurity.InspectProcess(result.Pid);
         if (!BgiQueuePipe.GetNamedPipeClientProcessId(pipe.SafePipeHandle, out uint pid) || pid != result.Pid ||
-            identity.SessionId != session.Id || identity.Sid != sid ||
+            identity.SessionId != session.Id || identity.Sid != sid || !identity.Elevated || !identity.Administrator ||
             !string.Equals(BgiProcessProbe.ReadImage(peer), exe, StringComparison.OrdinalIgnoreCase) ||
             !BgiProcessProbe.MatchesLiveSession(peer, result.Pid, session.Id, 0) || !owns())
             throw new UnauthorizedAccessException("工作进程身份不匹配。");

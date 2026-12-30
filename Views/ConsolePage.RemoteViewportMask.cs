@@ -321,7 +321,8 @@ public partial class ConsolePage
         bool frontendOnly=UseFrontendMask(operation.PauseMode,picture);
         var style=ReadRemoteMaskStyle(target.Account,operation.PauseMode,frontendOnly);
         string appearance=frontendOnly?"前端停绘遮罩":operation.Automatic?"停传遮罩":"远端遮罩";
-        if (operation.Requested && (!RetainsRemoteMaskTarget(target) ||
+        bool retained = RetainsRemoteMaskTarget(target);
+        if (operation.Requested && (!retained ||
             login != null && !SelectedRdpMaskRole.SameLogin(target.Login, login)))
         {
             operation.Requested = false;
@@ -335,7 +336,8 @@ public partial class ConsolePage
         }
 
         bool canShow = operation.Requested && login != null && MaskCanShow(operation, picture);
-        if (native != null && operation.Automatic && (canShow || operation.Status != MaskStatus.Off))
+        bool nextLogin = SelectedRdpMaskRole.IsNewLogin(target.Login, login, retained);
+        if (native != null && operation.Automatic && !nextLogin && (canShow || operation.Status != MaskStatus.Off))
             SetAutoMaskInputGuard(operation, native);
         var status = operation.Lease.Update(canShow, target.Login.Id, frontendOnly,
             style??RdpPauseMaskOptions.Default, out var marker, out var confirmedRemoval,
@@ -348,9 +350,19 @@ public partial class ConsolePage
             : NativeRemoteMaskFrameState.Off;
         if (status == MaskStatus.Visible && native?.RemoteMaskFrameRepaintNotBefore(operation) is long notBefore)
             operation.Lease.RequestPresentationRepaint(notBefore);
+        if (operation.Automatic && operation.BlockedView != null)
+        {
+            // The row can be reused while the old helper is still retiring. A receipt only
+            // belongs to that lease. Recheck the live view before touching its input guard.
+            bool removed = status == MaskStatus.Off;
+            if (removed && native == null ||
+                SelectedRdpMaskRole.CanReleaseInput(target.Login, login, retained, removed,
+                    ReferenceEquals(operation.BlockedView, native)))
+                SetAutoMaskInputGuard(operation, null);
+            else if (status == MaskStatus.Off)
+                status = MaskStatus.Unavailable;
+        }
         operation.Status = status;
-        if (operation.Automatic && status == MaskStatus.Off)
-            SetAutoMaskInputGuard(operation, null);
         var removal = operation.Lease.PendingRemoval?.Work;
         if (!ReferenceEquals(operation.ObservedRemoval, removal))
         {
@@ -429,12 +441,9 @@ public partial class ConsolePage
     private async Task RefreshAfterMaskRemovalAsync(RemoteMaskOperation operation, Task<bool> removal)
     {
         await Task.Yield();
-        try { await removal; }
-        catch (Exception ex)
-        {
-            ApplicationLog.Write("RDP", $"远端遮罩撤除失败 · 会话 {operation.Target.Login.Id} · {ex.GetType().Name}",
-                operation.Target.Account.UserName);
-        }
+        // The lease observes/logs faults and validates the receipt even if renewal failed.
+        await ((Task)removal).ConfigureAwait(ConfigureAwaitOptions.ContinueOnCapturedContext |
+            ConfigureAwaitOptions.SuppressThrowing);
         if (_remoteMasks.TryGetValue(operation.Target.Row, out var current) && ReferenceEquals(current, operation) &&
             ReferenceEquals(operation.ObservedRemoval, removal))
             RefreshRemoteViewportMask();

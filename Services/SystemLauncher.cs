@@ -395,10 +395,17 @@ namespace SoulLink.Services
                 Message = $"目标会话的 BetterGI 已在运行（PID {pid}），已保留当前任务。" };
         }
 
+        internal static Task<Result> LaunchSessionWorkerAsync(int sessionId, string ownerSid, bool primary,
+            string directory, string endpoint, CancellationToken ct, Func<bool> authorize, SessionWorkerBootstrap worker)
+            => LaunchGuardedAsync(sessionId, Path.Combine(directory, CommunityModulePackage.WorkerEntry[7..]),
+                $"--session-worker {endpoint} {Environment.ProcessId}", directory, true, null, ct, null, ownerSid,
+                primary, authorize, false, null, worker: worker);
+
         private static async Task<Result> LaunchGuardedAsync(int sessionId, string exePath, string arguments,
             string workingDir, bool interactive, string? bootstrapExe, CancellationToken ct,
             Dictionary<string, string>? env, string expectedOwnerSid, bool verifyPrimary, Func<bool>? authorize,
-            bool bringToForeground, SoulLink.Models.ProgramLaunchMode? launchMode, bool restoreDragonGame = false)
+            bool bringToForeground, SoulLink.Models.ProgramLaunchMode? launchMode, bool restoreDragonGame = false,
+            SessionWorkerBootstrap? worker = null)
         {
             if (!verifyPrimary && AccountScope.OnlyAutomationAccounts())
             {
@@ -489,7 +496,7 @@ namespace SoulLink.Services
             if (desktopProgram != null)
                 return await SessionProgramDispatch.RunAsync(desktopProgram, () => authorize?.Invoke() != false &&
                     (!verifyPrimary || QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid)), ct).ConfigureAwait(false);
-            if (IsElevated && interactive && bootstrapExe == null && env is not { Count: > 0 }
+            if (worker == null && IsElevated && interactive && bootstrapExe == null && env is not { Count: > 0 }
                 && expectedOwnerSid.Length > 0 && BrokerProgramProtocol.IsOrdinaryExecutable(exePath)
                 && string.Equals(workingDir, Path.GetDirectoryName(exePath), StringComparison.OrdinalIgnoreCase)
                 && RelayClient.FindBySession(sessionId) is { } relay)
@@ -514,6 +521,17 @@ namespace SoulLink.Services
                 if (authorize?.Invoke() == false) return Result.Fail(QuickActionPlan.AuthorizationChangedMessage);
                 if (verifyPrimary && !QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid))
                     return Result.Fail("本机主会话已变化，已取消启动。");
+                if (worker != null)
+                {
+                    bool Current() => authorize?.Invoke() == true && (!verifyPrimary ||
+                        QuickActionPlan.MatchesCurrentPrimarySession(sessionId, expectedOwnerSid));
+                    return await worker.LaunchAsync(new Job
+                    {
+                        SessionId = sessionId, ExpectedOwnerSid = expectedOwnerSid,
+                        ExePath = exePath, Arguments = arguments, WorkingDir = workingDir,
+                        Interactive = true, RequireElevated = true
+                    }, Current, ct).ConfigureAwait(false);
+                }
                 result = await LaunchCoreAsync(sessionId, exePath, arguments, workingDir, interactive, bootstrapExe,
                     ct, env, expectedOwnerSid, authorize, captureLaunchTime: desktop != null).ConfigureAwait(false);
             }

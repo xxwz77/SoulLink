@@ -54,8 +54,10 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
 
         internal bool IsHidden()
         {
-            if (!Work.IsCompletedSuccessfully) return false;
-            if (Work.Result) return true;
+            // RunAsync may fault during renewal and still receive Hidden in its finally block.
+            // Never infer removal from a fault, cancellation, timeout, or a stop request alone.
+            if (!Work.IsCompleted) return false;
+            if (Work.IsCompletedSuccessfully && Work.Result || Removal.HasHiddenProof) return true;
             lock (this)
             {
                 if (UnconfirmedPeer is not { } peer) return _peerExited;
@@ -104,6 +106,8 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
         internal Task<bool> Work { get; set; } = Task.FromResult(true);
         internal long StopSentAt { get; set; }
         internal long HiddenAckAt { get; set; }
+        internal bool VerifiedPeerExited { get; set; }
+        internal bool HasHiddenProof => VerifiedPeerExited || StopSentAt > 0 && HiddenAckAt >= StopSentAt;
     }
 
     // Keep the entry point used by installed FreeRDP modules.
@@ -195,15 +199,20 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
     {
         Stop();
         if (_retiring is not { } retiring) return true;
-        await retiring.Work.ConfigureAwait(false);
+        await ((Task)retiring.Work).ConfigureAwait(ConfigureAwaitOptions.SuppressThrowing);
         bool hidden = retiring.IsHidden();
         retiring.ReleasePeer();
         return hidden;
     }
 
-    private static async Task DisposeCancellationAfterExitAsync(Lease lease)
+    private async Task DisposeCancellationAfterExitAsync(Lease lease)
     {
         try { await lease.Work.ConfigureAwait(false); }
+        catch (Exception ex)
+        {
+            ApplicationLog.Write("RDP", $"遮罩租约异常 · 会话 {lease.SessionId} · {ex.GetType().Name} · " +
+                (lease.Removal.HasHiddenProof ? "已核实撤罩" : "等待撤罩证据"), role.User);
+        }
         finally { lease.Stop.Dispose(); }
     }
 
@@ -546,7 +555,8 @@ internal sealed class RdpRemoteMaskLease(IRdpRemoteMaskRole role, Func<FileStrea
 
         // Close the pipe even if the final message was incomplete. Exit of this verified process also destroys its windows.
         pipe.Dispose();
-        return WaitForSingleObject(peer, 2800) == 0;
+        removal.VerifiedPeerExited = WaitForSingleObject(peer, 2800) == 0;
+        return removal.VerifiedPeerExited;
     }
 
     private static string? ValidatePeer(uint pid, SessionExplorer.Binding binding, string path, long requestedAt,
