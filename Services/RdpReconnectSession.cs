@@ -41,15 +41,35 @@ internal static class RdpReconnectSession
     internal static Review Inspect(string user, string login, int pinnedId, Stage stage, Session? expected = null)
     {
         string? owner = RdpSessionOperation.ResolveOwner(user);
-        if (owner == null || RdpSessionOperation.ResolveOwner(login) != owner)
+        if (owner == null || !string.Equals(user.Trim(), login.Trim(), StringComparison.OrdinalIgnoreCase) &&
+            RdpSessionOperation.ResolveOwner(login) != owner)
             return new(null, "无法核实 RDP 登录名和配置账号属于同一 Windows 用户。");
 
-        string bare = user.Split('\\')[^1].Split('@')[0];
-        var roster = WtsSessionQuery.Enumerate();
-        return Evaluate(roster?.Where(session => session.Id == pinnedId ||
-                string.Equals(session.UserName, bare, StringComparison.OrdinalIgnoreCase))
-            .Select(session => RdpSessionOperation.Inspect(session.Id, requireActualDisconnectedState: true)),
-            owner, pinnedId, WtsSessionQuery.WTSGetActiveConsoleSessionId(), stage, expected);
+        return FindByUserName(user, owner, WtsSessionQuery.Enumerate(), pinnedId,
+            WtsSessionQuery.WTSGetActiveConsoleSessionId(), stage, expected,
+            static id => RdpSessionOperation.Inspect(id, requireActualDisconnectedState: true));
+    }
+
+    // WTS supplies the current ID for the configured Windows user. An old
+    // number is a consistency check, never a way to select another account.
+    internal static Review FindByUserName(string user, string owner, IEnumerable<WtsSessionQuery.RawSession>? roster,
+        int pinnedId, uint console, Stage stage, Session? expected, Func<int, Session?> inspect)
+    {
+        string bare = user.Trim().Split('\\')[^1].Split('@')[0];
+        if (bare.Length == 0 || string.IsNullOrEmpty(owner)) return new(null, UnverifiedLoginRequiresRecovery);
+        if (roster == null) return default;
+        var matches = new List<Session?>();
+        foreach (var row in roster)
+        {
+            if (!string.Equals(row.UserName, bare, StringComparison.OrdinalIgnoreCase))
+            {
+                if (pinnedId > 0 && row.Id == pinnedId)
+                    return new(null, "原 Windows 会话号已由其他账号占用，已停止重连。");
+                continue;
+            }
+            matches.Add(inspect(row.Id));
+        }
+        return Evaluate(matches, owner, pinnedId, console, stage, expected);
     }
 
     internal static Review Evaluate(IEnumerable<Session?>? candidates, string ownerSid, int pinnedId, uint console,

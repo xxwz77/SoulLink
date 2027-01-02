@@ -5,7 +5,7 @@ using System.Windows.Threading;
 
 namespace SoulLink.Services;
 
-// The worker has already authenticated. Queue one live check on the UI owner
+// At bootstrap and after authentication, queue a live check on the UI owner
 // instead of turning a busy Dispatcher into a failed tab or enrollment check.
 // The caller's bootstrap/frame deadline and tab cancellation still apply.
 internal static class NativeRdpReadyCheck

@@ -17,7 +17,14 @@ internal static class NativeRdpWorkerEndpoint
     internal static async Task RunAsync(NativeRdpWorkerContext context,CancellationToken lifetime)
     {
         var channel=context.Channel;
-        var message=NativeRdpWorkerWire.Require(await channel.ReceiveAsync(lifetime),NativeRdpWorkerOperation.Open);
+        var first=await channel.ReceiveAsync(lifetime);
+        if(first is { Kind:(byte)NativeRdpWorkerOperation.Stop,Payload.Length:0 })
+        {
+            // The owner withdrew the attempt before opening a transport.
+            ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=cancelled-before-open");
+            return;
+        }
+        var message=NativeRdpWorkerWire.Require(first,NativeRdpWorkerOperation.Open);
         var request=message.ReadJson<NativeRdpWorkerOpen>();
         var plan=request.Approval;
         if(plan==null || plan.Target==null || !plan.ValidFor(plan.Target) || !request.Evidence.Valid ||
@@ -84,6 +91,7 @@ internal static class NativeRdpWorkerEndpoint
 
         void RunOwner()
         {
+            using var audio=new NativeRdpAudio(request.AudioMode,context.Attempt,token);
             using var clipboard = request.ClipboardGate == 0 ? null :
                 new NativeRdpClipboard(request.ClipboardGate, context.HostPid, token);
             NativeRdpWorkerStarted result=new(NativePeerOutcome.Rejected,NativeLoginOutcome.Unknown);
@@ -142,6 +150,8 @@ internal static class NativeRdpWorkerEndpoint
                 }
                 using var socket=transport;
                 if(!Current() || bundle.SnapshotDeferredPeer(target)!=request.Evidence)return;
+                bool audioBound=bundle.TryBindAudio(audio);
+                ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=audio-bind mode={audio.Mode} bound={(audioBound?1:0)}");
                 if (clipboard != null && !bundle.TryBindClipboard(clipboard))
                     ApplicationLog.Write("rdp-native-startup","当前 SoulLink RDP 原生组件不支持剪贴板重定向，请更新组件后重连。");
                 ApplicationLog.Write("rdp-native-startup",$"worker attempt={context.Attempt:N} stage=verified-transport-open rendering={(request.Graphics?"GPU":"CPU")}");
@@ -184,6 +194,7 @@ internal static class NativeRdpWorkerEndpoint
                         window.Handle,true,setReduced!=null,repaint!=null,output!=null,InputWake:gpuListener!=null);
                     started.TrySetResult(result);
                     startPolling.Task.WaitAsync(token).GetAwaiter().GetResult();
+                    if(audioBound) audio.Activate();
                     PumpGpu(bundle,native,window,manual,setReduced,repaint,output,readWindows,channel,token,
                         bundle.BindDisconnect(native,context.Attempt));
                     return;
@@ -219,6 +230,7 @@ internal static class NativeRdpWorkerEndpoint
                     Manual:writer is {HasManualWriter:true},Output:true,InputWake:wakeListener!=null,CpuGfx:cpuGfx,RasterSlots:raster.Slots);
                 started.TrySetResult(result);
                 startPolling.Task.WaitAsync(token).GetAwaiter().GetResult();
+                if(audioBound) audio.Activate();
                 PumpBitmap(context.Attempt,owned,raster,writer,windows,channel,token,gfxProof,readCodecs,disconnect);
             }
             catch(OperationCanceledException) when(token.IsCancellationRequested) { }
@@ -269,6 +281,16 @@ internal static class NativeRdpWorkerEndpoint
                             $"frame_bytes={receipt.FrameBytes} raster_slots={raster.Slots} path={receipt.DiagnosticPath} class={receipt.DiagnosticClass} " +
                             $"kind=0x{receipt.ProtocolKind:X} flags=0x{receipt.HeaderFlags:X} profile={receipt.ProfileMode} " +
                             $"bitmap_reason={receipt.BitmapReason} rectangles={receipt.RectangleCount} bpp={receipt.BitmapBpp} bitmap_flags=0x{receipt.BitmapFlags:X}";
+                        if(terminal && receipt.DiagnosticPath==5 && receipt.DiagnosticClass==2 &&
+                            receipt.ProtocolKind==9 && receipt.HeaderFlags==2 && receipt.ProfileMode!=0)
+                        {
+                            string reason=(receipt.ProfileMode & 255) switch {
+                                1=>"pdu",2=>"rlgr",3=>"srl",4=>"missing-block",5=>"tile-bounds",
+                                6=>"quant-index",7=>"missing-reference",8=>"surface-size",_=>"unknown"};
+                            string repair=(receipt.ProfileMode >> 8) switch {
+                                1=>"deadline",2=>"refresh-unavailable",3=>"channel-error",4=>"repeat-loss",_=>"unknown"};
+                            details+=$" progressive_error={reason} repair_exit={repair}";
+                        }
                         if(terminal)ApplicationLog.WriteCritical("rdp-native-startup",details);
                         else ApplicationLog.Write("rdp-native-startup",details);
                     }

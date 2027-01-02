@@ -195,7 +195,9 @@ internal sealed class DevSustainSession : IDevEnduranceSession,IExactNativeManua
                          next.DiagnosticClass==12 && next.DiagnosticPath is 3 or 4);
                     return ValueTask.FromResult(End(next.Stop==0?0x104:next.Stop) with
                     {
-                        GraphicsFailure = namedEnd && (rejectedBitmap || next.Stop is 17 or 18 or 20)
+                        GraphicsFailure = namedEnd && (rejectedBitmap || next.Stop is 17 or 18 or 20),
+                        Unsupported = !rejectedBitmap && _route is { } live &&
+                            next.UnsupportedOn(live.TransportEpoch, live.ShareGeneration, live.ShareId)
                     });
                 }
                 if(next.Notice is not (0 or 1 or 2 or 5) || (_named && next.Notice!=1) || next.Reserved!=0 ||

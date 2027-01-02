@@ -95,6 +95,30 @@ public static partial class ModuleMessaging
     public static MessagingTarget[] Targets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingTargets);
     public static MessagingTarget[] ScreenshotTargets() => Application.Current.Dispatcher.Invoke(WebServer.MessagingScreenshotTargets);
     public static MessagingAction[] Actions() => Application.Current.Dispatcher.Invoke(WebServer.MessagingActions);
+    /// <summary>在任务启动时准备当前官方模块需要的同作者依赖。复用模块仓库的验证、热切换和回退。</summary>
+    public static async Task EnsureOfficialDependencyAsync(ISoulLinkDesktopPlugin requester, string moduleId,
+        string minimumVersion, string accountId, CancellationToken ct)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(ct, AccountLifetime);
+        var token = lifetime.Token;
+        var profile = ProfileKey;
+        var config = App.Config;
+        var account = config.Accounts.SingleOrDefault(a => a.Id == accountId);
+        if (account == null || !AccountScope.IsAllowed(account, config)) throw new UnauthorizedAccessException();
+        var user = account.UserName;
+        void Check()
+        {
+            token.ThrowIfCancellationRequested();
+            if (profile != ProfileKey || !ReferenceEquals(config, App.Config) || !config.Accounts.Contains(account) ||
+                account.UserName != user || !AccountScope.IsAllowed(account, config) ||
+                !ReferenceEquals(DesktopPlugins.GetActive(requester.Id), requester))
+                throw new OperationCanceledException();
+        }
+        await Application.Current.Dispatcher.InvokeAsync(() => DesktopPlugins.EnsureOfficialDependencyAsync(
+            requester, moduleId, Version.Parse(minimumVersion), Check, token), DispatcherPriority.Normal, token).Task.Unwrap();
+        Check();
+    }
+
     // Only a module's public data contract is exposed. Do not hand out the
     // module instance, private task delegates or its worker binding.
     public static byte[] ModuleData(string moduleId, string operation, string accountId)

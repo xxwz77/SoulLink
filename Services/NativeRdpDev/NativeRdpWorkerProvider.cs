@@ -96,9 +96,10 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 graphics = _sequenceGraphics;
                 ApplicationLog.Write("rdp-native-startup",$"worker attempt={stream.Attempt:N} stage=bitmap-continuation preferences_changed=True");
             }
-            var outcome=await stream.OpenAsync(identity.DisplayName,graphics,identity.ClipboardEnabled).ConfigureAwait(false);
-            if(outcome!=NativePeerOutcome.Verified || !Current())
-                return new(outcome==NativePeerOutcome.Verified?NativePeerOutcome.Rejected:outcome);
+            var outcome=await stream.OpenAsync(identity.DisplayName,graphics,identity.ClipboardEnabled,identity.AudioMode).ConfigureAwait(false);
+            if(outcome!=NativePeerOutcome.Verified)return new(outcome);
+            if(!await NativeRdpReadyCheck.IsCurrentAsync(mount.Dispatcher,Current,ct).ConfigureAwait(false))
+                return new(NativePeerOutcome.Rejected);
             keep=true;
             return new(NativePeerOutcome.Verified,stream);
         }
@@ -155,7 +156,7 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
         internal bool Current()=>!lifetime.IsCancellationRequested && current();
 
         internal async Task<NativePeerOutcome> OpenAsync(string? display,(string? Device,RdpGraphicsCodecMode Codec) graphics,
-            Func<bool>? clipboardEnabled)
+            Func<bool>? clipboardEnabled,int audioMode)
         {
             long sectionHandle=0,wakeHandle=0,graphicsParent=0;
             uint adapterLow=0,offer=0;
@@ -219,7 +220,8 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 return NativePeerOutcome.GraphicsUnavailable;
             ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=renderer-selection preferred={owner._preferred} selected={owner._renderer}");
 #endif
-            if(!Current())return NativePeerOutcome.Rejected;
+            if(!await NativeRdpReadyCheck.IsCurrentAsync(mount.Dispatcher,Current,lifetime).ConfigureAwait(false))
+                return NativePeerOutcome.Rejected;
             var process=await NativeRdpWorkerProcess.StartAsync(_slot,approval.Target.Login,display,Attempt,packageRoot,lifetime).ConfigureAwait(false);
             _client=new(process);
             bool enableInputWake=ActivePolicy?.SupportsInputWake==true;
@@ -244,16 +246,24 @@ internal sealed class NativeRdpWorkerProvider(NativeDeferredEnrollment enroll,So
                 }
             }
             var channel=_client.Channel;
-            if(!Current())return NativePeerOutcome.Rejected;
+            // Worker bootstrap resumes on a pool thread. Module activation can occupy
+            // the UI longer than the legacy synchronous projection timeout. Re-read
+            // the same grant on the UI owner under the attempt cancellation budget.
+            long requested=Environment.TickCount64;
+            bool active=await NativeRdpReadyCheck.IsCurrentAsync(mount.Dispatcher,Current,lifetime).ConfigureAwait(false);
+            long waited=Environment.TickCount64-requested;
+            ApplicationLog.Write("rdp-native-startup",$"worker attempt={Attempt:N} stage=before-open current={active} ui_wait_ms={waited}");
+            if(!active)return NativePeerOutcome.Rejected;
             await channel.SendJsonAsync((byte)NativeRdpWorkerOperation.Open,
                 new NativeRdpWorkerOpen(approval,evidence,sectionHandle,wakeHandle,graphicsParent,adapterLow,adapterHigh,offer,_tryCpuGfx,_section?.Slots??1,
-                    (owner._tried & RdpRenderer.Bitmap)!=0,enableInputWake,_client.PrepareClipboard(clipboardEnabled)),
+                    (owner._tried & RdpRenderer.Bitmap)!=0,enableInputWake,_client.PrepareClipboard(clipboardEnabled),audioMode),
                 lifetime).ConfigureAwait(false);
             var opening=await channel.ReceiveAsync(lifetime).ConfigureAwait(false);
             if(opening?.Kind==(byte)NativeRdpWorkerOperation.Started)
                 return opening.Value.ReadJson<NativeRdpWorkerStarted>().Peer;
             var proof=NativeRdpWorkerWire.Require(opening,NativeRdpWorkerOperation.Peer).ReadJson<NativePeerProof>();
-            if(proof.Approval!=approval || proof.TransportId!=Attempt || proof.PeerSha256!=evidence.PeerSha256 || !Current())
+            if(proof.Approval!=approval || proof.TransportId!=Attempt || proof.PeerSha256!=evidence.PeerSha256 ||
+                !await NativeRdpReadyCheck.IsCurrentAsync(mount.Dispatcher,Current,lifetime).ConfigureAwait(false))
                 return NativePeerOutcome.Rejected;
             _proof=proof;
             return NativePeerOutcome.Verified;

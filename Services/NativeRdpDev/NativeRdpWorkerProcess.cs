@@ -183,14 +183,14 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
             hostPid <= 0 || hostPid == Environment.ProcessId || !Environment.UserInteractive ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SOULLINK_CONFIG")) ||
             !string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("SOULLINK_DATA_DIR")) ||
-            Environment.ProcessPath is not { } image ||
-            !EqualPath(Path.GetDirectoryName(image), Path.Combine(WorkerRoot, attempt.ToString("N"))))
+            Environment.ProcessPath is not { } image)
             return 2;
 
         using var parent = Process.GetProcessById(hostPid);
         _ = parent.SafeHandle;
         if (parent.MainModule?.FileName is not { } hostImage || !SoulLinkRdpModule.IsHostImage(hostImage) ||
             Path.GetDirectoryName(hostImage) is not { } hostDirectory ||
+            !EqualPath(Path.GetDirectoryName(image), Path.Combine(RootFor(hostDirectory), attempt.ToString("N"))) ||
             File.Exists(Path.Combine(hostDirectory, "config.portable.json")) ||
             !SameDesktopIdentity(hostPid))
             return 2;
@@ -313,14 +313,16 @@ internal sealed partial class NativeRdpWorkerProcess : IAsyncDisposable
     internal static bool ValidLogin(string? login) => login is { Length: > 0 and <= 64 } &&
         string.Equals(login, SafeNamePart(login, 64), StringComparison.Ordinal);
     private static string PipeName(Guid attempt) => "SoulLink.Dev.RdpWorker." + attempt.ToString("N");
-    private static string WorkerRoot
+    private static string WorkerRoot => RootFor(AppIdentity.ExeDir);
+    private static string RootFor(string hostDirectory)
     {
-        get
-        {
-            string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
-            if (!Path.IsPathFullyQualified(local)) throw new IOException("The RDP worker profile directory is unavailable.");
-            return Path.Combine(local, "SoulLinkRdpConnectionWorkers");
-        }
+#if SOULLINK_DEV_MODULE_UPDATES
+        return Path.Combine(hostDirectory, "rdp-workers");
+#else
+        string local = Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData);
+        if (!Path.IsPathFullyQualified(local)) throw new IOException("The RDP worker profile directory is unavailable.");
+        return Path.Combine(local, "SoulLinkRdpConnectionWorkers");
+#endif
     }
     private static bool EqualPath(string? first, string second) =>
         string.Equals(first, second, StringComparison.OrdinalIgnoreCase);

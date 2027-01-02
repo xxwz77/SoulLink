@@ -107,7 +107,9 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         {
             try
             {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
                 bitmap.WritePixels(rect,bytes,stride,offset);
+                _health.Blit(System.Diagnostics.Stopwatch.GetElapsedTime(start).Ticks / 10);
                 OnWritten();
             }
             finally { _presentation!.ObserveBlitAttempt(); }
@@ -116,7 +118,9 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         {
             try
             {
+                long start = System.Diagnostics.Stopwatch.GetTimestamp();
                 bitmap.WritePixels(rect,pixels,count,stride,0,0);
+                _health.Blit(System.Diagnostics.Stopwatch.GetElapsedTime(start).Ticks / 10);
                 OnWritten();
             }
             finally { _presentation!.ObserveBlitAttempt(); }
@@ -214,7 +218,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
 
     private void WriteHealth(string reason,long now) =>
         ApplicationLog.Write("rdp-native-startup",
-            $"attempt={_native.Attempt.Id:N} stage=cpu-health reason={reason} session={WindowsReconnectLogin?.Id ?? 0} {_health.Describe(now)}");
+            $"attempt={_native.Attempt.Id:N} stage=cpu-health reason={reason} session={WindowsReconnectLogin?.Id ?? 0} renderer={(_readOnlyGfx || _viewport.IsCpuGfx ? "gfx" : "bitmap")} {_health.Describe(now)}");
 
     private void VisibleChanged(object sender, DependencyPropertyChangedEventArgs changed) => SyncViewportDemand();
 
@@ -258,6 +262,7 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
         if(frame.Attempt!=_native.Attempt || NegotiatedSize is not {} raster ||
             frame.Width!=raster.Width || frame.Height!=raster.Height ||
             !frame.IsBounded)return false;
+        _health.BeginPost(frame.Revision, System.Diagnostics.Stopwatch.GetTimestamp());
         var pixels=frame.Packet[frame.SourceOffset..];
         _visualTiming?.Received(frame.Revision,frame.Width,frame.Height,frame.Width*4,pixels);
         bool staged;
@@ -362,7 +367,9 @@ internal sealed class NativeDeferredFrameConnection : INativeRdpConnection
                     ApplicationLog.Write("rdp-native-startup",
                         $"画面接收结束 · {(_readOnlyGfx || _viewport.IsCpuGfx ? "CPU GFX" : "CPU 位图")}，{(plan.Visible ? "显示中" : "未渲染")}。"
                         + $"attempt={_native.Attempt.Id:N} stage=poll-ended native=0x{next.Stop:X} pdus={next.AcceptedPdus}");
+                    if (_lifetime.IsCancellationRequested) return NativeTabDisconnect.Ended;
                     if (next.GraphicsFailure) return NativeTabDisconnect.GraphicsUnavailable;
+                    if (next.Unsupported) return NativeTabDisconnect.Unsupported;
                     return next.Stop is 6
 #if NATIVE_RDP_CONNECTION_WORKER
                         or NativeRdpWorkerBitmap.WorkerPollFailed

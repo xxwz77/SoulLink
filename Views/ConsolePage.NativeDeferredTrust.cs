@@ -127,6 +127,7 @@ public partial class ConsolePage
             return new NativeEnrollmentSelection(exact,owner,credential,requested,OwnedCredential)
             {
                 DisplayName = account.DisplayName,
+                AudioMode = account.RdpAudioMode,
                 ClipboardEnabled = () => account.RdpRedirectClipboard && account.RdpBackend == RdpClientBackend.SoulLink
             };
 

@@ -41,6 +41,20 @@ internal static class NativeCpuTransportHealthCheck
             Require(live.Check(i * 1000, false) == (i % 60 == 0 ? Notice.Sample : Notice.None),
                 "Static/hidden desktop must not fail a live transport");
         }
+        var metrics = Start();
+        long hz = System.Diagnostics.Stopwatch.Frequency;
+        metrics.BeginPost(1, hz);
+        metrics.Posted(10, 1);
+        metrics.BeginPost(17, 2 * hz);
+        metrics.Posted(12, 17);
+        metrics.Painted(13, 1, 2 * hz); // superseded timing slot
+        metrics.Blit(220);
+        metrics.Painted(14, 17, 3 * hz);
+        metrics.Painted(15, 17, 4 * hz); // do not measure a second time
+        var counts = metrics.Describe(50);
+        Require(counts.Contains("elapsed_ms=50 frames=2 posts=2 commits=3 paired=1 ") &&
+            counts.Contains("post_to_commit_us_sum=1000000 post_to_commit_ge50ms=1 writes=1 write_us_sum=220"),
+            "Count successful commits separately from revisions and only time exact frame matches");
         var blocked = Start();
         blocked.SetDrawing(true);
         for (int i = 1; i <= 10; ++i)

@@ -29,6 +29,8 @@ public sealed class ModuleGroupPage : DockPanel
         manage.Click += (_, _) => (Window.GetWindow(this) as MainWindow)?.ReturnToModuleRepository(GroupId);
         SetDock(manage, Dock.Right);
         header.Children.Add(manage);
+        title.SetResourceReference(TextBlock.ForegroundProperty, "TextPrimary");
+        empty.SetResourceReference(TextBlock.ForegroundProperty, "TextSecondary");
         AutomationProperties.SetHeadingLevel(title, AutomationHeadingLevel.Level1);
         header.Children.Add(Theme.MoonPageArt.Heading(title, 2, "luna"));
         SetDock(header, Dock.Top);

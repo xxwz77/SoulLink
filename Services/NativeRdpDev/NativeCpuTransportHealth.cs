@@ -15,6 +15,29 @@ internal sealed class NativeCpuTransportHealth(long started, TimeSpan pollTimeou
     private long _pdus, _surface, _posted, _painted;
     private int _drawing;
 
+    // Surface revisions can jump; count actual stages instead of inferring FPS
+    // from revision deltas. No pixel data or input contents are retained.
+    private struct PendingFrame { internal long Revision, Start; }
+    private readonly PendingFrame[] _pending = new PendingFrame[16];
+    private readonly long _started = started;
+    private long _frames, _posts, _writes, _commits, _timed, _queueUs, _late, _writeUs;
+
+    internal void BeginPost(long revision, long timestamp)
+    {
+        if (revision <= 0) return;
+        ref var sample = ref _pending[(int)(revision & 15)];
+        Volatile.Write(ref sample.Revision, 0);
+        Volatile.Write(ref sample.Start, timestamp);
+        Volatile.Write(ref sample.Revision, revision);
+        Interlocked.Increment(ref _frames);
+    }
+
+    internal void Blit(long microseconds)
+    {
+        Interlocked.Add(ref _writeUs, microseconds);
+        Interlocked.Increment(ref _writes);
+    }
+
     // Only accessed by the connection lifecycle, never on a WPF callback.
     private long _previousCheck = started, _previousSample = started, _previousPoll = started;
     private long _stoppedSince = started, _previousPaint, _waitingSince = -1;
@@ -41,12 +64,28 @@ internal sealed class NativeCpuTransportHealth(long started, TimeSpan pollTimeou
     {
         Volatile.Write(ref _lastFrame, now);
         Volatile.Write(ref _posted, revision);
+        Interlocked.Increment(ref _posts);
     }
 
-    internal void Painted(long now, long revision)
+    internal void Painted(long now, long revision) =>
+        Painted(now, revision, System.Diagnostics.Stopwatch.GetTimestamp());
+
+    internal void Painted(long now, long revision, long timestamp)
     {
         Volatile.Write(ref _lastPaint, now);
         Volatile.Write(ref _painted, revision);
+        Interlocked.Increment(ref _commits);
+        if (revision <= 0) return;
+        ref var sample = ref _pending[(int)(revision & 15)];
+        if (Volatile.Read(ref sample.Revision) != revision) return;
+        long start = Volatile.Read(ref sample.Start);
+        // If a newer frame took this slot, omit the sample. Never attribute
+        // its timing to an older frame that the WPF thread just committed.
+        if (Interlocked.CompareExchange(ref sample.Revision, 0, revision) != revision || timestamp < start) return;
+        long us = System.Diagnostics.Stopwatch.GetElapsedTime(start, timestamp).Ticks / 10;
+        Interlocked.Add(ref _queueUs, us);
+        if (us >= 50_000) Interlocked.Increment(ref _late);
+        Interlocked.Increment(ref _timed);
     }
 
     internal Notice Check(long now, bool confirmedDisconnected)
@@ -89,6 +128,9 @@ internal sealed class NativeCpuTransportHealth(long started, TimeSpan pollTimeou
         }
         return $"poll_age_ms={Age(ref _lastPoll)} pdu_age_ms={Age(ref _lastPdu)} decode_age_ms={Age(ref _lastDecode)} " +
             $"submit_age_ms={Age(ref _lastFrame)} paint_age_ms={Age(ref _lastPaint)} pdus={Volatile.Read(ref _pdus)} " +
-            $"surface={Volatile.Read(ref _surface)} submitted={Volatile.Read(ref _posted)} painted={Volatile.Read(ref _painted)} draw={Volatile.Read(ref _drawing)}";
+            $"surface={Volatile.Read(ref _surface)} submitted={Volatile.Read(ref _posted)} painted={Volatile.Read(ref _painted)} draw={Volatile.Read(ref _drawing)} " +
+            $"elapsed_ms={Math.Max(0,now-_started)} frames={Volatile.Read(ref _frames)} posts={Volatile.Read(ref _posts)} " +
+            $"commits={Volatile.Read(ref _commits)} paired={Volatile.Read(ref _timed)} post_to_commit_us_sum={Volatile.Read(ref _queueUs)} " +
+            $"post_to_commit_ge50ms={Volatile.Read(ref _late)} writes={Volatile.Read(ref _writes)} write_us_sum={Volatile.Read(ref _writeUs)}";
     }
 }

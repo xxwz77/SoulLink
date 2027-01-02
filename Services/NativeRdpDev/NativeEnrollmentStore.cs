@@ -21,6 +21,7 @@ internal readonly record struct NativeEnrollmentSelection(SoulLinkNativeTarget T
     Guid CredentialRevision, DevRdpRasterSize Requested, Func<string> ConsumeExisting)
 {
     internal string? DisplayName { get; init; }
+    internal int AudioMode { get; init; } = 2;
     internal Func<bool>? ClipboardEnabled { get; init; }
     public override string ToString()=>nameof(NativeEnrollmentSelection);
     internal bool Matches(ReviewedNativeEnrollment? approval) => approval is

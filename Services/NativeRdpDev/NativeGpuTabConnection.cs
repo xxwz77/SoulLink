@@ -349,7 +349,9 @@ internal sealed class NativeGpuTabConnection : INativeRdpConnection
                 if (poll.Stop is not (1 or 2 or 3) || poll.FrameBytes != 0)
                 {
                     RecordStatus(ReadStatus(), $"poll-ended stop=0x{poll.Stop:X}");
-                    ObserveConfirmedFault(ReadStatus());
+                    if (!ObserveConfirmedFault(ReadStatus()) && firstPicture && firstScope is { } active &&
+                        poll.UnsupportedOn(active.Transport, active.ShareEpoch, active.Share))
+                        end = NativeTabDisconnect.Unsupported;
                     return;
                 }
                 if (firstScope is { } named && (!SameScope(named, poll) || poll.Notice != 1))

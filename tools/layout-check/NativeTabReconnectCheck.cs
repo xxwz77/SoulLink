@@ -12,6 +12,7 @@ internal static class NativeTabReconnectCheck
 
     internal static async Task RunAsync()
     {
+        await CheckDetachedWithoutPolicyAsync();
         await CheckInitialLoginRetryAsync();
         await CheckAutomationAsync();
         await CheckManagedRecoveryAsync();
@@ -19,7 +20,8 @@ internal static class NativeTabReconnectCheck
         await CheckLiveGraphicsFallbackAsync();
         await CheckQueuedCurrentAsync();
         await CheckManualReconnectAsync();
-        await CheckTransportRecoveryAsync();
+        await CheckTransportRecoveryAsync(NativeTabDisconnect.TransportLost);
+        await CheckUnsupportedRecoveryAsync();
         var cold = new Provider(Local, original: Login, permitUnattended: false);
         var coldTab = Start(cold, (_, expected, stage) => Evaluate([], expected, stage),
             NativeTabIntent.Manual, allowAuto: false);
@@ -101,13 +103,14 @@ internal static class NativeTabReconnectCheck
                 $"{intent} refuses ambiguous local sessions before opening the worker");
         }
         foreach (var intent in new[] { NativeTabIntent.Manual, NativeTabIntent.Auto, NativeTabIntent.Reconnect })
-        foreach (var existing in new[] { Login, Detached })
         {
-            var provider = new Provider(Local);
-            var tab = Start(provider, (_, expected, stage) => Evaluate([existing], expected, stage), intent);
+            var provider = new Provider(Local, permitUnattended: intent == NativeTabIntent.Auto);
+            var tab = Start(provider, (_, expected, stage) => Evaluate([Login], expected, stage), intent);
             var blocked = await WaitFor(tab, NativeTabState.ReconnectBlocked);
-            Check(provider.Dials == 0 && provider.Credentials == 0 && blocked.ExistingLogin == existing,
-                $"{intent} cannot submit Windows credentials for an existing {existing.State} login");
+            Check(blocked.CanOfferPasswordLogin == (intent == NativeTabIntent.Manual),
+                $"{intent} only an initial explicit manual open can offer a password fallback");
+            Check(provider.Dials == 0 && provider.Credentials == 0 && blocked.ExistingLogin == Login,
+                $"{intent} cannot submit Windows credentials for an active login");
         }
         var noLogin = new Provider(Local);
         var noLoginTab = Start(noLogin, (_, expected, stage) => Evaluate([], expected, stage), NativeTabIntent.Reconnect);
@@ -134,7 +137,7 @@ internal static class NativeTabReconnectCheck
         var detaching = Login with { State = "Conn", Station = "", Protocol = 0 };
         foreach (var intent in new[] { NativeTabIntent.Manual, NativeTabIntent.Auto, NativeTabIntent.Reconnect })
         {
-            var settling = new Provider(Local);
+            var settling = new Provider(Local, original: Login, permitUnattended: intent == NativeTabIntent.Auto);
             int before = 0;
             var waiting = Start(settling, (_, expected, stage) =>
             {
@@ -142,11 +145,12 @@ internal static class NativeTabReconnectCheck
                 // Two 125 ms intervals cover the observed ~184 ms disconnect race.
                 if (sample == 1) return Evaluate([detaching], expected, stage);
                 if (sample == 2) return default;
-                return Evaluate([Detached], expected, stage);
+                return Evaluate(stage == Stage.Active ? [Login] : [Detached], expected, stage);
             }, intent);
-            var result = await WaitFor(waiting, NativeTabState.ReconnectBlocked);
-            Check(before == 3 && settling.Dials == 0 && settling.Credentials == 0 && result.ExistingLogin == Detached,
-                $"{intent} identifies the original login through a disconnect transition without redialing");
+            await WaitFor(waiting, NativeTabState.Connected);
+            Check(before == 6 && settling.Dials == 1 && settling.Credentials == 1 && settling.ExpectedLogin == Detached,
+                $"{intent} waits through a disconnect transition and resumes only the original login");
+            await waiting.RetireAsync();
         }
 
         var swapped = new Provider(Local);
@@ -163,8 +167,8 @@ internal static class NativeTabReconnectCheck
             var unavailableTab = Start(unavailable, (_, expected, stage) =>
                 Evaluate(Interlocked.Increment(ref unavailableReads) == missingRead ? null : [], expected, stage), NativeTabIntent.Manual);
             await WaitFor(unavailableTab, NativeTabState.Stopped);
-            Check(unavailable.Dials == 1 && unavailable.Credentials == 1 && unavailableReads == 3,
-                $"manual first connection can follow an unavailable roster at check {missingRead} once both checks confirm there is no login");
+            Check(unavailable.Dials == 1 && unavailable.Credentials == 1 && unavailableReads == 4,
+                $"manual first connection can follow an unavailable roster at check {missingRead} once all three checks confirm there is no login");
         }
 
         var vanished = new Provider(Local);
@@ -331,10 +335,10 @@ internal static class NativeTabReconnectCheck
                 return Evaluate([Detached], expected, stage);
             }, NativeTabIntent.Reconnect, allowAuto: false, singleSession: true);
             await WaitFor(tab, NativeTabState.Connected);
-            Check(before == 1 && detaching == (staleActive ? 2 : 0) && after == 1 && active == 1 &&
+            Check(before == 1 && detaching == (staleActive ? 2 : 0) && after == 2 && active == 1 &&
                 provider.Dials == 1 && provider.Credentials == 1 && provider.InputConfirmations == 1 &&
                 provider.StartupReads == 0 && provider.ExpectedLogin == Detached,
-                $"manual reconnect checks Windows once before the peer, again before credentials and after login (stale Active={staleActive})");
+                $"manual reconnect checks Windows before and after the peer, at credential handoff and after login (stale Active={staleActive})");
             await tab.RetireAsync();
         }
 
@@ -364,12 +368,58 @@ internal static class NativeTabReconnectCheck
         }
     }
 
+    private static async Task CheckDetachedWithoutPolicyAsync()
+    {
+        foreach (var intent in new[] { NativeTabIntent.Auto, NativeTabIntent.Manual, NativeTabIntent.Reconnect })
+        foreach (var detached in new[] { Detached, Login with { State = "Disc" } })
+        {
+            var provider = new Provider(Local, original: Login, permitUnattended: intent == NativeTabIntent.Auto);
+            var tab = Start(provider, (_, expected, stage) =>
+                Evaluate(stage == Stage.Active ? [Login] : [detached], expected, stage), intent,
+                allowAuto: intent == NativeTabIntent.Auto);
+            await WaitFor(tab, NativeTabState.Connected);
+            Check(provider.Dials == 1 && provider.Credentials == 1 && provider.InputConfirmations == 1 &&
+                provider.ExpectedLogin == detached && provider.DialAuthorizations.SequenceEqual([intent == NativeTabIntent.Auto]),
+                $"{intent} restores one verified disconnected login without a registry guarantee (protocol {detached.Protocol})");
+            await tab.RetireAsync();
+        }
+
+        foreach (var (name, roster) in new (string, Session?[]?)[]
+        {
+            ("active", [Login]), ("recycled", [Detached with { LogonTime = Login.LogonTime + 1 }]),
+            ("different owner", [Detached with { OwnerSid = Login.OwnerSid + "-other" }]),
+            ("ambiguous", [Detached, Replacement]), ("unknown", null), ("missing", []),
+            ("console", [Detached with { Station = "Console" }])
+        })
+        {
+            var provider = new Provider(Local);
+            var tab = Start(provider, (_, expected, stage) =>
+                Evaluate(provider.Trace.Contains("lease:1:0") ? roster : [Detached], expected, stage));
+            await WaitFor(tab, NativeTabState.ReconnectBlocked);
+            Check(provider.Dials == 1 && provider.Credentials == 0 && provider.InputConfirmations == 0,
+                $"unattended restore stops when the login becomes {name} during credential acquisition");
+        }
+
+        var cold = new Provider(Local);
+        var coldTab = Start(cold, (_, expected, stage) =>
+            Evaluate(cold.Trace.Contains("lease:1:0") ? [Login] : [], expected, stage));
+        await WaitFor(coldTab, NativeTabState.ReconnectBlocked);
+        Check(cold.Dials == 1 && cold.Credentials == 0, "a login appearing during a cold credential lease prevents a second login");
+
+        var replaced = new Provider(Local, original: Replacement);
+        var rejected = Start(replaced, (_, expected, stage) =>
+            Evaluate(stage == Stage.Active ? [Login] : [Detached], expected, stage));
+        await WaitFor(rejected, NativeTabState.ReconnectBlocked);
+        Check(replaced.Dials == 1 && replaced.Credentials == 1 && replaced.InputConfirmations == 0,
+            "a different desktop reported by the authenticated stream is never enabled or retried");
+    }
+
     private static async Task CheckManagedRecoveryAsync()
     {
         const NativeLoginOutcome ready = NativeLoginOutcome.Authenticated;
         foreach (var intent in new[] { NativeTabIntent.Auto, NativeTabIntent.Manual })
         foreach (var fault in new[] { NativeTabDisconnect.GraphicsUnavailable, NativeTabDisconnect.PicturePresentationFailed,
-            NativeTabDisconnect.TransportLost })
+            NativeTabDisconnect.TransportLost, NativeTabDisconnect.Unsupported })
         {
             var provider = new Provider(Local, original: Login, reconnected: Login, permitUnattended: false,
                 savedBackground: true, graphicsOutcomes: [ready, ready]);
@@ -382,7 +432,7 @@ internal static class NativeTabReconnectCheck
                 provider.Dials == 2 && provider.Credentials == 2 && provider.ExpectedLogin == Detached &&
                 provider.InputConfirmations == 1 && provider.ConnectionDisposals == 1 && provider.Retired == 1 &&
                 provider.DialAuthorizations.SequenceEqual([intent == NativeTabIntent.Auto, true]) &&
-                provider.GraphicsAdvances == (fault == NativeTabDisconnect.TransportLost ? 0 : 1),
+                provider.GraphicsAdvances == (fault is NativeTabDisconnect.TransportLost or NativeTabDisconnect.Unsupported ? 0 : 1),
                 $"{intent} actively recovers the verified desktop after {fault} without a single-session registry guarantee");
             await tab.RetireAsync();
         }
@@ -434,7 +484,79 @@ internal static class NativeTabReconnectCheck
         }
     }
 
-    private static async Task CheckTransportRecoveryAsync()
+    private static async Task CheckUnsupportedRecoveryAsync()
+    {
+        var terminal = new DevSustainReply
+        {
+            Stop = 5, Notice = 1, Transport = 21, ShareEpoch = 2, Share = 15,
+            DiagnosticPath = 4, DiagnosticClass = 8, ProtocolKind = uint.MaxValue
+        };
+        Check(terminal.UnsupportedOn(21, 2, 15), "named active slow-channel Unsupported is recoverable");
+        foreach (var rejected in new[]
+        {
+            terminal with { Stop = 4 }, terminal with { Stop = 11 }, terminal with { Stop = 9 },
+            terminal with { Notice = 0 }, terminal with { Notice = 4 }, terminal with { Reserved = 1 },
+            terminal with { Share = 0 }, terminal with { Transport = 22 }, terminal with { ShareEpoch = 3 },
+            terminal with { Share = 16 }, terminal with { FrameBytes = 4 }
+        })
+            Check(!rejected.UnsupportedOn(21, 2, 15), "stale, unnamed, malformed or normal end is not live Unsupported");
+
+        // Reproduce the reported sequence: GFX fallback succeeded, then
+        // Bitmap received Unsupported. No graphics candidate remains.
+        const NativeLoginOutcome ready = NativeLoginOutcome.Authenticated;
+        var provider = new Provider(Local, original: Login, reconnected: Login,
+            permitUnattended: false, savedBackground: true, graphicsOutcomes: [ready, ready]);
+        var tab = Start(provider, (_, expected, stage) => Evaluate(provider.Credentials == 0 ? [] :
+            stage == Stage.Active ? [Login] : [Detached], expected, stage), NativeTabIntent.Manual, singleSession: false);
+        var first = await WaitFor(tab, NativeTabState.Connected);
+        provider.DropOriginal(NativeTabDisconnect.GraphicsUnavailable);
+        await WaitFor(tab, NativeTabState.Connected, 2);
+        provider.DropOriginal(NativeTabDisconnect.Unsupported);
+        var restored = await WaitFor(tab, NativeTabState.Connected, 3);
+        Check(first.Generation == restored.Generation && provider.GraphicsAdvances == 1 &&
+            provider.Dials == 3 && provider.ExpectedLogin == Detached && provider.InputConfirmations == 2 &&
+            provider.ConnectionDisposals == 2 && provider.Retired == 2 && tab.ReadPictureStatus().Ready,
+            "Bitmap Unsupported after GFX fallback reconnects the same logon without changing graphics or logging off");
+        await tab.RetireAsync();
+        await CheckTransportRecoveryAsync(NativeTabDisconnect.Unsupported);
+
+        WtsSessionQuery.RawSession Row(int id, string name) => new() { Id = id, UserName = name };
+        var rows = new[] { Row(6, "other"), Row(Login.Id, "测试用户") };
+        foreach (string user in new[] { "测试用户", @".\测试用户", @"MACHINE\测试用户", "测试用户@example.test" })
+        {
+            var found = RdpReconnectSession.FindByUserName(user, Login.OwnerSid, rows, 0, 1,
+                Stage.Disconnected, null, id => id == Login.Id ? Detached : throw new InvalidDataException());
+            Check(found.Session == Detached, "Windows username selects the current session ID without a configured ID");
+        }
+        var reused = RdpReconnectSession.FindByUserName("测试用户", Login.OwnerSid,
+            [Row(Login.Id, "other"), Row(Replacement.Id, "测试用户")], Login.Id, 1,
+            Stage.Disconnected, Login, _ => throw new InvalidDataException());
+        Check(reused.Refusal != null && reused.Session == null, "never dial a reused Windows session number");
+
+        var byName = new Provider(Local, original: Login, reconnected: Login) { HideReconnectProof = true };
+        var byNameTab = Start(byName, (_, expected, stage) =>
+            RdpReconnectSession.FindByUserName("测试用户", Login.OwnerSid, byName.Credentials == 0 ? [] : rows,
+                expected?.Id ?? 0, 1, stage, expected, _ => stage == Stage.Active ? Login : Detached),
+            singleSession: false);
+        await WaitFor(byNameTab, NativeTabState.Connected);
+        byName.DropOriginal(NativeTabDisconnect.Unsupported);
+        var success = await WaitFor(byNameTab, NativeTabState.Connected, 2);
+        Check(byName.ExpectedLogin == Detached && byName.InputConfirmations == 1 &&
+            byName.Credentials == 2 && !success.CanOfferPasswordLogin,
+            "Unsupported resolves a missing first-frame hint by username while the stream is active");
+        await byNameTab.RetireAsync();
+
+        var noGrant = new Provider(Local, original: Login, permitUnattended: false);
+        var noGrantTab = Start(noGrant, (_, expected, stage) => Evaluate([], expected, stage),
+            NativeTabIntent.Manual, allowAuto: false);
+        await WaitFor(noGrantTab, NativeTabState.Connected);
+        noGrant.DropOriginal(NativeTabDisconnect.Unsupported);
+        var stopped = await WaitFor(noGrantTab, NativeTabState.ReconnectBlocked);
+        Check(!stopped.CanOfferPasswordLogin && noGrant.Dials == 1 && noGrant.Credentials == 1,
+            "Unsupported cannot show a password fallback or turn manual permission into an unattended grant");
+    }
+
+    private static async Task CheckTransportRecoveryAsync(NativeTabDisconnect loss)
     {
         var provider = new Provider(Local, original: Login, reconnected: Login);
         int waiting = 0;
@@ -452,18 +574,19 @@ internal static class NativeTabReconnectCheck
         var initial = await WaitFor(tab, NativeTabState.Connected);
         for (int attempt = 2; attempt <= 4; ++attempt)
         {
-            provider.DropOriginal();
+            provider.DropOriginal(loss);
             var recovered = await WaitFor(tab, NativeTabState.Connected, attempt);
             Check(recovered.Generation == initial.Generation && provider.ExpectedLogin == Detached &&
                 provider.Dials == attempt && provider.Credentials == attempt && provider.InputConfirmations == attempt - 1 &&
                 provider.ConnectionDisposals == attempt - 1 && provider.Retired == attempt - 1 &&
                 provider.GraphicsAdvances == 0 && provider.DialAuthorizations.All(grant => grant),
-                $"authorized transport recovery {attempt} retires the old stream and verifies the same login before input");
+                $"authorized {loss} recovery {attempt} retires the old stream and verifies the same login before input");
         }
-        provider.DropOriginal();
+        provider.DropOriginal(loss);
         var exhausted = await WaitFor(tab, NativeTabState.ReconnectBlocked);
         Check(waiting == 4 && delays.Select(delay => delay.TotalSeconds).SequenceEqual([1d, 3d, 7d]) &&
-            provider.Dials == 4 && provider.Credentials == 4 && exhausted.ReconnectRefusal?.Contains("上限") == true,
+            provider.Dials == 4 && provider.Credentials == 4 && !exhausted.CanOfferPasswordLogin &&
+            exhausted.ReconnectRefusal?.Contains("上限") == true,
             "transport loss waits through Active to Disc without resetting the retry budget");
 
         foreach (var (name, roster) in new (string, Session?[])[]
@@ -479,16 +602,16 @@ internal static class NativeTabReconnectCheck
             var guardedTab = Start(guarded, (_, expected, stage) =>
                 Evaluate(stage == Stage.Disconnected ? roster : [], expected, stage), singleSession: true);
             await WaitFor(guardedTab, NativeTabState.Connected);
-            guarded.DropOriginal();
+            guarded.DropOriginal(loss);
             await WaitFor(guardedTab, NativeTabState.ReconnectBlocked);
-            Check(guarded.Dials == 1 && guarded.Credentials == 1, $"transport recovery refuses {name}");
+            Check(guarded.Dials == 1 && guarded.Credentials == 1, $"{loss} recovery refuses {name}");
         }
 
         var unproven = new Provider(Local, original: Login) { HideReconnectProof = true };
         var unprovenTab = Start(unproven, (_, expected, stage) =>
             Evaluate(stage == Stage.Active ? [Login] : [Detached], expected, stage), singleSession: true);
         await WaitFor(unprovenTab, NativeTabState.Connected);
-        unproven.DropOriginal();
+        unproven.DropOriginal(loss);
         var blocked = await WaitFor(unprovenTab, NativeTabState.ReconnectBlocked);
         Check(unproven.Dials == 1 && unproven.Credentials == 1 && blocked.ExistingLogin == null,
             "the requested login cannot replace missing transport identity evidence");
@@ -524,10 +647,10 @@ internal static class NativeTabReconnectCheck
                 }, () => false);
             Check(guardedTab.TryStart(NativeTabIntent.Auto), "start authorized transport recovery fixture");
             await WaitFor(guardedTab, NativeTabState.Connected);
-            guarded.DropOriginal();
+            guarded.DropOriginal(loss);
             await WaitFor(guardedTab, terminal);
             Check(guarded.Dials == dials && guarded.Credentials == credentials && guarded.InputConfirmations == 0 &&
-                !guardedTab.ReadPictureStatus().Ready, $"transport recovery stops on {change}");
+                !guardedTab.ReadPictureStatus().Ready, $"{loss} recovery stops on {change}");
         }
 
         var inspecting = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -539,7 +662,7 @@ internal static class NativeTabReconnectCheck
             return Evaluate([Login], expected, stage);
         }, singleSession: true);
         await WaitFor(cancelledTab, NativeTabState.Connected);
-        cancelled.DropOriginal();
+        cancelled.DropOriginal(loss);
         await inspecting.Task.WaitAsync(TimeSpan.FromSeconds(5));
         await cancelledTab.RetireAsync().WaitAsync(TimeSpan.FromSeconds(5));
         Check(cancelledTab.ReadStatus().State == NativeTabState.Cancelled && cancelled.Dials == 1 && cancelled.Credentials == 1,
@@ -550,7 +673,7 @@ internal static class NativeTabReconnectCheck
             Evaluate(closing.Credentials == 0 ? [] : [Detached], expected, stage), singleSession: true);
         var connected = await WaitFor(closingTab, NativeTabState.Connected);
         Check(closingTab.ReserveConfirmedLogoff(connected.Generation, connected.Attempt), "reserve confirmed logoff");
-        closing.DropOriginal();
+        closing.DropOriginal(loss);
         await WaitFor(closingTab, NativeTabState.Stopped);
         Check(closing.Dials == 1 && closing.Credentials == 1, "confirmed logoff suppresses transport recovery");
     }

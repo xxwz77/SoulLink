@@ -65,6 +65,7 @@ internal sealed record EndurancePoll(EnduranceAttempt Attempt,EndurancePollKind 
     bool NamedLogin=false,long AcceptedPdus=0,uint Stop=0,DevNativeOutputStatus? Output=null)
 {
     internal bool GraphicsFailure { get; init; }
+    internal bool Unsupported { get; init; }
     public override string ToString()=>nameof(EndurancePoll);
 }
 

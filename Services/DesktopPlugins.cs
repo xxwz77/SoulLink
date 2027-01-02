@@ -590,6 +590,49 @@ internal static partial class DesktopPlugins
         catalog = new(session, offers, DateTimeOffset.UtcNow, offers.Published.Count == 0 ? "当前服务器没有提供可用的插件。" : null);
     }
 
+    // Dependency selection stays with the requesting module. Only the active, signed
+    // official instance can request another signed module from the same publisher.
+    internal static async Task EnsureOfficialDependencyAsync(ISoulLinkDesktopPlugin requester, string id,
+        Version minimum, Action check, CancellationToken token)
+    {
+        check();
+        if (!IsPluginId(id) || id == requester.Id || id == SoulLinkRdpModule.Id ||
+            FindSlot(requester.Id)?.CurrentPlugin is not { } source ||
+            !ReferenceEquals(source.Bundle.Instance, requester) ||
+            source.Bundle.Offer is not { IsOfficial: true, Author: "SoulLink", AuthorIdentity: { } publisher })
+            throw new UnauthorizedAccessException();
+        var session = RemoteLink.DesktopPluginSession ?? throw LoginRequired();
+        await Changes.WaitAsync(token);
+        PluginSlot? slot = null;
+        try
+        {
+            check();
+            if (!IsCurrentSession(session)) throw LoginRequired();
+            slot = FindSlot(id);
+            if (slot == null || slot.InstalledOffer == null)
+            {
+                var catalog = await FetchCatalogAsync(token);
+                check();
+                if (!IsCurrentSession(session)) throw LoginRequired();
+                var offered = catalog.Published.GetValueOrDefault(id);
+                if (offered is not { IsOfficial: true } || offered.AuthorIdentity != publisher ||
+                    !IsCompatible(offered) || Version.Parse(offered.Version) < minimum)
+                    throw new InvalidOperationException("模块仓库暂时没有满足要求的正式版本。");
+                SetCatalog(session, catalog);
+                slot ??= InstalledModules.GetOrAdd(id, new PluginSlot(new(id, offered.Name)));
+                await slot.EnsureDependencyAsync(minimum, publisher, session, check, token, offered);
+            }
+            else await slot.EnsureDependencyAsync(minimum, publisher, session, check, token, null);
+            check();
+            if (!IsCurrentSession(session)) throw LoginRequired();
+        }
+        finally
+        {
+            if (slot is { IsGeneric: true, HasInstalledModule: false }) InstalledModules.TryRemove(id, out _);
+            ReleaseChange();
+        }
+    }
+
     internal static async Task ApplyAsync(string id, DesktopPluginAction action, CancellationToken cancellationToken)
     {
         if (id == SoulLinkRdpModule.Id)
@@ -949,6 +992,41 @@ internal static partial class DesktopPlugins
                 default:
                     throw new ArgumentOutOfRangeException(nameof(action));
             }
+        }
+
+        internal async Task EnsureDependencyAsync(Version minimum, CommunityModulePackage.AuthorIdentity publisher,
+            object session, Action check, CancellationToken token, Offer? offered)
+        {
+            bool Matches(Offer? o) => o is { IsOfficial: true } && o.AuthorIdentity == publisher &&
+                IsCompatible(o) && Version.Parse(o.Version) >= minimum;
+            var settings = ReadState();
+            if (settings.Installed is { } installed && (!installed.IsOfficial || installed.AuthorIdentity != publisher))
+                throw new InvalidDataException("已安装的依赖模块作者不匹配。");
+            if (settings.Pending is { } pending && !Matches(pending))
+                throw new InvalidOperationException("依赖模块有未完成的更新。");
+            if (settings.Pending == null && !Matches(settings.Installed))
+            {
+                if (offered == null)
+                {
+                    var current = await FetchCatalogAsync(token);
+                    check();
+                    if (!IsCurrentSession(session)) throw LoginRequired();
+                    SetCatalog(session, current);
+                    offered = current.Published.GetValueOrDefault(Id);
+                }
+                if (offered == null || !Matches(offered) || settings.SkippedAutoVersion == offered.Version)
+                    throw new InvalidOperationException("模块仓库暂无可自动安装的兼容版本。");
+                await DownloadAndInstallAsync(settings, offered, null, session, token);
+                check();
+                if (!IsCurrentSession(session)) throw LoginRequired();
+                settings = ReadState();
+            }
+            if (!Matches(settings.Pending ?? settings.Installed))
+                throw new InvalidOperationException("未能切换到需要的模块版本。");
+            if (!settings.Enabled || CurrentPlugin == null)
+                await EnableAsync(settings, settings.AllowsOffline ? OfflineActivation : session);
+            if (!Matches(CurrentPlugin?.Bundle.Offer))
+                throw new InvalidOperationException("依赖模块尚未就绪，正在使用的版本会在空闲时切换。");
         }
 
         internal async Task AutoUpdateAsync(Offer offer, object session, CancellationToken cancellationToken)

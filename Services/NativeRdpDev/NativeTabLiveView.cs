@@ -362,7 +362,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
     private async void OnPasswordLoginClick(object sender, RoutedEventArgs e)
     {
         var state = _lifecycle.ReadStatus();
-        if (!_localDelivery || _closed || _restarting || !_current() || state.ExistingLogin is not { } login) return;
+        if (!_localDelivery || _closed || _restarting || !_current() || !state.CanOfferPasswordLogin || state.ExistingLogin is not { } login) return;
         if (!Dialogs.ConfirmAction($"Windows 会话 {login.Id} 仍存在。普通登录可能创建另一个桌面，或打断其他客户端正在查看的同一桌面。若无法确认返回会话 {login.Id}，SoulLink 会关闭本次连接。",
             "尝试普通登录", "尝试登录")) return;
         if (_closed || _restarting || !_current() || _lifecycle.ReadStatus() != state) return;
@@ -502,7 +502,7 @@ internal sealed class NativeTabLiveView : DockPanel, IAsyncDisposable
             _refreshRequested.Until > Environment.TickCount64;
         _status.Visibility = !ready || waitingForFirst || wakeTimedOut || wakeRecovering || requestedRefresh
             ? Visibility.Visible : Visibility.Collapsed;
-        _passwordLogin.Visibility = _localDelivery && !ready && !_restarting && s.ExistingLogin != null
+        _passwordLogin.Visibility = _localDelivery && !ready && !_restarting && s.CanOfferPasswordLogin
             ? Visibility.Visible : Visibility.Collapsed;
         _connectionBar.Visibility = showDetails ? Visibility.Visible : Visibility.Collapsed;
         AdvanceWakeTakeover(presentation);
